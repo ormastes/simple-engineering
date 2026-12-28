@@ -1,0 +1,8 @@
+# Characters from_index up to, not including, to_index.
+#
+# text.len() counts characters, but text.substring() and text.slice() count
+# UTF-8 bytes in the tested SDK, so mixing them cuts text outside ASCII.
+# Range indexing counts characters, as len() does.
+pub fn part(source: text, from_index: i64, to_index: i64) -> text:
+    if from_index >= to_index: return ""
+    source[from_index..to_index]

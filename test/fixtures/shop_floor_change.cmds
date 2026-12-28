@@ -1,0 +1,15 @@
+# Runs after shop_floor.cmds in the same session: widen the opening by 300 mm,
+# then exchange, plot and store the result.
+save build/shop-floor.sdn
+export-dxf build/shop-floor-900.dxf
+stretch window=3800,-10;4000,300 by=300,0
+export-dxf build/shop-floor-1200.dxf
+plot build/shop-floor-1200.pdf
+undo
+redo
+save build/shop-floor.sdn
+open build/shop-floor.sdn
+refuse import-dxf build/shop-floor-1200.dxf
+refuse line layer=MISSING from=0,0 to=1,1
+new check unit=mm
+import-dxf build/shop-floor-1200.dxf

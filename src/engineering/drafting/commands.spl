@@ -1,0 +1,192 @@
+# Drafting commands for the headless replay and any later editor.
+
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
+use engineering.core.slices.{part}
+use engineering.core.units.{LengthUnit, ExactLength, ExactAngle, parse_whole, parse_angle, unit_from_name, unit_name, format_length}
+use engineering.core.geom.{Point2, point_nm}
+use engineering.core.model.{Document, FeatureId, Record, ChangeSet, Field, field, field_or, find_record, find_named, records_of}
+use engineering.core.session.{Session}
+use engineering.core.storage.{read_text, replace_file}
+use engineering.app.args.{Args, word, option, option_or, need, need_length, need_point, need_points, need_angle, need_whole, need_id, only_options}
+use engineering.drafting.entities.{Entity, Shape, AttributeValue, Layer, Block, Layout, ENTITY_KINDS, LINETYPES, entity_record, record_entity, entity_error, layer_record, block_record, layout_record, layout_error, move_shape, stretch_shape, dimension_value}
+use engineering.drafting.dxf_write.{write_dxf}
+use engineering.drafting.dxf_read.{read_dxf, losses_text}
+use engineering.drafting.pdf.{plot_layout}
+
+val DRAFTING_VERBS = ["layer", "line", "polyline", "circle", "arc", "text", "dim", "block", "attdef", "insert", "move", "stretch", "delete", "layout", "export-dxf", "import-dxf", "plot"]
+
+fn commit_one(s: Session, label: text, record: Record) -> Result<text, text>:
+    s.commit(s.doc.revision, ChangeSet(label: "{label} {record.id.n}", puts: [record], removes: []))?
+    Ok("{label} {record.id.n}")
+
+fn new_id(s: Session) -> FeatureId:
+    FeatureId(n: s.doc.next_id)
+
+fn add_shape(s: Session, args: Args, label: text, shape: Shape) -> Result<text, text>:
+    val e = Entity(id: new_id(s), layer: option_or(args, "layer", "0"), block: option_or(args, "block", ""), origin: "", shape: shape)
+    val problem = entity_error(s.doc, e)
+    if val why = problem: return Err(why)
+    commit_one(s, label, entity_record(e))
+
+fn add_named(s: Session, kind: text, name: text, record: Record) -> Result<text, text>:
+    if name == "" or name.starts_with("*"): return Err("a {kind} needs a name")
+    if find_named(s.doc, kind, name).is_some(): return Err("{kind} {name} exists")
+    commit_one(s, kind, record)
+
+fn add_layer(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["color", "linetype"])?
+    val color = parse_whole(option_or(args, "color", "7")) ?? 0
+    if color < 1 or color > 255: return Err("a layer color is 1 to 255")
+    val linetype = option_or(args, "linetype", "CONTINUOUS")
+    if not LINETYPES.contains(linetype): return Err("unknown linetype {linetype}")
+    add_named(s, "layer", word(args, 1), layer_record(new_id(s), Layer(name: word(args, 1), color: color, linetype: linetype)))
+
+fn add_insert(s: Session, args: Args) -> Result<text, text>:
+    var attributes: [AttributeValue] = []
+    for o in args.options:
+        if o.key.starts_with("attr."): attributes.push(AttributeValue(tag: part(o.key, 5, o.key.len()), value: o.value))
+        elif not ["layer", "at", "rotation"].contains(o.key): return Err("unknown option {o.key}=")
+    val rotation = parse_angle(option_or(args, "rotation", "0"))?
+    add_shape(s, args, "insert", Shape.Insert(word(args, 1), need_point(args, "at")?, rotation, attributes))
+
+fn parse_scale(raw: text) -> Result<[i64], text>:
+    val parts = raw.split(":")
+    if parts.len() != 2: return Err("a scale is paper:model, such as 1:50")
+    val a = parse_whole(parts[0]) ?? 0
+    val b = parse_whole(parts[1]) ?? 0
+    if a < 1 or b < 1: return Err("a scale is paper:model, such as 1:50")
+    Ok([a, b])
+
+# There is one layout; giving it again replaces it. Paper sizes are in mm.
+fn set_layout(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["paper", "scale", "view", "center"])?
+    val mm = LengthUnit.Millimetre
+    val on_paper = Args(words: args.words, options: args.options, unit: mm)
+    val paper = need_point(on_paper, "paper")?
+    val view = need_points(on_paper, "view")?
+    if view.len() != 2: return Err("view= is x,y;width,height on the paper")
+    val scale = parse_scale(need(args, "scale")?)?
+    val name = word(args, 1)
+    if name == "" or name == "Model": return Err("a layout needs a name other than Model")
+    val layout = Layout(name: name, paper_w: paper.x, paper_h: paper.y, scale_paper: scale[0], scale_model: scale[1], view_at: view[0], view_w: view[1].x, view_h: view[1].y, center: need_point(args, "center")?)
+    val problem = layout_error(layout)
+    if val why = problem: return Err(why)
+    val old = records_of(s.doc, "layout")
+    val id = if old.len() > 0: old[0].id else: new_id(s)
+    commit_one(s, "layout", layout_record(id, layout))
+
+fn load_entity(s: Session, id: FeatureId) -> Result<Entity, text>:
+    val r = find_record(s.doc, id)
+    if r.is_none(): return Err("no record {id.n}")
+    val e = record_entity(r.unwrap())?
+    if e.origin != "": return Err("entity {id.n} is generated from {e.origin}; change its source")
+    Ok(e)
+
+fn with_shape(e: Entity, shape: Shape) -> Entity:
+    Entity(id: e.id, layer: e.layer, block: e.block, origin: e.origin, shape: shape)
+
+fn stretch(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["window", "by"])?
+    val window = need_points(args, "window")?
+    if window.len() != 2 or window[0].x.nm > window[1].x.nm or window[0].y.nm > window[1].y.nm: return Err("window= is low corner;high corner")
+    val by = need_point(args, "by")?
+    var puts: [Record] = []
+    for r in s.doc.records:
+        if not ENTITY_KINDS.contains(r.kind) or field_or(r, "block", "") != "" or field_or(r, "origin", "") != "": continue
+        val e = record_entity(r)?
+        val moved = with_shape(e, stretch_shape(e.shape, window[0], window[1], by))
+        val next = entity_record(moved)
+        if next != r:
+            val problem = entity_error(s.doc, moved)
+            if val why = problem: return Err("entity {r.id.n}: {why}")
+            puts.push(next)
+    if puts.len() == 0: return Err("nothing inside the window")
+    s.commit(s.doc.revision, ChangeSet(label: "stretch", puts: puts, removes: []))?
+    Ok("stretched {puts.len()}")
+
+# What an overwrite of an existing DXF file would lose, if anything.
+pub fn overwrite_error(path: text) -> text?:
+    if not file_exists(path): return None
+    match read_dxf(file_read_text(path), Some(LengthUnit.Millimetre)):
+        case Err(e): Some("will not replace {path}: {e}")
+        case Ok(found):
+            if found.losses.len() == 0: return None
+            Some("will not replace {path}: it holds content this program cannot write: {losses_text(found.losses)}")
+
+fn export_dxf(s: Session, path: text) -> Result<text, text>:
+    val problem = overwrite_error(path)
+    if val why = problem: return Err(why)
+    replace_file(path, write_dxf(s.doc)?)?
+    Ok("exported {path} as AC1015 in {unit_name(s.doc.unit)}")
+
+fn import_dxf(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["assume"])?
+    if s.doc.records.len() > 0: return Err("import needs an empty document")
+    val path = word(args, 1)
+    val found = read_dxf(read_text(path)?, unit_from_name(option_or(args, "assume", "")))?
+    if found.unit != s.doc.unit: return Err("the file is in {unit_name(found.unit)}; start the document with unit={unit_name(found.unit)}")
+    val note = losses_text(found.losses)
+    val source = Record(id: FeatureId(n: found.records.len() + 1), kind: "import", fields: [field("name", path), field("losses", note)])
+    s.commit(s.doc.revision, ChangeSet(label: "import {path}", puts: found.records + [source], removes: []))?
+    if found.losses.len() == 0: return Ok("imported {found.records.len()} records from {path}, nothing lost")
+    Ok("imported {found.records.len()} records from {path}, NOT KEPT: {note}")
+
+fn plot(s: Session, path: text) -> Result<text, text>:
+    if file_exists(path) and not file_read_text(path).starts_with("%PDF-"): return Err("will not replace {path}: it is not a PDF")
+    val result = plot_layout(s.doc)?
+    replace_file(path, result.content)?
+    if result.notes.len() == 0: return Ok("plotted {path}")
+    val notes = result.notes.join("; ")
+    Ok("plotted {path}; {notes}")
+
+pub fn run_drafting(s: Session, args: Args) -> Result<text, text>:
+    val verb = word(args, 0)
+    if verb == "layer": return add_layer(s, args)
+    if verb == "line":
+        only_options(args, ["layer", "block", "from", "to"])?
+        return add_shape(s, args, verb, Shape.Line(need_point(args, "from")?, need_point(args, "to")?))
+    if verb == "polyline":
+        only_options(args, ["layer", "block", "points", "closed"])?
+        return add_shape(s, args, verb, Shape.Polyline(need_points(args, "points")?, option_or(args, "closed", "no") == "yes"))
+    if verb == "circle":
+        only_options(args, ["layer", "block", "center", "radius"])?
+        return add_shape(s, args, verb, Shape.Circle(need_point(args, "center")?, need_length(args, "radius")?))
+    if verb == "arc":
+        only_options(args, ["layer", "block", "center", "radius", "start", "end"])?
+        return add_shape(s, args, verb, Shape.Arc(need_point(args, "center")?, need_length(args, "radius")?, need_angle(args, "start")?, need_angle(args, "end")?))
+    if verb == "text":
+        only_options(args, ["layer", "block", "at", "height", "value"])?
+        return add_shape(s, args, verb, Shape.Label(need_point(args, "at")?, need_length(args, "height")?, need(args, "value")?))
+    if verb == "dim":
+        only_options(args, ["layer", "from", "to", "at", "direction"])?
+        val direction = option_or(args, "direction", "horizontal")
+        if direction != "horizontal" and direction != "vertical": return Err("direction= is horizontal or vertical")
+        val a = need_point(args, "from")?
+        val b = need_point(args, "to")?
+        val vertical = direction == "vertical"
+        val added = add_shape(s, args, verb, Shape.Dimension(a, b, need_point(args, "at")?, vertical))?
+        return Ok("{added} measures {format_length(dimension_value(a, b, vertical), s.doc.unit)}")
+    if verb == "block":
+        only_options(args, ["base"])?
+        return add_named(s, "block", word(args, 1), block_record(new_id(s), Block(name: word(args, 1), base: need_point(args, "base")?)))
+    if verb == "attdef":
+        only_options(args, ["layer", "block", "tag", "at", "height", "default"])?
+        return add_shape(s, args, verb, Shape.AttributeSlot(need(args, "tag")?, need_point(args, "at")?, need_length(args, "height")?, option_or(args, "default", "")))
+    if verb == "insert": return add_insert(s, args)
+    if verb == "move":
+        only_options(args, ["by"])?
+        val e = load_entity(s, need_id(args, 1)?)?
+        return commit_one(s, "move", entity_record(with_shape(e, move_shape(e.shape, need_point(args, "by")?))))
+    if verb == "stretch": return stretch(s, args)
+    if verb == "delete":
+        only_options(args, [])?
+        val e = load_entity(s, need_id(args, 1)?)?
+        s.commit(s.doc.revision, ChangeSet(label: "delete {e.id.n}", puts: [], removes: [e.id]))?
+        return Ok("deleted {e.id.n}")
+    if verb == "layout": return set_layout(s, args)
+    if verb == "import-dxf": return import_dxf(s, args)
+    only_options(args, [])?
+    val path = word(args, 1)
+    if path == "": return Err("{verb} needs a path")
+    if verb == "export-dxf": return export_dxf(s, path)
+    plot(s, path)

@@ -1,5 +1,6 @@
 # One open document: revisioned transactions, undo/redo, save and reopen.
 
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
 use engineering.core.units.{LengthUnit}
 use engineering.core.model.{Document, Record, FeatureId, Revision, ChangeSet, new_document, find_record}
 use engineering.core.storage.{encode_document, decode_document, stage_file, publish_staged, read_text}
@@ -94,7 +95,12 @@ class Session:
         self.undo_stack.push(applied.inverse)
         Ok(changes.label)
 
+    # Replaces only a file this program can read, so a drawing exchange file
+    # or a document of a newer version is never overwritten by accident.
     fn save(path: text) -> Result<Nil, text>:
+        if file_exists(path):
+            val old = decode_document(file_read_text(path))
+            if old.is_err(): return Err("will not replace {path}: {old.unwrap_err()}")
         stage_file(path, encode_document(self.doc))?
         val staged = read_text("{path}.staged")?
         decode_document(staged)?

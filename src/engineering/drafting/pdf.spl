@@ -1,0 +1,162 @@
+# One-page PDF plot of the layout at true scale. Coordinates are written in
+# points with no transformation matrix, so a distance in the content stream
+# divided by 72 and multiplied by 25.4 is the paper distance in millimetres.
+
+use std.common.math.special.{sin_f64, cos_f64, tan_f64}
+use engineering.core.units.{ExactLength, ExactAngle, format_decimal}
+use engineering.core.geom.{Point2, point_nm, scale_nearest, round_nm, radians}
+use engineering.core.model.{Document}
+use engineering.drafting.entities.{Shape, Layer, Layout, layers, find_layout}
+use engineering.drafting.render.{Drawn, flatten}
+
+struct Plot:
+    content: text
+    notes: [text]
+
+struct Paper:
+    layout: Layout
+
+    # Model nanometres to paper nanometres.
+    fn size(nm: i64) -> i64:
+        scale_nearest(nm, self.layout.scale_paper, self.layout.scale_model)
+
+    fn at(p: Point2) -> Point2:
+        val x = self.layout.view_at.x.nm + self.layout.view_w.nm / 2 + self.size(p.x.nm - self.layout.center.x.nm)
+        val y = self.layout.view_at.y.nm + self.layout.view_h.nm / 2 + self.size(p.y.nm - self.layout.center.y.nm)
+        point_nm(x, y)
+
+# 1 nm of paper is 72 / 25400000 point; rounded to a ten-thousandth of a point.
+pub fn paper_points(nm: i64) -> text:
+    format_decimal(scale_nearest(nm, 18, 635), 10000, 4)
+
+fn xy(p: Point2) -> text:
+    "{paper_points(p.x.nm)} {paper_points(p.y.nm)}"
+
+fn line_ops(points: [Point2], closed: bool) -> text:
+    var out = "{xy(points[0])} m\n"
+    for i in 1..points.len(): out = out + "{xy(points[i])} l\n"
+    if closed: return out + "s\n"
+    out + "S\n"
+
+fn on_circle(center: Point2, radius: f64, angle: f64) -> Point2:
+    point_nm(center.x.nm + round_nm(radius * cos_f64(angle)), center.y.nm + round_nm(radius * sin_f64(angle)))
+
+# Cubic segments of at most a quarter turn.
+fn arc_ops(center: Point2, radius: i64, start: f64, sweep: f64, closed: bool) -> text:
+    val r = radius as f64
+    val quarter = 1.5707963267948966
+    var count = 1
+    while sweep / (count as f64) > quarter + 0.000001: count = count + 1
+    val step = sweep / (count as f64)
+    val k = 4.0 / 3.0 * tan_f64(step / 4.0)
+    var out = "{xy(on_circle(center, r, start))} m\n"
+    for i in 0..count:
+        val a0 = start + step * (i as f64)
+        val a1 = a0 + step
+        val p0 = on_circle(center, r, a0)
+        val p1 = on_circle(center, r, a1)
+        val c0 = point_nm(p0.x.nm - round_nm(k * r * sin_f64(a0)), p0.y.nm + round_nm(k * r * cos_f64(a0)))
+        val c1 = point_nm(p1.x.nm + round_nm(k * r * sin_f64(a1)), p1.y.nm - round_nm(k * r * cos_f64(a1)))
+        out = out + "{xy(c0)} {xy(c1)} {xy(p1)} c\n"
+    if closed: return out + "s\n"
+    out + "S\n"
+
+fn pdf_string(value: text) -> text:
+    var out = ""
+    for c in value.chars():
+        val code = c.ord()
+        if code < 32 or code > 126: out = out + "?"
+        elif code == 40 or code == 41 or code == 92: out = out + "\\" + c.to_text()
+        else: out = out + c.to_text()
+    out
+
+fn is_plain(value: text) -> bool:
+    for c in value.chars():
+        if c.ord() < 32 or c.ord() > 126: return false
+    true
+
+fn label_ops(at: Point2, height: i64, value: text, rotation: ExactAngle) -> text:
+    val size = paper_points(height)
+    val place = if rotation.udeg == 0: "1 0 0 1" else: turn_matrix(rotation)
+    "BT /F1 {size} Tf {place} {xy(at)} Tm ({pdf_string(value)}) Tj ET\n"
+
+fn turn_matrix(rotation: ExactAngle) -> text:
+    val c = format_decimal(round_nm(cos_f64(radians(rotation)) * 1000000.0), 1000000, 6)
+    val s = format_decimal(round_nm(sin_f64(radians(rotation)) * 1000000.0), 1000000, 6)
+    val minus_s = format_decimal(round_nm(0.0 - sin_f64(radians(rotation)) * 1000000.0), 1000000, 6)
+    "{c} {s} {minus_s} {c}"
+
+fn color_ops(color: i64) -> text:
+    if color == 1: return "1 0 0 RG 1 0 0 rg\n"
+    if color == 3: return "0 0.6 0 RG 0 0.6 0 rg\n"
+    if color == 5: return "0 0 1 RG 0 0 1 rg\n"
+    if color == 8: return "0.5 0.5 0.5 RG 0.5 0.5 0.5 rg\n"
+    "0 0 0 RG 0 0 0 rg\n"
+
+fn layer_ops(all: [Layer], name: text) -> text:
+    for l in all:
+        if l.name == name:
+            val dash = if l.linetype == "HIDDEN": "[6 3] 0 d\n" else: "[] 0 d\n"
+            return "% layer {pdf_string(name)}\n" + color_ops(l.color) + dash
+    "[] 0 d\n"
+
+fn shape_ops(paper: Paper, d: Drawn) -> text:
+    match d.shape:
+        case Shape.Line(a, b): line_ops([paper.at(a), paper.at(b)], false)
+        case Shape.Polyline(points, closed): line_ops(points.map(\p: paper.at(p)), closed)
+        case Shape.Circle(center, radius): arc_ops(paper.at(center), paper.size(radius.nm), 0.0, 6.283185307179586, true)
+        case Shape.Arc(center, radius, start, end):
+            val turn = 360000000
+            val sweep = ExactAngle(udeg: (((end.udeg - start.udeg) % turn) + turn) % turn)
+            arc_ops(paper.at(center), paper.size(radius.nm), radians(start), radians(sweep), false)
+        case Shape.Label(at, height, value): label_ops(paper.at(at), paper.size(height.nm), value, d.rotation)
+        case _: ""
+
+pub fn plot_layout(doc: Document) -> Result<Plot, text>:
+    val layout = find_layout(doc)?
+    val paper = Paper(layout: layout)
+    val all = layers(doc)?
+    var notes: [text] = []
+    val x = paper_points(layout.view_at.x.nm)
+    val y = paper_points(layout.view_at.y.nm)
+    val w = paper_points(layout.view_w.nm)
+    val h = paper_points(layout.view_h.nm)
+    var stream = "0.5 w\n{x} {y} {w} {h} re S\nq\n{x} {y} {w} {h} re W n\n"
+    var layer = ""
+    for d in flatten(doc)?:
+        if d.layer != layer:
+            layer = d.layer
+            stream = stream + layer_ops(all, layer)
+        match d.shape:
+            case Shape.Label(_, _, value):
+                if not is_plain(value): notes.push("text \"{value}\" plotted with ? for characters outside ASCII")
+            case _: pass_do_nothing
+        stream = stream + shape_ops(paper, d)
+    val title = "{doc.id.name}  {layout.name}  SCALE {layout.scale_paper}:{layout.scale_model}  REV {doc.revision.n}"
+    val title_at = point_nm(layout.view_at.x.nm, layout.view_at.y.nm / 2)
+    stream = stream + "Q\n0 0 0 RG 0 0 0 rg\n" + label_ops(title_at, 3000000, title, ExactAngle(udeg: 0))
+    Ok(Plot(content: pdf_file(layout, stream), notes: notes))
+
+fn pdf_file(layout: Layout, stream: text) -> text:
+    val page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {paper_points(layout.paper_w.nm)} {paper_points(layout.paper_h.nm)}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"
+    val objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        page,
+        "<< /Length {stream.len()} >>\nstream\n{stream}endstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    ]
+    var out = "%PDF-1.4\n"
+    var offsets: [i64] = []
+    for i in 0..objects.len():
+        offsets.push(out.len())
+        out = out + "{i + 1} 0 obj\n{objects[i]}\nendobj\n"
+    val start = out.len()
+    out = out + "xref\n0 {objects.len() + 1}\n0000000000 65535 f \n"
+    for o in offsets: out = out + ten_digits(o) + " 00000 n \n"
+    out + "trailer\n<< /Size {objects.len() + 1} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+
+fn ten_digits(n: i64) -> text:
+    var out = "{n}"
+    while out.len() < 10: out = "0" + out
+    out

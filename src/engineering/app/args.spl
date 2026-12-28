@@ -1,15 +1,13 @@
 # One command line: words, then key=value options. Double quotes keep spaces.
 
+use engineering.core.slices.{part}
 use engineering.core.units.{LengthUnit, ExactLength, ExactAngle, parse_length, parse_angle, parse_whole}
 use engineering.core.model.{FeatureId}
+use engineering.core.geom.{Point2}
 
 struct Option2:
     key: text
     value: text
-
-struct Point2:
-    x: ExactLength
-    y: ExactLength
 
 struct Args:
     words: [text]
@@ -21,7 +19,8 @@ fn split_quoted(line: text) -> Result<[text], text>:
     var current = ""
     var inside = false
     var any = false
-    for ch in line.split(""):
+    for c in line.chars():
+        val ch = c.to_text()
         if ch == "\"":
             inside = not inside
             any = true
@@ -47,7 +46,7 @@ pub fn parse_args(line: text, unit: LengthUnit) -> Result<Args, text>:
             val key = at[0]
             for o in options:
                 if o.key == key: return Err("option {key} given twice")
-            options.push(Option2(key: key, value: token.substring(key.len() + 1, token.len())))
+            options.push(Option2(key: key, value: part(token, key.len() + 1, token.len())))
     Ok(Args(words: words, options: options, unit: unit))
 
 pub fn word(args: Args, index: i64) -> text:

@@ -8,6 +8,10 @@ struct Capability:
 pub fn capabilities() -> [Capability]:
     [
         Capability(name: "document", available: true, note: "versioned native file, revisioned commands, undo and redo"),
+        Capability(name: "drafting", available: true, note: "lines, polylines, arcs, circles, texts, linear dimensions, layers, static blocks with attributes, one layout"),
+        Capability(name: "dxf", available: true, note: "AC1015 ASCII, declared entity subset; other content is reported"),
+        Capability(name: "pdf-plot", available: true, note: "one page, layout scale, ASCII text"),
+        Capability(name: "drafting-hatch-snap-grip", available: false, note: "not built"),
         Capability(name: "solid-brep", available: false, note: "needs a geometry provider"),
         Capability(name: "solid-boolean", available: false, note: "needs a geometry provider"),
         Capability(name: "step-exchange", available: false, note: "needs a geometry provider"),

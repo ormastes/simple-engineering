@@ -1,0 +1,24 @@
+# Original fixture: one shop-floor wall with a door opening and three bays.
+# Lengths in mm. The opening starts 900 wide and becomes 1200 wide.
+new shop-floor unit=mm
+layer WALLS color=5
+layer DOORS color=1
+layer DIMS color=3
+layer NOTES color=8
+line layer=WALLS from=0,0 to=3000,0
+line layer=WALLS from=3900,0 to=9000,0
+polyline layer=WALLS points=0,200;0,6000;9000,6000;9000,200
+line layer=WALLS from=3000,0 to=3000,200
+line layer=WALLS from=3900,0 to=3900,200
+block BAY base=0,0
+polyline block=BAY points=0,0;1500,0;1500,1000;0,1000 closed=yes
+circle block=BAY center=750,500 radius=200
+attdef block=BAY tag=NAME at=100,100 height=150 default=SPARE
+insert BAY layer=NOTES at=1000,3000 attr.NAME=LATHE
+insert BAY layer=NOTES at=4000,3000 attr.NAME="MILL 2"
+insert BAY layer=NOTES at=8500,3000 rotation=90
+arc layer=DOORS center=3000,0 radius=900 start=270 end=0
+text layer=NOTES at=200,5500 height=250 value="SHOP FLOOR"
+dim layer=DIMS from=3000,0 to=3900,0 at=3000,-600
+dim layer=DIMS from=0,200 to=0,6000 at=-600,200 direction=vertical
+layout A3 paper=420,297 scale=1:50 view=10,20;400,260 center=4500,2800

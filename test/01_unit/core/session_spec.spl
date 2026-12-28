@@ -62,7 +62,7 @@ describe "versioned storage":
     it "saves and reopens every field, including reserved characters":
         val path = scratch("roundtrip.sdn")
         val s = Session.start("plan \"7\"", LengthUnit.Inch)
-        val odd = "a,b; c=d | \"q\" \\ 100% %2C #1\nline two \{x\}"
+        val odd = "a,b; c=d | \"q\" \\ 100% %2C #1\nline two \{x\} Größe 漢字"
         s.commit(Revision(n: 0), put(4, odd))
         expect(s.save(path).is_ok()).to_equal(true)
         val t = Session.start("other", LengthUnit.Millimetre)

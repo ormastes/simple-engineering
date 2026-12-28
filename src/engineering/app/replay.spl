@@ -1,10 +1,12 @@
 # Headless command replay. The same script always prints the same text.
 
+use engineering.core.slices.{part}
 use engineering.core.units.{LengthUnit, unit_from_name, unit_name}
 use engineering.core.model.{document_digest}
 use engineering.core.session.{Session}
 use engineering.core.storage.{read_text}
 use engineering.app.args.{Args, parse_args, word, option_or, only_options}
+use engineering.drafting.commands.{DRAFTING_VERBS, run_drafting}
 use engineering.app.capabilities.{capability_report}
 
 struct ReplayResult:
@@ -38,6 +40,7 @@ fn status_line(s: Session) -> text:
 pub fn run_command(s: Session, line: text) -> Result<text, text>:
     val args = parse_args(line, s.doc.unit)?
     if CORE_VERBS.contains(word(args, 0)): return run_core(s, args)
+    if DRAFTING_VERBS.contains(word(args, 0)): return run_drafting(s, args)
     Err("unknown command {word(args, 0)}")
 
 # "refuse <command>" states that the command must fail; the script stops when
@@ -58,7 +61,7 @@ pub fn replay_script(source: text) -> ReplayResult:
                 case Err(e): return ReplayResult(output: out + "line {number}: {line} -> error: {e}\n", ok: false)
             continue
         val must_fail = line.starts_with("refuse ")
-        val command = if must_fail: line.substring(7, line.len()) else: line
+        val command = if must_fail: part(line, 7, line.len()) else: line
         match run_command(session, command):
             case Ok(message):
                 if must_fail: return ReplayResult(output: out + "line {number}: {command} -> was not refused: {message}\n", ok: false)
@@ -76,7 +79,14 @@ fn start_document(line: text) -> Result<Session, text>:
     if word(args, 1) == "": return Err("a document needs a name")
     Ok(Session.start(word(args, 1), unit.unwrap()))
 
+# Several files run as one script in one session.
+pub fn replay_files(paths: [text]) -> ReplayResult:
+    var source = ""
+    for path in paths:
+        match read_text(path):
+            case Ok(content): source = source + content + "\n"
+            case Err(e): return ReplayResult(output: "error: {e}\n", ok: false)
+    replay_script(source)
+
 pub fn replay_file(path: text) -> ReplayResult:
-    match read_text(path):
-        case Ok(source): replay_script(source)
-        case Err(e): ReplayResult(output: "error: {e}\n", ok: false)
+    replay_files([path])

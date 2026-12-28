@@ -6,6 +6,7 @@
 
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{file_write, file_read_text, file_exists, file_rename}
+use engineering.core.slices.{part}
 use engineering.core.units.{unit_name, unit_from_name, parse_whole}
 use engineering.core.model.{Document, DocumentId, FeatureId, Revision, Record, Field, escape_value, unescape_value}
 
@@ -28,12 +29,12 @@ pub fn encode_document(doc: Document) -> text:
 
 fn quoted(raw: text) -> Result<text, text>:
     if raw.len() < 2 or not raw.starts_with("\"") or not raw.ends_with("\""): return Err("expected quoted text")
-    Ok(unescape_value(raw.substring(1, raw.len() - 1)))
+    Ok(unescape_value(part(raw, 1, raw.len() - 1)))
 
 fn header_value(lines: [text], index: i64, key: text) -> Result<text, text>:
     val prefix = "    {key}: "
     if index >= lines.len() or not lines[index].starts_with(prefix): return Err("damaged document: missing {key}")
-    Ok(lines[index].substring(prefix.len(), lines[index].len()))
+    Ok(part(lines[index], prefix.len(), lines[index].len()))
 
 fn header_whole(lines: [text], index: i64, key: text) -> Result<i64, text>:
     val raw = header_value(lines, index, key)?
@@ -48,7 +49,7 @@ fn decode_record(line: text) -> Result<Record, text>:
     if id.is_none(): return Err("damaged record ID: {line}")
     val kind = quoted(cells[1])?
     if cells[2].len() < 2: return Err("damaged record: {line}")
-    val body = cells[2].substring(1, cells[2].len() - 1)
+    val body = part(cells[2], 1, cells[2].len() - 1)
     var fields: [Field] = []
     if body != "":
         for item in body.split(";"):
@@ -70,8 +71,8 @@ pub fn decode_document(source: text) -> Result<Document, text>:
     if count < 9 or lines[count - 1] != "" or not lines[count - 2].starts_with("seal: "):
         return Err("truncated document: no seal")
     val seal_line = lines[count - 2] + "\n"
-    val body = text_lf.substring(0, text_lf.len() - seal_line.len())
-    val seal = quoted(lines[count - 2].substring(6, lines[count - 2].len()))?
+    val body = part(text_lf, 0, text_lf.len() - seal_line.len())
+    val seal = quoted(part(lines[count - 2], 6, lines[count - 2].len()))?
     if seal != sha256_text(body): return Err("damaged document: seal does not match the content")
     val name = quoted(header_value(lines, 2, "document_id")?)?
     val unit = unit_from_name(quoted(header_value(lines, 3, "unit")?)?)

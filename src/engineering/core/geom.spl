@@ -1,0 +1,53 @@
+# Plane points in exact lengths, and rotation by an exact angle.
+
+use std.common.math.special.{sin_f64, cos_f64}
+use engineering.core.units.{ExactLength, ExactAngle}
+
+struct Point2:
+    x: ExactLength
+    y: ExactLength
+
+pub fn point_nm(x: i64, y: i64) -> Point2:
+    Point2(x: ExactLength(nm: x), y: ExactLength(nm: y))
+
+pub fn add_points(a: Point2, b: Point2) -> Point2:
+    point_nm(a.x.nm + b.x.nm, a.y.nm + b.y.nm)
+
+pub fn sub_points(a: Point2, b: Point2) -> Point2:
+    point_nm(a.x.nm - b.x.nm, a.y.nm - b.y.nm)
+
+pub fn same_point(a: Point2, b: Point2) -> bool:
+    a.x.nm == b.x.nm and a.y.nm == b.y.nm
+
+pub fn normalize_angle(angle: ExactAngle) -> ExactAngle:
+    val turn = 360000000
+    ExactAngle(udeg: ((angle.udeg % turn) + turn) % turn)
+
+pub fn radians(angle: ExactAngle) -> f64:
+    (angle.udeg as f64) / 1000000.0 * 3.141592653589793 / 180.0
+
+pub fn round_nm(value: f64) -> i64:
+    if value < 0.0: return 0 - ((0.5 - value) as i64)
+    (value + 0.5) as i64
+
+# Exact for quarter turns, nearest nanometre otherwise.
+pub fn rotate_point(p: Point2, angle: ExactAngle) -> Point2:
+    val a = normalize_angle(angle).udeg
+    if a == 0: return p
+    if a == 90000000: return point_nm(0 - p.y.nm, p.x.nm)
+    if a == 180000000: return point_nm(0 - p.x.nm, 0 - p.y.nm)
+    if a == 270000000: return point_nm(p.y.nm, 0 - p.x.nm)
+    val c = cos_f64(radians(angle))
+    val s = sin_f64(radians(angle))
+    val x = p.x.nm as f64
+    val y = p.y.nm as f64
+    point_nm(round_nm(x * c - y * s), round_nm(x * s + y * c))
+
+# value * num / den to the nearest integer. Inputs up to 1000 km and scale
+# terms up to 10^6 are split so the product stays inside i64.
+pub fn scale_nearest(value: i64, num: i64, den: i64) -> i64:
+    val negative = value < 0
+    val v = if negative: 0 - value else: value
+    val low = (v % den) * num
+    val out = (v / den) * num + (low * 2 + den) / (den * 2)
+    if negative: 0 - out else: out

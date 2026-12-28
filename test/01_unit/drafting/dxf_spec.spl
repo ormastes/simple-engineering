@@ -1,0 +1,199 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.core.units.{LengthUnit}
+use engineering.core.session.{Session}
+use engineering.core.model.{record_text, Record}
+use engineering.app.replay.{run_command}
+use engineering.drafting.dxf_write.{write_dxf}
+use engineering.drafting.dxf_read.{read_dxf, losses_text}
+
+# --- A second DXF reader, written for this spec only: plain group codes. ---
+
+struct Group:
+    code: text
+    value: text
+
+fn groups(source: text) -> [Group]:
+    val lines = source.split("\n")
+    var out: [Group] = []
+    var i = 0
+    while i + 1 < lines.len():
+        out.push(Group(code: lines[i], value: lines[i + 1]))
+        i = i + 2
+    out
+
+# The nth object of a type after the start of a section, as "code=value" rows.
+fn object_rows(all: [Group], section: text, kind: text, nth: i64) -> [text]:
+    var out: [text] = []
+    var inside = false
+    var seen = 0
+    var taking = false
+    for i in 0..all.len():
+        val g = all[i]
+        if g.code == "0":
+            taking = false
+            if g.value == "SECTION": inside = all[i + 1].value == section
+            elif inside and g.value == kind:
+                if seen == nth: taking = true
+                seen = seen + 1
+        elif taking: out.push("{g.code}={g.value}")
+    out
+
+fn count_kind(all: [Group], section: text, kind: text) -> i64:
+    var n = 0
+    while object_rows(all, section, kind, n).len() > 0: n = n + 1
+    n
+
+fn fixture() -> Session:
+    val s = Session.start("shop-floor", LengthUnit.Millimetre)
+    for line in file_read_text("test/fixtures/shop_floor.cmds").replace("\r", "").split("\n"):
+        if line == "" or line.starts_with("#") or line.starts_with("new "): continue
+        val done = run_command(s, line)
+        if done.is_err(): print "{line}: {done.unwrap_err()}"
+    s
+
+# Records without their IDs; an insert that states no value for an attribute
+# compares as one that states the default, because DXF always writes a value.
+fn contents(records: [Record]) -> text:
+    var out: [text] = []
+    for r in records:
+        var row = record_text(r)
+        row = row.substring(row.index_of("|"), row.len())
+        if row.ends_with("|attributes="): row = row + "NAME%3DSPARE"
+        out.push(row)
+    out.sort()
+    out.join("\n")
+
+describe "DXF export of the shop-floor plan":
+    val s = fixture()
+    val all = groups(write_dxf(s.doc).unwrap())
+
+    it "declares AC1015 and millimetres":
+        val header = object_rows(all, "HEADER", "SECTION", 0)
+        expect(all[2].value).to_equal("$ACADVER")
+        expect(all[3].value).to_equal("AC1015")
+        var units = ""
+        for i in 0..all.len():
+            if all[i].value == "$INSUNITS": units = all[i + 1].code + "=" + all[i + 1].value
+        expect(units).to_equal("70=4")
+        expect(all[all.len() - 1].value).to_equal("EOF")
+
+    it "writes each entity type with its layer and coordinates":
+        expect(count_kind(all, "ENTITIES", "LINE")).to_equal(4)
+        expect(count_kind(all, "ENTITIES", "LWPOLYLINE")).to_equal(1)
+        expect(count_kind(all, "ENTITIES", "INSERT")).to_equal(3)
+        expect(count_kind(all, "ENTITIES", "DIMENSION")).to_equal(2)
+        val right_wall = object_rows(all, "ENTITIES", "LINE", 1)
+        for row in ["8=WALLS", "10=3900", "20=0", "11=9000", "21=0"]: assert_true(right_wall.contains(row))
+        val arc = object_rows(all, "ENTITIES", "ARC", 0)
+        for row in ["8=DOORS", "10=3000", "40=900", "50=270", "51=0"]: assert_true(arc.contains(row))
+
+    it "defines the reused block once and carries each attribute value":
+        expect(object_rows(all, "BLOCKS", "ATTDEF", 1).len()).to_equal(0)
+        assert_true(object_rows(all, "BLOCKS", "ATTDEF", 0).contains("2=NAME"))
+        assert_true(object_rows(all, "ENTITIES", "ATTRIB", 0).contains("1=LATHE"))
+        assert_true(object_rows(all, "ENTITIES", "ATTRIB", 1).contains("1=MILL 2"))
+        val third = object_rows(all, "ENTITIES", "ATTRIB", 2)
+        assert_true(third.contains("1=SPARE"))
+        # slot (100,100) turned 90 degrees about the insert at (8500,3000)
+        assert_true(third.contains("10=8400"))
+        assert_true(third.contains("20=3100"))
+
+    it "writes layer colors and a 1:50 view of the model":
+        val layer = object_rows(all, "TABLES", "LAYER", 1)
+        assert_true(layer.contains("2=WALLS"))
+        assert_true(layer.contains("62=5"))
+        val view = object_rows(all, "ENTITIES", "VIEWPORT", 1)
+        # 260 mm of paper shows 13000 mm of model
+        assert_true(view.contains("41=260"))
+        assert_true(view.contains("45=13000"))
+
+    it "gives every object a handle that is used once":
+        var handles: [text] = []
+        var twice = 0
+        for i in 0..all.len():
+            if all[i].code == "5" and all[i - 1].value != "$HANDSEED" or all[i].code == "105":
+                if handles.contains(all[i].value): twice = twice + 1
+                handles.push(all[i].value)
+        expect(twice).to_equal(0)
+        expect(handles.len()).to_be_greater_than(40)
+
+    it "states every written dimension value from its two points":
+        assert_true(object_rows(all, "ENTITIES", "DIMENSION", 0).contains("42=900"))
+        assert_true(object_rows(all, "ENTITIES", "DIMENSION", 1).contains("42=5800"))
+
+describe "changing the opening":
+    it "stretches the right jamb, its wall and the dimension from 900 to 1200":
+        val s = fixture()
+        run_command(s, "stretch window=3800,-10;4000,300 by=300,0")
+        val all = groups(write_dxf(s.doc).unwrap())
+        assert_true(object_rows(all, "ENTITIES", "LINE", 1).contains("10=4200"))
+        assert_true(object_rows(all, "ENTITIES", "LINE", 3).contains("11=4200"))
+        assert_true(object_rows(all, "ENTITIES", "LINE", 0).contains("11=3000"))
+        val dim = object_rows(all, "ENTITIES", "DIMENSION", 0)
+        assert_true(dim.contains("42=1200"))
+        assert_true(dim.contains("14=4200"))
+        run_command(s, "undo")
+        assert_true(object_rows(groups(write_dxf(s.doc).unwrap()), "ENTITIES", "DIMENSION", 0).contains("42=900"))
+
+describe "DXF import":
+    it "reads back every record of the exported plan with nothing lost":
+        val s = fixture()
+        val back = read_dxf(write_dxf(s.doc).unwrap(), None).unwrap()
+        expect(losses_text(back.losses)).to_equal("")
+        expect(back.records.len()).to_equal(21)
+        expect(contents(back.records)).to_equal(contents(s.doc.records))
+
+    it "round-trips an inch drawing exactly, including text outside ASCII":
+        val s = Session.start("inch", LengthUnit.Inch)
+        run_command(s, "layer A color=2 linetype=HIDDEN")
+        run_command(s, "line layer=A from=0.1,0.2 to=1mm,33.3mm")
+        run_command(s, "text layer=A at=0,0 height=0.125 value=Größe")
+        run_command(s, "layout S paper=297,210 scale=2:1 view=10,20;277,180 center=1,1")
+        val source = write_dxf(s.doc).unwrap()
+        assert_true(source.contains("Gr\\U+00F6\\U+00DFe"))
+        val back = read_dxf(source, None).unwrap()
+        expect(losses_text(back.losses)).to_equal("")
+        expect(contents(back.records)).to_equal(contents(s.doc.records))
+
+val HEAD = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+val TAIL = "0\nENDSEC\n0\nEOF\n"
+
+fn losses_of(body: text) -> text:
+    losses_text(read_dxf(HEAD + body + TAIL, None).unwrap().losses)
+
+describe "content outside the declared subset":
+    it "names an unsupported entity and each property it cannot keep":
+        expect(losses_of("0\nSPLINE\n8\n0\n70\n8\n")).to_equal("line 19: SPLINE entity on layer 0")
+        expect(losses_of("0\nLINE\n8\n0\n62\n1\n10\n0\n20\n0\n11\n5\n21\n0\n")).to_equal("line 23: LINE group 62 = 1")
+        expect(losses_of("0\nLINE\n8\n0\n10\n0\n20\n0\n30\n7\n11\n5\n21\n0\n")).to_equal("line 27: LINE group 30 = 7")
+        expect(losses_of("0\nLWPOLYLINE\n8\n0\n90\n2\n70\n0\n10\n0\n20\n0\n42\n1\n10\n5\n20\n0\n")).to_contain("LWPOLYLINE group 42 = 1")
+        expect(losses_of("0\nINSERT\n8\n0\n2\nNOPE\n10\n0\n20\n0\n41\n2\n")).to_contain("INSERT group 41 = 2")
+        expect(losses_of("0\nLINE\n8\n0\n10\n0\n20\n0\n11\n5\n21\n0\n")).to_equal("")
+
+    it "refuses other versions, missing units and a truncated file":
+        val good = HEAD + TAIL
+        expect(read_dxf(good, None).is_ok()).to_equal(true)
+        expect(read_dxf(good.replace("AC1015", "AC1032"), None).unwrap_err()).to_contain("AC1032 is not supported")
+        expect(read_dxf(good.replace("70\n4", "70\n0"), None).unwrap_err()).to_contain("states no unit")
+        expect(read_dxf(good.replace("70\n4", "70\n0"), Some(LengthUnit.Inch)).is_ok()).to_equal(true)
+        expect(read_dxf(good.substring(0, good.len() - 6), None).unwrap_err()).to_contain("truncated")
+
+    it "refuses to export over a source that holds an unsupported entity, and leaves it unchanged":
+        dir_create_all("build/test")
+        val path = "build/test/foreign.dxf"
+        val source = HEAD + "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n5\n21\n0\n0\nHATCH\n8\nW\n" + TAIL
+        file_write(path, source)
+        val s = Session.start("f", LengthUnit.Millimetre)
+        val imported = run_command(s, "import-dxf {path}").unwrap()
+        expect(imported).to_contain("NOT KEPT: line 31: HATCH entity on layer W")
+        run_command(s, "layout S paper=297,210 scale=1:1 view=10,20;277,180 center=0,0")
+        val refused = run_command(s, "export-dxf {path}")
+        expect(refused.is_err()).to_equal(true)
+        expect(refused.unwrap_err()).to_contain("HATCH entity on layer W")
+        expect(file_read_text(path)).to_equal(source)
+        expect(run_command(s, "export-dxf build/test/other.dxf").is_ok()).to_equal(true)
+        expect(run_command(s, "save {path}").is_err()).to_equal(true)
+        expect(run_command(s, "plot {path}").is_err()).to_equal(true)
+        expect(file_read_text(path)).to_equal(source)
