@@ -113,8 +113,10 @@ jobs:
           echo "Compile check PASS (src/main.spl)"
 
           # std.spec imports compiler modules, and the runner starts src/app tools.
-          cp -RL "$PWD/_simple_stdlib/src/compiler" src/compiler
-          cp -RL "$PWD/_simple_stdlib/src/app" src/app
+          # Links to example tools outside the sparse checkout are dropped.
+          cp -R "$PWD/_simple_stdlib/src/compiler" src/compiler
+          cp -R "$PWD/_simple_stdlib/src/app" src/app
+          find src/app src/compiler -xtype l -delete
           failed=0
           for spec in $(find test -name '*_spec.spl' | sort); do
             log="$RUNNER_TEMP/spec.log"
