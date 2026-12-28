@@ -127,7 +127,7 @@ jobs:
               grep '^SPEC FILE VERDICT:' "$log" | tail -n 1
             else
               echo "::error::$spec failed (rc=$rc)"
-              tail -n 40 "$log"
+              grep -vE '^\[(WARN|build|hir-|bootstrap-)|^$' "$log" | tail -n 60 | cut -c1-1500
               failed=1
             fi
           done
