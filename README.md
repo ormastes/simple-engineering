@@ -17,7 +17,7 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 | Part | One plate with through holes and rounded pockets, driven by parameters; volume, mass and box | Closed-form plate model, not a solid model |
 | Assembly | Planar and concentric mates between plates, BOM | |
 | Part drawings | Top, front and right view, and full sections at an X or Y position with the cut material hatched; both follow the part | Views need a rectangular outline. A section shows only what the plane cuts: no edges behind it and no cutting line in the other views |
-| CAM | Facing, pocket, profile and drilling on one virtual three-axis mill; height-map replay; refuses tool or holder collision, travel violation, stale geometry and unsupported commands | Simulation only; see below |
+| CAM | Facing, pocket, profile and drilling on one virtual three-axis mill; height-map replay; refuses tool or holder collision, travel violation, moves below the stock without `through=`, stale geometry and unsupported commands | Simulation only; see below |
 | Release | Dependency graph, manifest with SHA-256 hashes, review bound to those hashes, offline bundle; a part change makes only its own artifacts stale and blocks the release | The review names a person but does not authenticate them |
 | Surfaces | Non-rational B-spline curve and surface evaluation; position, normal and curvature gap at a seam | Sampled maxima, no trimming or editing |
 
@@ -28,7 +28,7 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 - The program text starts with `SIMULATION ONLY - NOT A MACHINE PROGRAM`, uses words no controller knows and is written only to `*.simulation.txt`. There is no G-code writer.
 - Moves are level or vertical. A pocket needs a tool of exactly twice its corner radius; a profile needs a rectangular outline; a drill needs the diameter of its hole.
 - The replay judges cells by their centre. Cells on a feature boundary are counted but not judged, so a gouge, leftover or stock contact smaller than a cell can go unseen. Fixture contact is computed exactly from boxes. Tool changes, spindle, feeds and forces are not modelled.
-- A cut below the bottom of the stock is refused. A drill or profile operation may state `through=<depth>`; it then cuts that far below the stock and no further, and fixtures and travel are still checked there.
+- A cut or rapid move below the bottom of the stock is refused, beside the stock too. A drill or profile operation may state `through=<depth>`; it then goes that far below the stock and no further, and fixtures and travel are still checked there.
 - A bundle check proves that the files agree with each other, not who made them.
 
 ## What is unavailable

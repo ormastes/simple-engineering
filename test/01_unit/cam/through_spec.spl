@@ -34,18 +34,21 @@ describe "a cut below the stock":
 
     it "is refused unless the step allows it, and reaching the bottom is not below it":
         val plunge = [move(true, 6, 6, 10000), move(false, 6, 6, -1), move(true, 6, 6, 10000)]
-        expect(replayed(s, 0, plunge)).to_equal("op move 2: cut at Z -0.001 is below the stock, which ends at 0; the operation does not allow through-cutting")
+        expect(replayed(s, 0, plunge)).to_equal("op move 2: move at Z -0.001 is below the stock, which ends at 0; the operation does not allow through-cutting")
         # Cell centres at 5 and 7 are sqrt 2 from the hole centre: 4 cells of
         # 2 x 2 x 4 mm, however deep the drill goes.
         expect(replayed(s, 1, plunge)).to_equal("ok 3 removed 64 gouged 0")
         expect(replayed(s, 0, [move(true, 6, 6, 10000), move(false, 6, 6, 0), move(true, 6, 6, 10000)])).to_equal("ok 3 removed 64 gouged 0")
 
     it "is refused deeper than the step allows":
-        expect(replayed(s, 1000, [move(true, 6, 6, 10000), move(false, 6, 6, -1001)])).to_contain("cut at Z -1.001 is below the stock, which ends at 0; the operation allows through-cutting to -1")
+        expect(replayed(s, 1000, [move(true, 6, 6, 10000), move(false, 6, 6, -1001)])).to_contain("move at Z -1.001 is below the stock, which ends at 0; the operation allows through-cutting to -1")
 
-    it "is refused beside the stock and on the way up from below":
-        expect(replayed(s, 0, [move(true, 20, 6, 10000), move(true, 20, 6, -500), move(false, 25, 6, -500)])).to_contain("op move 3: cut at Z -0.5 is below the stock")
-        expect(replayed(s, 0, [move(true, 20, 6, 10000), move(true, 20, 6, -500), move(false, 20, 6, 10000)])).to_contain("op move 3: cut at Z -0.5 is below the stock")
+    it "is refused beside the stock, on the way up, and as a rapid into an open hole":
+        val plunge = [move(true, 20, 6, 10000), move(true, 20, 6, -500)]
+        expect(replayed(s, 0, plunge)).to_contain("op move 2: move at Z -0.5 is below the stock")
+        expect(replayed(s, 500, plunge + [move(false, 25, 6, -500), move(false, 25, 6, 10000)])).to_equal("ok 4 removed 0 gouged 0")
+        val drilled = [move(true, 6, 6, 10000), move(false, 6, 6, 0), move(true, 6, 6, 10000), move(true, 6, 6, -5000)]
+        expect(replayed(s, 0, drilled)).to_contain("op move 4: move at Z -5 is below the stock")
 
     it "still meets a fixture under the stock":
         val t = plate()

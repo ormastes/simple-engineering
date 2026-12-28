@@ -133,13 +133,14 @@ fn travel_error(setup: Setup, m: Move) -> text?:
     None
 
 # The height map ends at the bottom of the stock, so it cannot show what a
-# deeper cut would meet there.
+# deeper move would meet there. Rapid moves are held to the same depth, or one
+# could dive through a hole that is already open.
 fn depth_error(stock: Stock, s: Step, m: Move, from_z: i64) -> text?:
     val bottom = stock.setup.stock.low.z
     val z = lesser(from_z, m.z)
-    if m.rapid or z >= bottom - s.through: return None
+    if z >= bottom - s.through: return None
     val allowed = if s.through > 0: "the operation allows through-cutting to {shown(bottom - s.through)}" else: "the operation does not allow through-cutting"
-    Some("cut at Z {shown(z)} is below the stock, which ends at {shown(bottom)}; {allowed}")
+    Some("move at Z {shown(z)} is below the stock, which ends at {shown(bottom)}; {allowed}")
 
 fn contact_error(stock: Stock, tool: Tool, ax: i64, ay: i64, m: Move, from_z: i64) -> text?:
     val z = lesser(from_z, m.z)
