@@ -69,3 +69,10 @@ describe "headless replay":
         expect(result.ok).to_equal(true)
         assert_true(result.output.contains("rebuild -> rebuilt drawing:CLIP bom:MAIN\n"))
         assert_true(result.output.contains("verify-bundle build/release-2 -> bundle build/release-2: 4 files match"))
+
+    it "measures the seams of the parabolic sheet":
+        val result = replay_file("test/fixtures/surface.cmds")
+        expect(result.ok).to_equal(true)
+        assert_true(result.output.contains("seam a=A.u1 b=FLIPPED.u0 reversed=yes -> largest sampled gaps: position 0 mm, normal 0 deg, curvature 0 1/mm"))
+        assert_true(result.output.contains("seam a=A.u1 b=TANGENT.u0 -> largest sampled gaps: position 0 mm, normal 0 deg, curvature 0.178885 1/mm"))
+        assert_true(result.output.contains("seam a=A.u1 b=LEVEL.u0 -> largest sampled gaps: position 0.02 mm, normal 63.434949 deg"))
