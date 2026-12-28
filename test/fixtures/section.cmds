@@ -1,0 +1,42 @@
+# Original fixture: a 30 x 20 x 8 plate with a 10 mm hole and one pocket,
+# drawn, cut along the line CUT, hatched, exchanged and drilled through.
+new section unit=mm
+param CUT 10
+material ALU density=2700
+part P material=ALU
+point P a at=0,0
+point P b at=30,0
+point P c at=30,20
+point P d at=0,20
+constrain P coincident a=a b=origin
+constrain P horizontal a=a b=b
+constrain P vertical a=b b=c
+constrain P horizontal a=d b=c
+constrain P vertical a=a b=d
+constrain P distance a=a b=b value=30
+constrain P distance a=b b=c value=20
+plate P outline=a,b,c,d thickness=8
+hole P h x=8 y=10 diameter=10
+pocket P k x=16 y=4 width=12 height=12 corner=5 depth=3
+layout A4 paper=297,210 scale=1:1 view=10,20;277,180 center=60,0
+drawing P at=0,0
+section A part=P y=CUT at=0,-40
+refuse section B part=P y=20 at=0,-80
+snap at=3.2,-31.9 aperture=0.5
+snap at=60,60 aperture=0.5
+set CUT 15
+stale
+rebuild
+snap at=3.2,-31.9 aperture=0.5
+circle center=200,0 radius=5
+refuse hatch boundary=1 angle=0 spacing=1
+export-dxf build/section.dxf
+plot build/section.pdf
+machine VM travel=200,200,100
+stock P low=0,0,0 high=30,20,8 origin=50,50,30 clearance=15 cell=2
+tool D10 kind=drill diameter=10 flute=20 stickout=40 holder=20
+operation bore kind=drill tool=D10 feed=100 feature=h through=2
+fixture table low=0,0,-10 high=30,20,-1
+refuse simulate
+new back unit=mm
+import-dxf build/section.dxf

@@ -7,21 +7,22 @@
 use std.common.crypto.sha256.{sha256_text}
 use engineering.core.units.{ExactLength, unit_name}
 use engineering.core.geom.{Point2}
-use engineering.core.model.{Document, FeatureId, Record, ChangeSet, Field, field, length_field, field_or, field_length, find_named, records_of, records_digest}
+use engineering.core.model.{Document, FeatureId, Record, ChangeSet, Field, field, length_field, field_or, field_length, find_named, records_of, records_digest, with_field}
 use engineering.core.session.{Session}
-use engineering.app.args.{Args, word, need_point, only_options}
-use engineering.drafting.entities.{Entity, entity_record, layer_record, ENTITY_KINDS}
+use engineering.app.args.{Args, word, option, need, need_point, only_options}
+use engineering.drafting.entities.{Entity, Layer, entity_record, layer_record, ENTITY_KINDS}
 use engineering.drafting.render.{dimension_text_height}
-use engineering.mech.part.{evaluate_part, plate_digest}
+use engineering.mech.part.{evaluate_part, evaluate_length, plate_digest}
 use engineering.mech.assembly.{bill_of_materials}
 use engineering.mech.commands.{bom_text}
 use engineering.cam.job.{job_source}
 use engineering.cam.simulate.{report_text}
 use engineering.cam.commands.{check_job}
 use engineering.mech.views.{plate_views, view_layers}
+use engineering.mech.section.{SectionPlane, plate_section, section_layers}
 
-val ARTIFACT_KINDS = ["drawing", "bom", "toolpath"]
-val ARTIFACT_VERBS = ["drawing", "bom", "toolpath", "rebuild", "stale"]
+val ARTIFACT_KINDS = ["drawing", "section", "bom", "toolpath"]
+val ARTIFACT_VERBS = ["drawing", "section", "bom", "toolpath", "rebuild", "stale"]
 
 # Records to write and remove for one regenerated artifact.
 struct Regenerated:
@@ -35,6 +36,10 @@ pub fn present_source(doc: Document, artifact: Record) -> Result<text, text>:
     if artifact.kind == "drawing":
         val plate = evaluate_part(doc, name)?
         return Ok(sha256_text("drawing;{plate_digest(plate)};{dimension_text_height(doc).nm};{unit_name(doc.unit)};{field_or(artifact, "at_x", "")};{field_or(artifact, "at_y", "")}"))
+    if artifact.kind == "section":
+        val plate = evaluate_part(doc, field_or(artifact, "part", ""))?
+        val offset = evaluate_length(doc, field_or(artifact, "offset", ""))?
+        return Ok(sha256_text("section;{name};{plate_digest(plate)};{field_or(artifact, "axis", "")};{offset.nm};{dimension_text_height(doc).nm};{unit_name(doc.unit)};{field_or(artifact, "at_x", "")};{field_or(artifact, "at_y", "")}"))
     if artifact.kind == "bom":
         var out = "bom"
         for r in records_of(doc, "occurrence"):
@@ -46,7 +51,7 @@ pub fn present_source(doc: Document, artifact: Record) -> Result<text, text>:
 
 # Hash of what the artifact contains, as opposed to what it was made from.
 pub fn artifact_content(doc: Document, artifact: Record) -> text:
-    if artifact.kind == "drawing":
+    if artifact.kind == "drawing" or artifact.kind == "section":
         val origin = artifact_name(artifact)
         return records_digest(doc.records.filter(\r: ENTITY_KINDS.contains(r.kind) and field_or(r, "origin", "") == origin))
     if artifact.kind == "bom": return sha256_text(field_or(artifact, "content", ""))
@@ -73,11 +78,18 @@ fn generated_ids(doc: Document, origin: text) -> [FeatureId]:
     out
 
 # Entity IDs are reused in order, so a rebuild changes as little as possible.
-fn regenerate_drawing(doc: Document, artifact: Record, first_id: i64) -> Result<Regenerated, text>:
+fn drawn_entities(doc: Document, artifact: Record, at: Point2, origin: text) -> Result<[Entity], text>:
     val name = field_or(artifact, "name", "")
+    val height = dimension_text_height(doc)
+    if artifact.kind == "drawing": return plate_views(evaluate_part(doc, name)?, at, origin, height, doc.unit)
+    val offset = evaluate_length(doc, field_or(artifact, "offset", ""))?
+    val plane = if field_or(artifact, "axis", "") == "x": SectionPlane.AtX(offset) else: SectionPlane.AtY(offset)
+    plate_section(evaluate_part(doc, field_or(artifact, "part", ""))?, name, plane, at, origin, height, doc.unit)
+
+fn regenerate_drawing(doc: Document, artifact: Record, first_id: i64) -> Result<Regenerated, text>:
     val origin = artifact_name(artifact)
     val at = Point2(x: field_length(artifact, "at_x")?, y: field_length(artifact, "at_y")?)
-    val entities = plate_views(evaluate_part(doc, name)?, at, origin, dimension_text_height(doc), doc.unit)?
+    val entities = drawn_entities(doc, artifact, at, origin)?
     var next_id = first_id
     var puts: [Record] = []
     val old = generated_ids(doc, origin)
@@ -89,11 +101,11 @@ fn regenerate_drawing(doc: Document, artifact: Record, first_id: i64) -> Result<
         puts.push(entity_record(Entity(id: id, layer: e.layer, block: "", origin: origin, shape: e.shape)))
     var removes: [FeatureId] = []
     for i in entities.len()..old.len(): removes.push(old[i])
-    puts.push(Record(id: artifact.id, kind: "drawing", fields: [field("name", name), length_field("at_x", at.x), length_field("at_y", at.y), field("source", present_source(doc, artifact)?)]))
+    puts.push(with_field(artifact, "source", present_source(doc, artifact)?))
     Ok(Regenerated(puts: puts, removes: removes, next_id: next_id))
 
 fn regenerate(doc: Document, artifact: Record, first_id: i64) -> Result<Regenerated, text>:
-    if artifact.kind == "drawing": return regenerate_drawing(doc, artifact, first_id)
+    if artifact.kind == "drawing" or artifact.kind == "section": return regenerate_drawing(doc, artifact, first_id)
     if artifact.kind == "toolpath":
         val name = field_or(artifact, "name", "")
         val job = check_job(doc, name)?
@@ -115,21 +127,41 @@ fn commit_regenerated(s: Session, label: text, targets: [Record], extra: [Record
     s.commit(s.doc.revision, ChangeSet(label: label, puts: puts, removes: removes))?
     Ok(nil)
 
+# Adds the artifact, its entities and the layers they need; gives the number
+# of entities.
+fn commit_drawn(s: Session, kind: text, name: text, fields: [Field], needed: [Layer]) -> Result<i64, text>:
+    var id = s.doc.next_id
+    var extra: [Record] = []
+    for l in needed:
+        if find_named(s.doc, "layer", l.name).is_none():
+            extra.push(layer_record(FeatureId(n: id), l))
+            id = id + 1
+    val artifact = Record(id: FeatureId(n: id), kind: kind, fields: fields)
+    commit_regenerated(s, "{kind} {name}", [artifact], extra, id + 1)?
+    Ok(generated_ids(s.doc, "{kind}:{name}").len())
+
 fn add_drawing(s: Session, args: Args) -> Result<text, text>:
     only_options(args, ["at"])?
     val name = word(args, 1)
     evaluate_part(s.doc, name)?
     if find_named(s.doc, "drawing", name).is_some(): return Err("part {name} has a drawing; use rebuild")
     val at = need_point(args, "at")?
-    var id = s.doc.next_id
-    var extra: [Record] = []
-    for l in view_layers():
-        if find_named(s.doc, "layer", l.name).is_none():
-            extra.push(layer_record(FeatureId(n: id), l))
-            id = id + 1
-    val artifact = Record(id: FeatureId(n: id), kind: "drawing", fields: [field("name", name), length_field("at_x", at.x), length_field("at_y", at.y)])
-    commit_regenerated(s, "drawing {name}", [artifact], extra, id + 1)?
-    Ok("drawing {name}: {generated_ids(s.doc, "drawing:{name}").len()} entities")
+    val count = commit_drawn(s, "drawing", name, [field("name", name), length_field("at_x", at.x), length_field("at_y", at.y)], view_layers())?
+    Ok("drawing {name}: {count} entities")
+
+# x= or y= is a length or an expression of parameters, like the features of a
+# part, so the plane follows them.
+fn add_section(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["part", "x", "y", "at"])?
+    val name = word(args, 1)
+    if name == "" or name.contains(" "): return Err("a section needs a name without spaces")
+    if find_named(s.doc, "section", name).is_some(): return Err("section {name} exists; use rebuild")
+    if option(args, "x").is_some() == option(args, "y").is_some(): return Err("give x= or y= for the plane")
+    val axis = if option(args, "x").is_some(): "x" else: "y"
+    val at = need_point(args, "at")?
+    val fields = [field("name", name), field("part", need(args, "part")?), field("axis", axis), field("offset", need(args, axis)?), length_field("at_x", at.x), length_field("at_y", at.y)]
+    val count = commit_drawn(s, "section", name, fields, section_layers())?
+    Ok("section {name}: {count} entities")
 
 fn add_bom(s: Session, args: Args) -> Result<text, text>:
     only_options(args, [])?
@@ -159,6 +191,7 @@ fn names(records: [Record]) -> text:
 pub fn run_artifacts(s: Session, args: Args) -> Result<text, text>:
     val verb = word(args, 0)
     if verb == "drawing": return add_drawing(s, args)
+    if verb == "section": return add_section(s, args)
     if verb == "bom": return add_bom(s, args)
     if verb == "toolpath": return add_toolpath(s, args)
     only_options(args, [])?

@@ -1,0 +1,89 @@
+use std.spec
+use engineering.core.units.{LengthUnit}
+use engineering.core.session.{Session}
+use engineering.core.model.{Document, field_or, records_of}
+use engineering.app.replay.{run_command}
+
+# 30 x 20 x 8 plate; a 10 mm hole at (8,10); a pocket from (16,4) to (28,16),
+# 3 deep, with corners of radius 5.
+fn plate() -> Session:
+    val s = Session.start("p", LengthUnit.Millimetre)
+    for line in ["param CUT 10", "material M density=1000", "part P material=M", "point P a at=0,0", "point P b at=30,0", "point P c at=30,20", "point P d at=0,20", "constrain P coincident a=a b=origin", "constrain P horizontal a=a b=b", "constrain P vertical a=b b=c", "constrain P horizontal a=d b=c", "constrain P vertical a=a b=d", "constrain P distance a=a b=b value=30", "constrain P distance a=b b=c value=20", "plate P outline=a,b,c,d thickness=8", "hole P h x=8 y=10 diameter=10", "pocket P k x=16 y=4 width=12 height=12 corner=5 depth=3", "layout A4 paper=297,210 scale=1:1 view=10,20;277,180 center=0,0"]:
+        val done = run_command(s, line)
+        if done.is_err(): print "{line}: {done.unwrap_err()}"
+    s
+
+fn said(s: Session, command: text) -> text:
+    match run_command(s, command):
+        case Ok(m): m
+        case Err(e): "REFUSED {e}"
+
+# Cut outlines of a section, in millimetres, one text for each piece.
+fn pieces(doc: Document, origin: text) -> [text]:
+    var out: [text] = []
+    for r in records_of(doc, "polyline"):
+        if field_or(r, "origin", "") == origin: out.push(field_or(r, "points", "").replace("000000", ""))
+    out
+
+fn fills(doc: Document, origin: text) -> [text]:
+    var out: [text] = []
+    for r in records_of(doc, "hatch"):
+        if field_or(r, "origin", "") == origin: out.push(field_or(r, "loops", "").replace("000000", ""))
+    out
+
+describe "section of a plate":
+    val s = plate()
+
+    it "splits at the hole and steps down at the pocket":
+        # y 10: hole x 3 to 13, pocket x 16 to 28, floor at 5; drawn at x 100
+        expect(said(s, "section A part=P y=CUT at=100,0")).to_equal("section A: 5 entities")
+        expect(pieces(s.doc, "section:A")).to_equal(["100:0/103:0/103:8/100:8", "113:0/130:0/130:8/128:8/128:5/116:5/116:8/113:8"])
+        # the hatch fills exactly the cut material
+        expect(fills(s.doc, "section:A")).to_equal(pieces(s.doc, "section:A"))
+
+    it "follows the round walls away from their middle":
+        # y 13 is 3 off the hole centre: 8 -+ 4
+        said(s, "section B part=P y=13 at=0,0")
+        expect(pieces(s.doc, "section:B")[0]).to_equal("0:0/4:0/4:8/0:8")
+        # y 15 only touches the hole, and is 4 into the 5 mm corners of the
+        # pocket: the walls stand 5 - 3 = 2 further in, at 18 and 26
+        said(s, "section C part=P y=15 at=0,0")
+        expect(pieces(s.doc, "section:C")).to_equal(["0:0/30:0/30:8/26:8/26:5/18:5/18:8/0:8"])
+        # y 16 runs along the pocket wall and does not enter it
+        said(s, "section D part=P y=16 at=0,0")
+        expect(pieces(s.doc, "section:D")).to_equal(["0:0/30:0/30:8/0:8"])
+
+    it "cuts along Y as well":
+        said(s, "section E part=P x=8 at=0,0")
+        expect(pieces(s.doc, "section:E")).to_equal(["0:0/5:0/5:8/0:8", "15:0/20:0/20:8/15:8"])
+        said(s, "section F part=P x=22 at=0,0")
+        expect(pieces(s.doc, "section:F")).to_equal(["0:0/20:0/20:8/16:8/16:5/4:5/4:8/0:8"])
+
+    it "refuses a plane that misses the part or is not stated once":
+        expect(said(s, "section G part=P y=20 at=0,0")).to_contain("REFUSED part P: the plane at 20 does not cut it")
+        expect(said(s, "section G part=P x=-1 at=0,0")).to_contain("REFUSED part P: the plane at -1 does not cut it")
+        expect(said(s, "section G part=P at=0,0")).to_contain("REFUSED give x= or y=")
+        expect(said(s, "section G part=P x=1 y=1 at=0,0")).to_contain("REFUSED give x= or y=")
+        expect(said(s, "section A part=P x=1 at=0,0")).to_contain("REFUSED section A exists")
+        expect(said(s, "section G part=Q x=1 at=0,0")).to_contain("REFUSED no part Q")
+
+    it "goes stale with its part or its plane and is rebuilt":
+        val t = plate()
+        said(t, "section A part=P y=CUT at=100,0")
+        expect(said(t, "stale")).to_equal("all 1 artifacts are current")
+        said(t, "set CUT 15")
+        expect(said(t, "stale")).to_equal("stale: section:A")
+        expect(said(t, "rebuild")).to_equal("rebuilt section:A")
+        expect(pieces(t.doc, "section:A")).to_equal(["100:0/130:0/130:8/126:8/126:5/118:5/118:8/100:8"])
+        expect(fills(t.doc, "section:A").len()).to_equal(1)
+        expect(said(t, "stale")).to_equal("all 1 artifacts are current")
+        expect(said(t, "graph")).to_end_with("-> section:A")
+        said(t, "undo")
+        expect(pieces(t.doc, "section:A").len()).to_equal(2)
+
+    it "cuts a plate that is not a rectangle":
+        val t = plate()
+        # right triangle (0,0) (40,0) (40,30): at x 20 the slope is 15 high
+        for line in ["part T material=M", "point T a at=0,0", "point T b at=40,0", "point T c at=40,30", "constrain T coincident a=a b=origin", "constrain T horizontal a=a b=b", "constrain T vertical a=b b=c", "constrain T distance a=a b=b value=40", "constrain T distance a=b b=c value=30", "plate T outline=a,b,c thickness=5"]: said(t, line)
+        said(t, "section A part=T x=20 at=0,0")
+        expect(pieces(t.doc, "section:A")).to_equal(["0:0/15:0/15:5/0:5"])

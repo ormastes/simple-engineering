@@ -1,0 +1,118 @@
+# Full sections of a plate by one plane parallel to X or Y.
+#
+# Only what the plane cuts is drawn: one closed outline and one hatch for each
+# separate piece of cut material. Edges behind the plane are not drawn, and
+# the plane is not marked in the other views. A plane that only touches a hole
+# or a pocket wall does not cut it.
+
+use std.common.math.special.{sqrt_f64}
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length}
+use engineering.core.geom.{Point2, point_nm, round_nm}
+use engineering.core.model.{FeatureId}
+use engineering.drafting.entities.{Entity, Shape, Layer}
+use engineering.drafting.hatch.{HatchLoop, HatchFill, filled_spans}
+use engineering.mech.part.{Plate, Pocket, plate_box}
+use engineering.mech.views.{VISIBLE, SIZES, view_layers}
+
+val CUT_HATCH = "PART-HATCH"
+
+# The plane keeps one coordinate of the part. A section at X shows Y to the
+# right, like the right view; a section at Y shows X to the right, like the
+# front view.
+enum SectionPlane:
+    AtX(offset: ExactLength)
+    AtY(offset: ExactLength)
+
+pub fn section_layers() -> [Layer]:
+    view_layers() + [Layer(name: CUT_HATCH, color: 8, linetype: "CONTINUOUS")]
+
+# From and to along the plane inside a pocket; empty when it is not cut.
+# `keep` is across the plane and `run` along it.
+fn pocket_span(at: i64, keep_low: i64, keep_high: i64, run_low: i64, run_high: i64, corner: i64) -> [i64]:
+    if at <= keep_low or at >= keep_high: return []
+    var past = 0
+    if at < keep_low + corner: past = keep_low + corner - at
+    elif at > keep_high - corner: past = at - (keep_high - corner)
+    val inset = corner - round_nm(sqrt_f64(((corner - past) as f64) * ((corner + past) as f64)))
+    if run_low + inset >= run_high - inset: return []
+    [run_low + inset, run_high - inset]
+
+fn pocket_cut(p: Pocket, plane: SectionPlane) -> [i64]:
+    match plane:
+        case SectionPlane.AtX(c): pocket_span(c.nm, p.low.x.nm, p.high.x.nm, p.low.y.nm, p.high.y.nm, p.corner.nm)
+        case SectionPlane.AtY(c): pocket_span(c.nm, p.low.y.nm, p.high.y.nm, p.low.x.nm, p.high.x.nm, p.corner.nm)
+
+# Pockets are separate, so their spans never overlap.
+fn cut_pockets(plate: Plate, plane: SectionPlane) -> [[i64]]:
+    var out: [[i64]] = []
+    for p in plate.pockets:
+        val span = pocket_cut(p, plane)
+        if span.len() == 0: continue
+        val step = [span[0], span[1], plate.thickness.nm - p.depth.nm]
+        var next: [[i64]] = []
+        var placed = false
+        for old in out:
+            if not placed and old[0] < step[0]:
+                next.push(step)
+                placed = true
+            next.push(old)
+        if not placed: next.push(step)
+        out = next
+    out
+
+# The cut pieces from left to right, counterclockwise, in the coordinate along
+# the plane and the height above the bottom face.
+pub fn cut_profiles(plate: Plate, plane: SectionPlane) -> [[Point2]]:
+    var loops = [HatchLoop.Ring(plate.outline)]
+    for h in plate.holes: loops.push(HatchLoop.Disc(h.center, ExactLength(nm: h.diameter.nm / 2)))
+    val b = plate_box(plate)
+    val solid = match plane:
+        case SectionPlane.AtX(c): if c.nm <= b.low_x or c.nm >= b.high_x: [] else: filled_spans(loops, point_nm(c.nm, 0), ExactAngle(udeg: 90000000))
+        case SectionPlane.AtY(c): if c.nm <= b.low_y or c.nm >= b.high_y: [] else: filled_spans(loops, point_nm(0, c.nm), ExactAngle(udeg: 0))
+    # Highest first, because the top edge runs back from right to left.
+    val steps = cut_pockets(plate, plane)
+    val top = plate.thickness.nm
+    var out: [[Point2]] = []
+    var i = 0
+    while i + 1 < solid.len():
+        val from_u = solid[i]
+        val to_u = solid[i + 1]
+        var piece = [point_nm(from_u, 0), point_nm(to_u, 0), point_nm(to_u, top)]
+        for s in steps:
+            if s[0] < from_u or s[1] > to_u: continue
+            piece.push(point_nm(s[1], top))
+            piece.push(point_nm(s[1], s[2]))
+            piece.push(point_nm(s[0], s[2]))
+            piece.push(point_nm(s[0], top))
+        piece.push(point_nm(from_u, top))
+        out.push(piece)
+        i = i + 2
+    out
+
+# The lower left corner of the section is at `at`. IDs are left at zero.
+pub fn plate_section(plate: Plate, name: text, plane: SectionPlane, at: Point2, origin: text, text_height: ExactLength, unit: LengthUnit) -> Result<[Entity], text>:
+    val b = plate_box(plate)
+    var axis = "X"
+    var left = b.low_y
+    var offset = ExactLength(nm: 0)
+    match plane:
+        case SectionPlane.AtX(c): offset = c
+        case SectionPlane.AtY(c):
+            axis = "Y"
+            left = b.low_x
+            offset = c
+    val pieces = cut_profiles(plate, plane)
+    if pieces.len() == 0: return Err("part {plate.name}: the plane at {format_length(offset, unit)} does not cut it")
+    var out: [Entity] = []
+    for piece in pieces:
+        val placed = piece.map(\p: point_nm(at.x.nm + p.x.nm - left, at.y.nm + p.y.nm))
+        out.push(drawn(VISIBLE, origin, Shape.Polyline(placed, true)))
+        # Pattern lines one text height apart, 2.5 mm on paper; the same
+        # pattern runs through every piece of the part.
+        out.push(drawn(CUT_HATCH, origin, Shape.Hatch(HatchFill(loops: [HatchLoop.Ring(placed)], angle: ExactAngle(udeg: 45000000), spacing: text_height, origin: at))))
+    val note = "SECTION {name}  {plate.name}  AT {axis} {format_length(offset, unit)}"
+    out.push(drawn(SIZES, origin, Shape.Label(point_nm(at.x.nm, at.y.nm - text_height.nm * 2), text_height, note)))
+    Ok(out)
+
+fn drawn(layer: text, origin: text, shape: Shape) -> Entity:
+    Entity(id: FeatureId(n: 0), layer: layer, block: "", origin: origin, shape: shape)
