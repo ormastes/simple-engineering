@@ -38,3 +38,11 @@ describe "headless replay":
         assert_true(result.output.contains("measures 900\n"))
         assert_true(result.output.contains("-> stretched 3\n"))
         assert_true(result.output.contains("imported 21 records from build/shop-floor-1200.dxf, nothing lost"))
+
+    it "runs the bracket job: one parameter changes mass, assembly, drawings and BOM":
+        val result = replay_files(["test/fixtures/bracket.cmds", "test/fixtures/bracket_change.cmds"])
+        expect(result.ok).to_equal(true)
+        assert_true(result.output.contains("volume 93455.309951 mm3, mass 0.733624 kg, box 120 x 80 x 10 mm"))
+        assert_true(result.output.contains("volume 117455.309951 mm3, mass 0.922024 kg, box 150 x 80 x 10 mm"))
+        assert_true(result.output.contains("rebuilt drawing:BASE drawing:COVER bom:MAIN"))
+        assert_true(result.output.contains("export-step build/bracket.step -> refused: export-step is unavailable"))

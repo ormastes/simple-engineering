@@ -1,7 +1,7 @@
 # Plane points in exact lengths, and rotation by an exact angle.
 
 use std.common.math.special.{sin_f64, cos_f64}
-use engineering.core.units.{ExactLength, ExactAngle}
+use engineering.core.units.{ExactLength, ExactAngle, format_decimal}
 
 struct Point2:
     x: ExactLength
@@ -51,3 +51,7 @@ pub fn scale_nearest(value: i64, num: i64, den: i64) -> i64:
     val low = (v % den) * num
     val out = (v / den) * num + (low * 2 + den) / (den * 2)
     if negative: 0 - out else: out
+
+# A computed quantity rounded to six decimals, without trailing zeros.
+pub fn six_places(value: f64) -> text:
+    format_decimal(round_nm(value * 1000000.0), 1000000, 6)

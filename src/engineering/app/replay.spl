@@ -7,6 +7,8 @@ use engineering.core.session.{Session}
 use engineering.core.storage.{read_text}
 use engineering.app.args.{Args, parse_args, word, option_or, only_options}
 use engineering.drafting.commands.{DRAFTING_VERBS, run_drafting}
+use engineering.mech.commands.{MECHANICAL_VERBS, PROVIDER_VERBS, run_mechanical, provider_error}
+use engineering.release.artifacts.{ARTIFACT_VERBS, run_artifacts}
 use engineering.app.capabilities.{capability_report}
 
 struct ReplayResult:
@@ -41,6 +43,9 @@ pub fn run_command(s: Session, line: text) -> Result<text, text>:
     val args = parse_args(line, s.doc.unit)?
     if CORE_VERBS.contains(word(args, 0)): return run_core(s, args)
     if DRAFTING_VERBS.contains(word(args, 0)): return run_drafting(s, args)
+    if MECHANICAL_VERBS.contains(word(args, 0)): return run_mechanical(s, args)
+    if ARTIFACT_VERBS.contains(word(args, 0)): return run_artifacts(s, args)
+    if PROVIDER_VERBS.contains(word(args, 0)): return Err(provider_error(word(args, 0)))
     Err("unknown command {word(args, 0)}")
 
 # "refuse <command>" states that the command must fail; the script stops when

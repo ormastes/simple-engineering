@@ -1,0 +1,263 @@
+# Sketch constraint solve: horizontal, vertical, coincident and distance.
+#
+# Constraints are taken in order. Each one is classified as active, redundant
+# (already implied) or conflicting (cannot hold together with the ones before
+# it). Degrees of freedom are the unknowns minus the independent equations.
+# The solve is damped Newton with the smallest move, so points that no constraint
+# pulls stay where they were drawn.
+
+use std.common.math.special.{sqrt_f64}
+
+# Coordinates and distances in millimetres.
+struct SketchPoint:
+    name: text
+    x: f64
+    y: f64
+
+enum ConstraintKind:
+    Horizontal
+    Vertical
+    Coincident
+    Distance
+
+struct Constraint:
+    label: text
+    kind: ConstraintKind
+    a: text
+    b: text
+    value: f64
+
+struct SketchResult:
+    points: [SketchPoint]
+    freedom: i64
+    redundant: [text]
+    conflicts: [text]
+
+# The fixed point every sketch may refer to.
+val ORIGIN = "origin"
+val CONVERGED_MM = 0.000000001
+val DEPENDENT = 0.0000001
+
+# One scalar equation: value `error`, gradient `row` over all unknowns.
+struct Equation:
+    error: f64
+    row: [f64]
+
+fn point_index(points: [SketchPoint], name: text) -> i64:
+    for i in 0..points.len():
+        if points[i].name == name: return i
+    -1
+
+fn coordinate(points: [SketchPoint], state: [f64], name: text, axis: i64) -> f64:
+    if name == ORIGIN: return 0.0
+    state[point_index(points, name) * 2 + axis]
+
+fn gradient(points: [SketchPoint], c: Constraint, gx: f64, gy: f64) -> [f64]:
+    var row: [f64] = []
+    for _i in 0..(points.len() * 2): row.push(0.0)
+    if c.a != ORIGIN:
+        val i = point_index(points, c.a) * 2
+        row[i] = row[i] - gx
+        row[i + 1] = row[i + 1] - gy
+    if c.b != ORIGIN:
+        val j = point_index(points, c.b) * 2
+        row[j] = row[j] + gx
+        row[j + 1] = row[j + 1] + gy
+    row
+
+fn equations(points: [SketchPoint], state: [f64], c: Constraint) -> [Equation]:
+    val dx = coordinate(points, state, c.b, 0) - coordinate(points, state, c.a, 0)
+    val dy = coordinate(points, state, c.b, 1) - coordinate(points, state, c.a, 1)
+    match c.kind:
+        case ConstraintKind.Horizontal: [Equation(error: dy, row: gradient(points, c, 0.0, 1.0))]
+        case ConstraintKind.Vertical: [Equation(error: dx, row: gradient(points, c, 1.0, 0.0))]
+        case ConstraintKind.Coincident: [Equation(error: dx, row: gradient(points, c, 1.0, 0.0)), Equation(error: dy, row: gradient(points, c, 0.0, 1.0))]
+        case ConstraintKind.Distance:
+            val d = sqrt_f64(dx * dx + dy * dy)
+            if d < CONVERGED_MM: return [Equation(error: d - c.value, row: gradient(points, c, 1.0, 0.0))]
+            [Equation(error: d - c.value, row: gradient(points, c, dx / d, dy / d))]
+
+fn all_equations(points: [SketchPoint], state: [f64], active: [Constraint]) -> [Equation]:
+    var out: [Equation] = []
+    for c in active: out = out + equations(points, state, c)
+    out
+
+fn dot(a: [f64], b: [f64]) -> f64:
+    var sum = 0.0
+    for i in 0..a.len(): sum = sum + a[i] * b[i]
+    sum
+
+# What is left of `row` after removing its parts along an orthonormal basis,
+# scaled to unit length; empty when nothing independent is left.
+fn independent_part(basis: [[f64]], row: [f64]) -> [f64]:
+    val size = sqrt_f64(dot(row, row))
+    if size < DEPENDENT: return []
+    var rest = row
+    for _pass in 0..2:
+        for b in basis:
+            val k = dot(rest, b)
+            for i in 0..rest.len(): rest[i] = rest[i] - k * b[i]
+    val left = sqrt_f64(dot(rest, rest))
+    if left < DEPENDENT * size: return []
+    for i in 0..rest.len(): rest[i] = rest[i] / left
+    rest
+
+fn basis_of(rows: [Equation]) -> [[f64]]:
+    var basis: [[f64]] = []
+    for e in rows:
+        val part_left = independent_part(basis, e.row)
+        if part_left.len() > 0: basis.push(part_left)
+    basis
+
+# Solves m * x = rhs by elimination with row pivoting; empty when singular.
+fn solve_linear(matrix: [[f64]], rhs: [f64]) -> [f64]:
+    var m = matrix
+    var b = rhs
+    val n = b.len()
+    for k in 0..n:
+        var best = k
+        for i in k..n:
+            if m[i][k].abs() > m[best][k].abs(): best = i
+        if m[best][k].abs() < 0.00000000000001: return []
+        val swap_row = m[k]
+        m[k] = m[best]
+        m[best] = swap_row
+        val swap = b[k]
+        b[k] = b[best]
+        b[best] = swap
+        for i in (k + 1)..n:
+            val f = m[i][k] / m[k][k]
+            for j in k..n: m[i][j] = m[i][j] - f * m[k][j]
+            b[i] = b[i] - f * b[k]
+    var x: [f64] = []
+    for _i in 0..n: x.push(0.0)
+    var i = n - 1
+    while i >= 0:
+        var sum = b[i]
+        for j in (i + 1)..n: sum = sum - m[i][j] * x[j]
+        x[i] = sum / m[i][i]
+        i = i - 1
+    x
+
+fn largest_error(rows: [Equation]) -> f64:
+    var worst = 0.0
+    for e in rows:
+        if e.error.abs() > worst: worst = e.error.abs()
+    worst
+
+# Newton with the smallest move. Every equation in `active` is independent.
+# Returns an empty state when it does not converge.
+fn solve_active(points: [SketchPoint], start: [f64], active: [Constraint]) -> [f64]:
+    var state = start
+    for _step in 0..60:
+        val rows = all_equations(points, state, active)
+        if largest_error(rows) < CONVERGED_MM: return state
+        var normal: [[f64]] = []
+        var rhs: [f64] = []
+        for a in rows:
+            var line: [f64] = []
+            for b in rows: line.push(dot(a.row, b.row))
+            normal.push(line)
+            rhs.push(0.0 - a.error)
+        val weights = solve_linear(normal, rhs)
+        if weights.len() == 0: return []
+        # Shorten the step until it helps; a full step can run away when two
+        # equations are nearly parallel.
+        val before = squared_error(rows)
+        var scale = 1.0
+        var next = moved(state, rows, weights, scale)
+        while squared_error(all_equations(points, next, active)) >= before:
+            scale = scale / 2.0
+            if scale < 0.000001: return []
+            next = moved(state, rows, weights, scale)
+        state = next
+    []
+
+fn squared_error(rows: [Equation]) -> f64:
+    var sum = 0.0
+    for e in rows: sum = sum + e.error * e.error
+    sum
+
+fn moved(state: [f64], rows: [Equation], weights: [f64], scale: f64) -> [f64]:
+    var out = state
+    for i in 0..rows.len():
+        for j in 0..out.len(): out[j] = out[j] + scale * weights[i] * rows[i].row[j]
+    out
+
+# A fixed small displacement that leaves special positions, such as three
+# points drawn on one line, where independent constraints look dependent.
+fn nudged(state: [f64]) -> [f64]:
+    var out = state
+    for i in 0..out.len(): out[i] = out[i] + 0.01 * ((i * 7 % 5 + 1) as f64)
+    out
+
+struct Attempt:
+    state: [f64]
+    added: i64
+
+# Tries to add one constraint. None means it conflicts.
+fn try_add(points: [SketchPoint], state: [f64], active: [Constraint], c: Constraint) -> Attempt?:
+    val before = basis_of(all_equations(points, state, active))
+    val own = equations(points, state, c)
+    var basis = before
+    for e in own:
+        val rest = independent_part(basis, e.row)
+        if rest.len() > 0: basis.push(rest)
+    val added = basis.len() - before.len()
+    if added < own.len() and largest_error(own) < CONVERGED_MM * 10.0: return Some(Attempt(state: state, added: added))
+    if added < own.len(): return None
+    val solved = solve_active(points, state, active + [c])
+    if solved.len() == 0: return None
+    Some(Attempt(state: solved, added: added))
+
+fn known_point(points: [SketchPoint], name: text) -> bool:
+    name == ORIGIN or point_index(points, name) >= 0
+
+pub fn solve_sketch(points: [SketchPoint], constraints: [Constraint]) -> Result<SketchResult, text>:
+    var state: [f64] = []
+    for p in points:
+        state.push(p.x)
+        state.push(p.y)
+    var active: [Constraint] = []
+    var used = 0
+    var redundant: [text] = []
+    var conflicts: [text] = []
+    for c in constraints:
+        if not known_point(points, c.a) or not known_point(points, c.b): return Err("{c.label}: unknown point")
+        if c.a == c.b: return Err("{c.label}: needs two different points")
+        match c.kind:
+            case ConstraintKind.Distance:
+                if c.value <= 0.0: return Err("{c.label}: a distance must be positive")
+            case _: pass_do_nothing
+        # A coincident pair may be half implied; its two equations are then
+        # taken as one horizontal and one vertical constraint.
+        var parts = [c]
+        match c.kind:
+            case ConstraintKind.Coincident: parts = [Constraint(label: c.label, kind: ConstraintKind.Vertical, a: c.a, b: c.b, value: 0.0), Constraint(label: c.label, kind: ConstraintKind.Horizontal, a: c.a, b: c.b, value: 0.0)]
+            case _: pass_do_nothing
+        val kept_state = state
+        val kept_active = active
+        val kept_used = used
+        var gained = 0
+        var failed = false
+        for piece in parts:
+            if failed: continue
+            var attempt = try_add(points, state, active, piece)
+            if attempt.is_none():
+                val shifted = solve_active(points, nudged(state), active)
+                if shifted.len() > 0: attempt = try_add(points, shifted, active, piece)
+            if val ok = attempt:
+                state = ok.state
+                used = used + ok.added
+                gained = gained + ok.added
+                if ok.added > 0: active.push(piece)
+            else: failed = true
+        if failed:
+            state = kept_state
+            active = kept_active
+            used = kept_used
+            conflicts.push(c.label)
+        elif gained == 0: redundant.push(c.label)
+    var out: [SketchPoint] = []
+    for i in 0..points.len(): out.push(SketchPoint(name: points[i].name, x: state[i * 2], y: state[i * 2 + 1]))
+    Ok(SketchResult(points: out, freedom: points.len() * 2 - used, redundant: redundant, conflicts: conflicts))

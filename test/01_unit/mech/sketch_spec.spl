@@ -1,0 +1,62 @@
+use std.spec
+use engineering.mech.sketch.{SketchPoint, Constraint, ConstraintKind, SketchResult, solve_sketch}
+
+fn at(name: text, x: f64, y: f64) -> SketchPoint: SketchPoint(name: name, x: x, y: y)
+fn level(a: text, b: text) -> Constraint: Constraint(label: "h {a}{b}", kind: ConstraintKind.Horizontal, a: a, b: b, value: 0.0)
+fn plumb(a: text, b: text) -> Constraint: Constraint(label: "v {a}{b}", kind: ConstraintKind.Vertical, a: a, b: b, value: 0.0)
+fn join_points(a: text, b: text) -> Constraint: Constraint(label: "c {a}{b}", kind: ConstraintKind.Coincident, a: a, b: b, value: 0.0)
+fn apart(a: text, b: text, v: f64) -> Constraint: Constraint(label: "d {a}{b}", kind: ConstraintKind.Distance, a: a, b: b, value: v)
+fn near(a: f64, b: f64) -> bool: (a - b).abs() < 0.0000001
+
+fn rectangle() -> [Constraint]:
+    [join_points("a", "origin"), level("a", "b"), plumb("b", "c"), level("d", "c"), plumb("a", "d"), apart("a", "b", 40.0), apart("b", "c", 25.0)]
+
+fn corners() -> [SketchPoint]: [at("a", 1.0, 2.0), at("b", 30.0, -3.0), at("c", 35.0, 20.0), at("d", -2.0, 22.0)]
+
+describe "sketch constraint solve":
+    it "counts degrees of freedom as constraints are added":
+        # 4 points: 8 unknowns; coincident takes 2, each other constraint 1
+        val all = rectangle()
+        val expected = [8, 6, 5, 4, 3, 2, 1, 0]
+        for n in 0..8: expect(solve_sketch(corners(), all.slice(0, n)).unwrap().freedom).to_equal(expected[n])
+
+    it "solves a rectangle to its two sizes":
+        val r = solve_sketch(corners(), rectangle()).unwrap()
+        assert_true(near(r.points[0].x, 0.0) and near(r.points[0].y, 0.0))
+        assert_true(near(r.points[2].x, 40.0) and near(r.points[2].y, 25.0))
+        assert_true(near(r.points[3].x, 0.0) and near(r.points[3].y, 25.0))
+        expect(r.conflicts.len()).to_equal(0)
+
+    it "solves a 3-4-5 triangle even when its points are drawn on one line":
+        val points = [at("a", 0.0, 0.0), at("b", 3.0, 0.0), at("c", 1.0, 0.0)]
+        val r = solve_sketch(points, [join_points("a", "origin"), level("a", "b"), apart("a", "b", 3.0), apart("b", "c", 4.0), apart("a", "c", 5.0)]).unwrap()
+        expect(r.freedom).to_equal(0)
+        expect(r.conflicts.len()).to_equal(0)
+        # right angle at b
+        assert_true(near(r.points[2].x, 3.0))
+        assert_true(near(r.points[2].y.abs(), 4.0))
+
+    it "reports a redundant constraint without using a degree of freedom":
+        val r = solve_sketch(corners(), rectangle() + [apart("d", "c", 40.0)]).unwrap()
+        expect(r.freedom).to_equal(0)
+        expect(r.redundant).to_equal(["d dc"])
+        expect(r.conflicts.len()).to_equal(0)
+
+    it "names the constraint that contradicts the earlier ones and keeps their solution":
+        val r = solve_sketch(corners(), rectangle() + [apart("d", "c", 41.0)]).unwrap()
+        expect(r.conflicts).to_equal(["d dc"])
+        assert_true(near(r.points[2].x, 40.0))
+        val points = [at("a", 0.0, 0.0), at("b", 1.0, 0.0), at("c", 0.5, 1.0)]
+        val t = solve_sketch(points, [apart("a", "b", 1.0), apart("b", "c", 1.0), apart("a", "c", 5.0)]).unwrap()
+        expect(t.conflicts).to_equal(["d ac"])
+        expect(t.freedom).to_equal(4)
+
+    it "accepts a coincident pair that is already half implied":
+        val r = solve_sketch([at("a", 0.0, 0.0), at("b", 5.0, 1.0)], [level("a", "b"), join_points("a", "b")]).unwrap()
+        expect(r.freedom).to_equal(2)
+        expect(r.conflicts.len()).to_equal(0)
+        assert_true(near(r.points[0].x, r.points[1].x))
+
+    it "refuses unknown points and distances that are not positive":
+        expect(solve_sketch(corners(), [level("a", "z")]).is_err()).to_equal(true)
+        expect(solve_sketch(corners(), [apart("a", "b", 0.0)]).is_err()).to_equal(true)

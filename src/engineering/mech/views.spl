@@ -1,0 +1,94 @@
+# Orthographic views of a plate, drawn with ordinary drafting entities.
+#
+# Third-angle layout: the top view stands above the front view and the right
+# view stands to the right of the front view. Only rectangular outlines are
+# drawn, because edge visibility of other outlines is not worked out here.
+# There are no section views.
+
+use engineering.core.units.{ExactLength, LengthUnit, format_length}
+use engineering.core.geom.{Point2, point_nm}
+use engineering.core.model.{FeatureId}
+use engineering.drafting.entities.{Entity, Shape, Layer}
+use engineering.mech.part.{Plate, plate_box}
+
+val VISIBLE = "PART-VISIBLE"
+val HIDDEN = "PART-HIDDEN"
+val SIZES = "PART-DIMENSIONS"
+
+pub fn view_layers() -> [Layer]:
+    [Layer(name: VISIBLE, color: 7, linetype: "CONTINUOUS"), Layer(name: HIDDEN, color: 8, linetype: "HIDDEN"), Layer(name: SIZES, color: 3, linetype: "CONTINUOUS")]
+
+class Sheet:
+    shapes: [Entity]
+    origin: text
+
+    me add(layer: text, shape: Shape):
+        self.shapes.push(Entity(id: FeatureId(n: 0), layer: layer, block: "", origin: self.origin, shape: shape))
+
+    me line(layer: text, x0: i64, y0: i64, x1: i64, y1: i64):
+        self.add(layer, Shape.Line(point_nm(x0, y0), point_nm(x1, y1)))
+
+    me size(x0: i64, y0: i64, x1: i64, y1: i64, at: Point2, vertical: bool):
+        self.add(SIZES, Shape.Dimension(point_nm(x0, y0), point_nm(x1, y1), at, vertical))
+
+fn rectangle(x: i64, y: i64, w: i64, h: i64) -> Shape:
+    Shape.Polyline([point_nm(x, y), point_nm(x + w, y), point_nm(x + w, y + h), point_nm(x, y + h)], true)
+
+fn is_rectangle(plate: Plate) -> bool:
+    val b = plate_box(plate)
+    if plate.outline.len() != 4: return false
+    for p in plate.outline:
+        if p.x.nm != b.low_x and p.x.nm != b.high_x: return false
+        if p.y.nm != b.low_y and p.y.nm != b.high_y: return false
+    true
+
+fn distinct(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        if not out.contains(v): out.push(v)
+    out.sort()
+    out
+
+fn hole_labels(plate: Plate, unit: LengthUnit) -> [text]:
+    var out: [text] = []
+    for d in distinct(plate.holes.map(\h: h.diameter.nm)):
+        val count = plate.holes.filter(\h: h.diameter.nm == d).len()
+        out.push("{count}x DIA {format_length(ExactLength(nm: d), unit)} THRU")
+    out
+
+# The lower left corner of the front view is at `at`. IDs are left at zero.
+pub fn plate_views(plate: Plate, at: Point2, origin: text, text_height: ExactLength, unit: LengthUnit) -> Result<[Entity], text>:
+    if not is_rectangle(plate): return Err("part {plate.name}: views are drawn only for rectangular outlines")
+    val b = plate_box(plate)
+    val w = b.high_x - b.low_x
+    val d = b.high_y - b.low_y
+    val t = plate.thickness.nm
+    val step = text_height.nm * 3
+    val rows = distinct(plate.holes.map(\h: h.center.y.nm - b.low_y))
+    val columns = distinct(plate.holes.map(\h: h.center.x.nm - b.low_x))
+    val gap = step * (rows.len() + 3)
+    val fx = at.x.nm
+    val fy = at.y.nm
+    val ty = fy + t + step * 3
+    val rx = fx + w + gap
+    val sheet = Sheet(shapes: [], origin: origin)
+    sheet.add(VISIBLE, rectangle(fx, fy, w, t))
+    sheet.add(VISIBLE, rectangle(fx, ty, w, d))
+    sheet.add(VISIBLE, rectangle(rx, fy, d, t))
+    for h in plate.holes:
+        val x = h.center.x.nm - b.low_x
+        val y = h.center.y.nm - b.low_y
+        val r = h.diameter.nm / 2
+        sheet.add(VISIBLE, Shape.Circle(point_nm(fx + x, ty + y), ExactLength(nm: r)))
+        sheet.line(HIDDEN, fx + x - r, fy, fx + x - r, fy + t)
+        sheet.line(HIDDEN, fx + x + r, fy, fx + x + r, fy + t)
+        sheet.line(HIDDEN, rx + y - r, fy, rx + y - r, fy + t)
+        sheet.line(HIDDEN, rx + y + r, fy, rx + y + r, fy + t)
+    sheet.size(fx, fy, fx + w, fy, point_nm(fx, fy - step), false)
+    sheet.size(fx, fy, fx, fy + t, point_nm(fx - step, fy), true)
+    sheet.size(fx + w, ty, fx + w, ty + d, point_nm(fx + w + step, ty), true)
+    for i in 0..columns.len(): sheet.size(fx, ty + d, fx + columns[i], ty + d, point_nm(fx, ty + d + step * (i + 1)), false)
+    for i in 0..rows.len(): sheet.size(fx, ty, fx, ty + rows[i], point_nm(fx - step * (i + 1), ty), true)
+    val notes = ["{plate.name}  {plate.material}"] + hole_labels(plate, unit)
+    for i in 0..notes.len(): sheet.add(SIZES, Shape.Label(point_nm(rx, ty + d - step * (i + 1)), text_height, notes[i]))
+    Ok(sheet.shapes)

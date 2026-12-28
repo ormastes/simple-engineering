@@ -1,0 +1,243 @@
+# Prismatic plates with through holes, evaluated analytically from parameters
+# and a solved sketch. This is not a boundary representation: there are no
+# faces, edges or booleans, and nothing here can be exported as a solid.
+
+use engineering.core.slices.{part}
+use engineering.core.units.{ExactLength, LengthUnit, length_mm, length_from_mm, parse_length, parse_whole, is_digits}
+use engineering.core.geom.{Point2, point_nm, scale_nearest}
+use engineering.core.model.{Document, Record, BodyId, field_or, field_whole, field_length, find_named, records_of}
+use engineering.mech.sketch.{SketchPoint, Constraint, ConstraintKind, SketchResult, solve_sketch}
+use std.common.crypto.sha256.{sha256_text}
+
+struct Hole:
+    name: text
+    center: Point2
+    diameter: ExactLength
+
+struct Plate:
+    name: text
+    body: BodyId
+    material: text
+    density: i64
+    outline: [Point2]
+    thickness: ExactLength
+    holes: [Hole]
+
+struct Box3:
+    low_x: i64
+    low_y: i64
+    low_z: i64
+    high_x: i64
+    high_y: i64
+    high_z: i64
+
+struct MassProperties:
+    volume_mm3: f64
+    mass_kg: f64
+    box: Box3
+
+val PI = 3.141592653589793
+
+# "W", "W/2 - 5", "2*D + 0.25in": sums of terms; a term is a parameter or a
+# length, optionally multiplied or divided by a whole number.
+pub fn evaluate_length(doc: Document, source: text) -> Result<ExactLength, text>:
+    val body = source.replace(" ", "").replace("-", "+-")
+    var total = 0
+    var terms = 0
+    for raw in body.split("+"):
+        if raw == "": continue
+        val negative = raw.starts_with("-")
+        val term = if negative: part(raw, 1, raw.len()) else: raw
+        val value = evaluate_term(doc, term, source)?
+        total = if negative: total - value else: total + value
+        terms = terms + 1
+    if terms == 0: return Err("empty expression")
+    Ok(ExactLength(nm: total))
+
+fn evaluate_term(doc: Document, term: text, source: text) -> Result<i64, text>:
+    if term.contains("/"):
+        val cut = term.split("/")
+        val divisor = parse_whole(cut[1]) ?? 0
+        if cut.len() != 2 or divisor < 1: return Err("bad division in {source}")
+        return Ok(scale_nearest(evaluate_term(doc, cut[0], source)?, 1, divisor))
+    if term.contains("*"):
+        val cut = term.split("*")
+        if cut.len() != 2: return Err("bad product in {source}")
+        val factor_first = is_digits(cut[0])
+        val factor = parse_whole(if factor_first: cut[0] else: cut[1]) ?? -1
+        if factor < 0 or factor > 1000: return Err("bad factor in {source}")
+        return Ok(evaluate_term(doc, if factor_first: cut[1] else: cut[0], source)? * factor)
+    val parameter = find_named(doc, "param", term)
+    if val p = parameter: return Ok(field_length(p, "value")?.nm)
+    match parse_length(term, doc.unit):
+        case Ok(v): Ok(v.nm)
+        case Err(_): Err("no parameter or length {term} in {source}")
+
+fn owned(doc: Document, kind: text, owner: text) -> [Record]:
+    var out: [Record] = []
+    for r in records_of(doc, kind):
+        if field_or(r, "part", "") == owner: out.push(r)
+    out
+
+fn constraint_kind(name: text) -> ConstraintKind?:
+    if name == "horizontal": return Some(ConstraintKind.Horizontal)
+    if name == "vertical": return Some(ConstraintKind.Vertical)
+    if name == "coincident": return Some(ConstraintKind.Coincident)
+    if name == "distance": return Some(ConstraintKind.Distance)
+    None
+
+pub fn solve_part_sketch(doc: Document, name: text) -> Result<SketchResult, text>:
+    var points: [SketchPoint] = []
+    for r in owned(doc, "sketch-point", name): points.push(SketchPoint(name: field_or(r, "name", ""), x: length_mm(field_length(r, "x")?), y: length_mm(field_length(r, "y")?)))
+    var constraints: [Constraint] = []
+    for r in owned(doc, "constraint", name):
+        val kind = constraint_kind(field_or(r, "type", ""))
+        if kind.is_none(): return Err("record {r.id.n}: unknown constraint")
+        val expression = field_or(r, "value", "")
+        val value = if expression == "": 0.0 else: length_mm(evaluate_length(doc, expression)?)
+        constraints.push(Constraint(label: "{field_or(r, "type", "")} {field_or(r, "a", "")} {field_or(r, "b", "")}", kind: kind.unwrap(), a: field_or(r, "a", ""), b: field_or(r, "b", ""), value: value))
+    solve_sketch(points, constraints)
+
+pub fn evaluate_part(doc: Document, name: text) -> Result<Plate, text>:
+    val head = find_named(doc, "part", name)
+    if head.is_none(): return Err("no part {name}")
+    val material_name = field_or(head.unwrap(), "material", "")
+    val material = find_named(doc, "material", material_name)
+    if material.is_none(): return Err("part {name}: no material {material_name}")
+    val plates = owned(doc, "plate", name)
+    if plates.len() != 1: return Err("part {name} has no plate feature")
+    val sketch = solve_part_sketch(doc, name)?
+    if sketch.conflicts.len() > 0:
+        val listed = sketch.conflicts.join(", ")
+        return Err("part {name}: conflicting constraints: {listed}")
+    if sketch.freedom != 0: return Err("part {name}: the sketch still has {sketch.freedom} degree(s) of freedom")
+    var outline: [Point2] = []
+    for wanted in field_or(plates[0], "outline", "").split(","):
+        var found: SketchPoint? = None
+        for p in sketch.points:
+            if p.name == wanted: found = Some(p)
+        if found.is_none(): return Err("part {name}: no sketch point {wanted}")
+        val at = found.unwrap()
+        outline.push(Point2(x: length_from_mm(at.x), y: length_from_mm(at.y)))
+    val thickness = evaluate_length(doc, field_or(plates[0], "thickness", ""))?
+    if thickness.nm <= 0: return Err("part {name}: the thickness must be positive")
+    var holes: [Hole] = []
+    for r in owned(doc, "hole", name):
+        val x = evaluate_length(doc, field_or(r, "x", ""))?
+        val y = evaluate_length(doc, field_or(r, "y", ""))?
+        val diameter = evaluate_length(doc, field_or(r, "diameter", ""))?
+        if diameter.nm <= 0: return Err("hole {field_or(r, "name", "")}: the diameter must be positive")
+        holes.push(Hole(name: field_or(r, "name", ""), center: Point2(x: x, y: y), diameter: diameter))
+    val plate = Plate(name: name, body: BodyId(feature: plates[0].id, index: 0), material: material_name, density: field_whole(material.unwrap(), "density")?, outline: counterclockwise(outline), thickness: thickness, holes: holes)
+    val problem = plate_error(plate)
+    if val why = problem: return Err("part {name}: {why}")
+    Ok(plate)
+
+# Twice the signed area in mm^2.
+fn doubled_area(outline: [Point2]) -> f64:
+    var sum = 0.0
+    for i in 0..outline.len():
+        val a = outline[i]
+        val b = outline[(i + 1) % outline.len()]
+        sum = sum + length_mm(a.x) * length_mm(b.y) - length_mm(b.x) * length_mm(a.y)
+    sum
+
+fn counterclockwise(outline: [Point2]) -> [Point2]:
+    if doubled_area(outline) >= 0.0: return outline
+    outline.reverse()
+
+fn side(a: Point2, b: Point2, p: Point2) -> f64:
+    length_mm(ExactLength(nm: b.x.nm - a.x.nm)) * length_mm(ExactLength(nm: p.y.nm - a.y.nm)) - length_mm(ExactLength(nm: b.y.nm - a.y.nm)) * length_mm(ExactLength(nm: p.x.nm - a.x.nm))
+
+fn on_box(a: Point2, b: Point2, p: Point2) -> bool:
+    p.x.nm >= low(a.x.nm, b.x.nm) and p.x.nm <= high(a.x.nm, b.x.nm) and p.y.nm >= low(a.y.nm, b.y.nm) and p.y.nm <= high(a.y.nm, b.y.nm)
+
+fn low(a: i64, b: i64) -> i64: if a < b: a else: b
+fn high(a: i64, b: i64) -> i64: if a > b: a else: b
+
+fn segments_touch(a: Point2, b: Point2, c: Point2, d: Point2) -> bool:
+    val s1 = side(a, b, c)
+    val s2 = side(a, b, d)
+    val s3 = side(c, d, a)
+    val s4 = side(c, d, b)
+    if ((s1 > 0.0 and s2 < 0.0) or (s1 < 0.0 and s2 > 0.0)) and ((s3 > 0.0 and s4 < 0.0) or (s3 < 0.0 and s4 > 0.0)): return true
+    (s1 == 0.0 and on_box(a, b, c)) or (s2 == 0.0 and on_box(a, b, d)) or (s3 == 0.0 and on_box(c, d, a)) or (s4 == 0.0 and on_box(c, d, b))
+
+fn squared_distance_to_segment(p: Point2, a: Point2, b: Point2) -> f64:
+    val dx = length_mm(b.x) - length_mm(a.x)
+    val dy = length_mm(b.y) - length_mm(a.y)
+    val px = length_mm(p.x) - length_mm(a.x)
+    val py = length_mm(p.y) - length_mm(a.y)
+    var t = (px * dx + py * dy) / (dx * dx + dy * dy)
+    if t < 0.0: t = 0.0
+    if t > 1.0: t = 1.0
+    val ex = px - t * dx
+    val ey = py - t * dy
+    ex * ex + ey * ey
+
+pub fn inside_outline(outline: [Point2], p: Point2) -> bool:
+    var inside = false
+    val x = length_mm(p.x)
+    val y = length_mm(p.y)
+    for i in 0..outline.len():
+        val a = outline[i]
+        val b = outline[(i + 1) % outline.len()]
+        val ay = length_mm(a.y)
+        val by = length_mm(b.y)
+        if (ay > y) != (by > y):
+            val at = length_mm(a.x) + (y - ay) / (by - ay) * (length_mm(b.x) - length_mm(a.x))
+            if x < at: inside = not inside
+    inside
+
+# The closed-form volume holds only for a simple outline with separate holes
+# that lie wholly inside it, so anything else is refused.
+fn plate_error(plate: Plate) -> text?:
+    val n = plate.outline.len()
+    if n < 3: return Some("an outline needs three points")
+    if doubled_area(plate.outline) <= 0.0: return Some("the outline has no area")
+    for i in 0..n:
+        if plate.outline[i].x.nm == plate.outline[(i + 1) % n].x.nm and plate.outline[i].y.nm == plate.outline[(i + 1) % n].y.nm: return Some("two outline points coincide")
+        for j in (i + 2)..n:
+            if i == 0 and j == n - 1: continue
+            if segments_touch(plate.outline[i], plate.outline[i + 1], plate.outline[j], plate.outline[(j + 1) % n]): return Some("the outline crosses itself")
+    for i in 0..plate.holes.len():
+        val h = plate.holes[i]
+        val radius = length_mm(h.diameter) / 2.0
+        if not inside_outline(plate.outline, h.center): return Some("hole {h.name} is outside the outline")
+        for k in 0..n:
+            if squared_distance_to_segment(h.center, plate.outline[k], plate.outline[(k + 1) % n]) <= radius * radius: return Some("hole {h.name} cuts the outline")
+        for j in (i + 1)..plate.holes.len():
+            val other = plate.holes[j]
+            val dx = length_mm(h.center.x) - length_mm(other.center.x)
+            val dy = length_mm(h.center.y) - length_mm(other.center.y)
+            val reach = radius + length_mm(other.diameter) / 2.0
+            if dx * dx + dy * dy <= reach * reach: return Some("holes {h.name} and {other.name} overlap")
+    None
+
+pub fn plate_box(plate: Plate) -> Box3:
+    var x0 = plate.outline[0].x.nm
+    var y0 = plate.outline[0].y.nm
+    var x1 = x0
+    var y1 = y0
+    for p in plate.outline:
+        x0 = low(x0, p.x.nm)
+        y0 = low(y0, p.y.nm)
+        x1 = high(x1, p.x.nm)
+        y1 = high(y1, p.y.nm)
+    Box3(low_x: x0, low_y: y0, low_z: 0, high_x: x1, high_y: y1, high_z: plate.thickness.nm)
+
+pub fn mass_properties(plate: Plate) -> MassProperties:
+    var area = doubled_area(plate.outline) / 2.0
+    for h in plate.holes:
+        val d = length_mm(h.diameter)
+        area = area - PI * d * d / 4.0
+    val volume = area * length_mm(plate.thickness)
+    MassProperties(volume_mm3: volume, mass_kg: volume * (plate.density as f64) / 1000000000.0, box: plate_box(plate))
+
+# Identity of the evaluated part. A parameter that does not affect the part
+# leaves it unchanged.
+pub fn plate_digest(plate: Plate) -> text:
+    var out = "{plate.name};{plate.material};{plate.density};{plate.thickness.nm}"
+    for p in plate.outline: out = out + ";{p.x.nm},{p.y.nm}"
+    for h in plate.holes: out = out + ";{h.name},{h.center.x.nm},{h.center.y.nm},{h.diameter.nm}"
+    sha256_text(out)

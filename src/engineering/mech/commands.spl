@@ -1,0 +1,181 @@
+# Mechanical commands: parameters, sketches, plates, assembly.
+
+use engineering.core.units.{format_length, format_decimal}
+use engineering.core.geom.{six_places}
+use engineering.core.model.{Document, FeatureId, Record, ChangeSet, Field, field, length_field, field_or, find_named, records_of}
+use engineering.core.session.{Session, preview}
+use engineering.app.args.{Args, word, option_or, need, need_point, need_whole, only_options}
+use engineering.mech.part.{evaluate_length, evaluate_part, solve_part_sketch, mass_properties, Box3}
+use engineering.mech.assembly.{place_assembly, assembly_box, bill_of_materials, BomRow}
+
+val MECHANICAL_VERBS = ["param", "set", "material", "part", "point", "constrain", "plate", "hole", "sketch", "measure", "occurrence", "mate", "assembly", "show-bom"]
+val PROVIDER_VERBS = ["boolean", "fillet", "chamfer", "import-step", "export-step"]
+
+fn plan(s: Session, kind: text, fields: [Field]) -> ChangeSet:
+    ChangeSet(label: kind, puts: [Record(id: FeatureId(n: s.doc.next_id), kind: kind, fields: fields)], removes: [])
+
+fn part_exists(s: Session, name: text) -> Result<Nil, text>:
+    if find_named(s.doc, "part", name).is_none(): return Err("no part {name}")
+    Ok(nil)
+
+fn fresh_name(s: Session, kind: text, name: text) -> Result<Nil, text>:
+    if name == "" or name.contains(".") or name.contains(",") or name.contains("+") or name.contains("-") or name.contains("*") or name.contains("/"): return Err("a {kind} needs a name without . , + - * /")
+    if find_named(s.doc, kind, name).is_some(): return Err("{kind} {name} exists")
+    Ok(nil)
+
+fn fresh_in_part(s: Session, kind: text, owner: text, name: text) -> Result<Nil, text>:
+    part_exists(s, owner)?
+    if name == "" or name == "origin" or name.contains(".") or name.contains(","): return Err("a {kind} needs a name without . or ,")
+    for r in records_of(s.doc, kind):
+        if field_or(r, "part", "") == owner and field_or(r, "name", "") == name: return Err("{kind} {owner}.{name} exists")
+    Ok(nil)
+
+fn has_plate(doc: Document, name: text) -> bool:
+    for r in records_of(doc, "plate"):
+        if field_or(r, "part", "") == name: return true
+    false
+
+# A change is refused when it breaks a part or an assembly that was valid.
+fn check_model(before: Document, after: Document) -> Result<Nil, text>:
+    for r in records_of(after, "part"):
+        val name = field_or(r, "name", "")
+        if has_plate(after, name): evaluate_part(after, name)?
+    if place_assembly(before).is_ok(): place_assembly(after)?
+    Ok(nil)
+
+fn commit_checked(s: Session, changes: ChangeSet) -> Result<text, text>:
+    check_model(s.doc, preview(s.doc, changes)?)?
+    s.commit(s.doc.revision, changes)?
+    Ok("{changes.label} {changes.puts[0].id.n}")
+
+fn constrain(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["a", "b", "value"])?
+    val owner = word(args, 1)
+    val kind = word(args, 2)
+    part_exists(s, owner)?
+    if not ["horizontal", "vertical", "coincident", "distance"].contains(kind): return Err("unknown constraint {kind}")
+    val value = option_or(args, "value", "")
+    if kind == "distance": evaluate_length(s.doc, need(args, "value")?)?
+    elif value != "": return Err("only a distance has a value")
+    val a = need(args, "a")?
+    val b = need(args, "b")?
+    val changes = plan(s, "constraint", [field("part", owner), field("type", kind), field("a", a), field("b", b), field("value", value)])
+    val after = preview(s.doc, changes)?
+    val result = solve_part_sketch(after, owner)?
+    if result.conflicts.len() > 0:
+        val listed = result.conflicts.join(", ")
+        return Err("conflicts with the constraints before it: {listed}")
+    val done = commit_checked(s, changes)?
+    val note = if result.redundant.contains("{kind} {a} {b}"): ", redundant" else: ""
+    Ok("{done}: {result.freedom} degrees of freedom left{note}")
+
+fn sketch_report(s: Session, name: text) -> Result<text, text>:
+    part_exists(s, name)?
+    val r = solve_part_sketch(s.doc, name)?
+    var out = "sketch {name}: {r.freedom} degrees of freedom, {r.redundant.len()} redundant, {r.conflicts.len()} conflicting"
+    for p in r.points: out = out + "\n  {p.name} {six_places(p.x)} {six_places(p.y)} mm"
+    Ok(out)
+
+fn box_text(b: Box3) -> text:
+    "{mm_text(b.high_x - b.low_x)} x {mm_text(b.high_y - b.low_y)} x {mm_text(b.high_z - b.low_z)} mm"
+
+fn mm_text(nm: i64) -> text:
+    format_decimal(nm, 1000000, 6)
+
+fn measure(s: Session, name: text) -> Result<text, text>:
+    val plate = evaluate_part(s.doc, name)?
+    val m = mass_properties(plate)
+    Ok("{name}: volume {six_places(m.volume_mm3)} mm3, mass {six_places(m.mass_kg)} kg, box {box_text(m.box)}")
+
+fn assembly_report(s: Session) -> Result<text, text>:
+    val placed = place_assembly(s.doc)?
+    var out = "assembly of {placed.len()}, box {box_text(assembly_box(placed))}"
+    for p in placed:
+        val side = if p.at.flipped: " flipped" else: ""
+        out = out + "\n  {p.name} ({p.plate.name}) at {mm_text(p.at.x)} {mm_text(p.at.y)} {mm_text(p.at.z)} mm, turn {six_places(p.at.cosine)} {six_places(p.at.sine)}{side}, {p.freedom} degrees of freedom"
+    Ok(out)
+
+pub fn bom_text(rows: [BomRow]) -> text:
+    var out: [text] = []
+    for i in 0..rows.len():
+        val r = rows[i]
+        out.push("{i + 1} {r.part} {r.material} qty {r.quantity} unit {six_places(r.unit_kg)} kg total {six_places(r.total_kg)} kg")
+    out.join("\n")
+
+fn add_mate(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["a", "b"])?
+    val kind = word(args, 1)
+    if kind != "planar" and kind != "concentric": return Err("a mate is planar or concentric")
+    val a = need(args, "a")?
+    val b = need(args, "b")?
+    for ref in [a, b]:
+        val cut = ref.split(".")
+        if cut.len() != 2 or find_named(s.doc, "occurrence", cut[0]).is_none(): return Err("no occurrence for {ref}")
+    if a.split(".")[0] == b.split(".")[0]: return Err("a mate needs two occurrences")
+    val changes = plan(s, "mate", [field("type", kind), field("a", a), field("b", b)])
+    match place_assembly(preview(s.doc, changes)?):
+        case Ok(_): pass_do_nothing
+        case Err(e):
+            if not e.starts_with("occurrence "): return Err(e)
+    commit_checked(s, changes)
+
+pub fn run_mechanical(s: Session, args: Args) -> Result<text, text>:
+    val verb = word(args, 0)
+    val name = word(args, 1)
+    if verb == "param":
+        only_options(args, [])?
+        fresh_name(s, "param", name)?
+        return commit_checked(s, plan(s, "param", [field("name", name), length_field("value", evaluate_length(s.doc, word(args, 2))?)]))
+    if verb == "set":
+        only_options(args, [])?
+        val old = find_named(s.doc, "param", name)
+        if old.is_none(): return Err("no parameter {name}")
+        val value = evaluate_length(s.doc, word(args, 2))?
+        val put = Record(id: old.unwrap().id, kind: "param", fields: [field("name", name), length_field("value", value)])
+        commit_checked(s, ChangeSet(label: "set {name}", puts: [put], removes: []))?
+        return Ok("{name} = {format_length(value, s.doc.unit)}")
+    if verb == "material":
+        only_options(args, ["density"])?
+        fresh_name(s, "material", name)?
+        val density = need_whole(args, "density")?
+        if density < 1: return Err("density= is in kg/m3")
+        return commit_checked(s, plan(s, "material", [field("name", name), field("density", "{density}")]))
+    if verb == "part":
+        only_options(args, ["material"])?
+        fresh_name(s, "part", name)?
+        val material = need(args, "material")?
+        if find_named(s.doc, "material", material).is_none(): return Err("no material {material}")
+        return commit_checked(s, plan(s, "part", [field("name", name), field("material", material)]))
+    if verb == "point":
+        only_options(args, ["at"])?
+        fresh_in_part(s, "sketch-point", name, word(args, 2))?
+        val at = need_point(args, "at")?
+        return commit_checked(s, plan(s, "sketch-point", [field("part", name), field("name", word(args, 2)), length_field("x", at.x), length_field("y", at.y)]))
+    if verb == "constrain": return constrain(s, args)
+    if verb == "plate":
+        only_options(args, ["outline", "thickness"])?
+        part_exists(s, name)?
+        if has_plate(s.doc, name): return Err("part {name} already has a plate")
+        return commit_checked(s, plan(s, "plate", [field("part", name), field("outline", need(args, "outline")?), field("thickness", need(args, "thickness")?)]))
+    if verb == "hole":
+        only_options(args, ["x", "y", "diameter"])?
+        fresh_in_part(s, "hole", name, word(args, 2))?
+        if not has_plate(s.doc, name): return Err("part {name} has no plate to drill")
+        return commit_checked(s, plan(s, "hole", [field("part", name), field("name", word(args, 2)), field("x", need(args, "x")?), field("y", need(args, "y")?), field("diameter", need(args, "diameter")?)]))
+    if verb == "occurrence":
+        only_options(args, ["part"])?
+        fresh_name(s, "occurrence", name)?
+        val used = need(args, "part")?
+        evaluate_part(s.doc, used)?
+        val changes = plan(s, "occurrence", [field("name", name), field("part", used)])
+        s.commit(s.doc.revision, changes)?
+        return Ok("occurrence {changes.puts[0].id.n}")
+    if verb == "mate": return add_mate(s, args)
+    only_options(args, [])?
+    if verb == "sketch": return sketch_report(s, name)
+    if verb == "measure": return measure(s, name)
+    if verb == "assembly": return assembly_report(s)
+    Ok(bom_text(bill_of_materials(s.doc)?))
+
+pub fn provider_error(verb: text) -> text:
+    "{verb} is unavailable: it needs a geometry provider, and this build has none"

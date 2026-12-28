@@ -1,0 +1,51 @@
+# Original fixture: a steel base plate and an aluminium cover on the same
+# four-hole pattern. W is the shared width; T belongs to the base only.
+new bracket unit=mm
+param W 120
+param D 80
+param T 10
+param EDGE 15
+param BORE 9
+material STEEL density=7850
+material ALU density=2700
+part BASE material=STEEL
+point BASE p1 at=1,2
+point BASE p2 at=100,-3
+point BASE p3 at=110,70
+point BASE p4 at=-4,75
+constrain BASE coincident a=p1 b=origin
+constrain BASE horizontal a=p1 b=p2
+constrain BASE vertical a=p2 b=p3
+constrain BASE horizontal a=p4 b=p3
+constrain BASE vertical a=p1 b=p4
+constrain BASE distance a=p1 b=p2 value=W
+constrain BASE distance a=p2 b=p3 value=D
+plate BASE outline=p1,p2,p3,p4 thickness=T
+hole BASE h1 x=EDGE y=EDGE diameter=BORE
+hole BASE h2 x=W-EDGE y=EDGE diameter=BORE
+hole BASE h3 x=W-EDGE y=D-EDGE diameter=BORE
+hole BASE h4 x=EDGE y=D-EDGE diameter=BORE
+part COVER material=ALU
+point COVER p1 at=0,0
+point COVER p2 at=50,1
+point COVER p3 at=50,50
+point COVER p4 at=1,50
+constrain COVER coincident a=p1 b=origin
+constrain COVER horizontal a=p1 b=p2
+constrain COVER vertical a=p2 b=p3
+constrain COVER horizontal a=p4 b=p3
+constrain COVER vertical a=p1 b=p4
+constrain COVER distance a=p1 b=p2 value=W
+constrain COVER distance a=p2 b=p3 value=D
+plate COVER outline=p1,p2,p3,p4 thickness=4
+hole COVER h1 x=EDGE y=EDGE diameter=BORE
+hole COVER h2 x=W-EDGE y=EDGE diameter=BORE
+occurrence base part=BASE
+occurrence cover part=COVER
+mate planar a=base.top b=cover.bottom
+mate concentric a=base.h1 b=cover.h1
+mate concentric a=base.h2 b=cover.h2
+layout A3 paper=420,297 scale=1:2 view=10,20;400,260 center=200,-60
+drawing BASE at=0,0
+drawing COVER at=0,-230
+bom MAIN
