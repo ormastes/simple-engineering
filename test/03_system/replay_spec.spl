@@ -1,4 +1,5 @@
 use std.spec
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use engineering.app.replay.{replay_script, replay_file, replay_files}
 use engineering.app.args.{parse_args, word, option_or}
 use engineering.core.units.{LengthUnit}
@@ -60,3 +61,11 @@ describe "headless replay":
         assert_true(result.output.contains("refused: top move 5: collision: holder of EM6 with fixture tall-clamp"))
         assert_true(result.output.contains("refused: top move 3: travel limit: X 106 is outside 0 to 105"))
         expect(replay_script("capabilities").output).to_contain("machine-program: unavailable")
+
+    it "blocks a release after a part change until it is rebuilt and reviewed":
+        dir_remove_all("build/release-1")
+        dir_remove_all("build/release-2")
+        val result = replay_files(["test/fixtures/fixture_plate.cmds", "test/fixtures/release.cmds"])
+        expect(result.ok).to_equal(true)
+        assert_true(result.output.contains("rebuild -> rebuilt drawing:CLIP bom:MAIN\n"))
+        assert_true(result.output.contains("verify-bundle build/release-2 -> bundle build/release-2: 4 files match"))

@@ -1,0 +1,42 @@
+# Runs after fixture_plate.cmds in the same session. Adds a second part, so a
+# change of either part can be seen to affect only its own artifacts.
+stock PLATE low=-3,-3,0 high=43,33,9 origin=60,50,20 clearance=15 cell=3
+param CLIP_T 2
+part CLIP material=ALU
+point CLIP p1 at=0,0
+point CLIP p2 at=9,0
+point CLIP p3 at=9,9
+point CLIP p4 at=0,9
+constrain CLIP coincident a=p1 b=origin
+constrain CLIP horizontal a=p1 b=p2
+constrain CLIP vertical a=p2 b=p3
+constrain CLIP horizontal a=p4 b=p3
+constrain CLIP vertical a=p1 b=p4
+constrain CLIP distance a=p1 b=p2 value=12
+constrain CLIP distance a=p2 b=p3 value=12
+plate CLIP outline=p1,p2,p3,p4 thickness=CLIP_T
+hole CLIP h1 x=6 y=6 diameter=4
+occurrence plate part=PLATE
+occurrence clip part=CLIP
+mate planar a=plate.top b=clip.bottom
+mate concentric a=plate.h1 b=clip.h1
+layout A4 paper=297,210 scale=1:1 view=10,20;277,180 center=70,-5
+drawing PLATE at=0,0
+drawing CLIP at=0,-60
+bom MAIN
+toolpath JOB1
+graph
+refuse release build/release-1
+review by="A. Reviewer" date=2026-12-29
+release-status
+release build/release-1
+set CLIP_T 3
+release-status
+refuse release build/release-2
+rebuild
+release-status
+refuse release build/release-2
+review by="A. Reviewer" date=2026-12-29
+release build/release-2
+verify-bundle build/release-2
+verify-bundle build/release-1

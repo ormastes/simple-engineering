@@ -17,6 +17,7 @@ pub fn capabilities() -> [Capability]:
         Capability(name: "assembly", available: true, note: "planar and concentric mates between plates, BOM"),
         Capability(name: "part-views", available: true, note: "top, front and right view of rectangular plates; no sections"),
         Capability(name: "cam-simulation", available: true, note: "facing, pocket, profile and drilling on one virtual three-axis mill, height-map replay"),
+        Capability(name: "release-review", available: true, note: "dependency graph, hashed manifest, local unauthenticated review record, offline bundle"),
         Capability(name: "machine-program", available: false, note: "no output can run a machine; simulation text only"),
         Capability(name: "solid-brep", available: false, note: "needs a geometry provider"),
         Capability(name: "solid-boolean", available: false, note: "needs a geometry provider"),

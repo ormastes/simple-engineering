@@ -1,0 +1,105 @@
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use engineering.core.units.{LengthUnit}
+use engineering.core.session.{Session}
+use engineering.app.replay.{run_command}
+
+fn run_lines(s: Session, path: text, stop_at: text):
+    for line in file_read_text(path).replace("\r", "").split("\n"):
+        if line == stop_at: return
+        if line == "" or line.starts_with("#") or line.starts_with("new "): continue
+        val done = run_command(s, line)
+        if done.is_err(): print "FIXTURE {line}: {done.unwrap_err()}"
+
+fn fixture() -> Session:
+    val s = Session.start("fixture-plate", LengthUnit.Millimetre)
+    run_lines(s, "test/fixtures/fixture_plate.cmds", "")
+    run_lines(s, "test/fixtures/release.cmds", "graph")
+    s
+
+fn said(s: Session, command: text) -> text:
+    match run_command(s, command):
+        case Ok(m): m
+        case Err(e): "REFUSED {e}"
+
+# One line for each artifact, without the closing release line.
+fn statuses(s: Session) -> [text]:
+    val rows = said(s, "release-status").split("\n")
+    rows.filter(\r: not r.starts_with("release: "))
+
+# The hash the manifest states for a file, found without the release module.
+fn stated(manifest: text, name: text) -> text:
+    for line in manifest.split("\n"):
+        if line.starts_with("    \"{name}\", \""): return line.split("\"")[3]
+    "absent"
+
+describe "manufacturing release":
+    val s = fixture()
+
+    it "shows which artifacts each part revision feeds":
+        val rows = said(s, "graph").split("\n")
+        expect(rows.len()).to_equal(2)
+        assert_true(rows[0].starts_with("part:PLATE@") and rows[0].ends_with("-> drawing:PLATE bom:MAIN toolpath:JOB1"))
+        assert_true(rows[1].starts_with("part:CLIP@") and rows[1].ends_with("-> drawing:CLIP bom:MAIN"))
+
+    it "blocks a release without a review, then writes files that match their hashes":
+        dir_remove_all("build/test-release")
+        expect(said(s, "release build/test-release")).to_contain("REFUSED release blocked: no review")
+        expect(file_exists("build/test-release/manifest.sdn")).to_equal(false)
+        said(s, "review by=Tester")
+        expect(said(s, "release build/test-release")).to_contain("4 files match")
+        val manifest = file_read_text("build/test-release/manifest.sdn")
+        for name in ["drawing.dxf", "drawing.pdf", "bom.txt", "machining.simulation.txt"]:
+            expect(stated(manifest, name)).to_equal(sha256_text(file_read_text("build/test-release/{name}")))
+        # the review names the hash of the manifest above it
+        val halves = manifest.split("review:\n")
+        assert_true(halves[1].contains(sha256_text(halves[0])))
+        assert_true(halves[1].contains("authenticated: false"))
+
+    it "detects a changed file in a bundle":
+        val path = "build/test-release/bom.txt"
+        val good = file_read_text(path)
+        file_write(path, good.replace("qty 1", "qty 2"))
+        expect(said(s, "verify-bundle build/test-release")).to_equal("REFUSED bom.txt does not match the manifest")
+        file_write(path, good)
+        expect(said(s, "verify-bundle build/test-release")).to_contain("4 files match")
+
+    it "keeps the review across save and reopen":
+        said(s, "save build/test-release.sdn")
+        val t = Session.start("x", LengthUnit.Millimetre)
+        said(t, "open build/test-release.sdn")
+        expect(said(t, "release-status")).to_end_with("release: allowed")
+
+    it "invalidates only what a changed part feeds and blocks until rebuilt and reviewed":
+        said(s, "set CLIP_T 3")
+        expect(statuses(s)).to_equal(["drawing:PLATE: current, reviewed", "drawing:CLIP: stale", "bom:MAIN: stale", "toolpath:JOB1: current, reviewed"])
+        expect(said(s, "release build/test-release-2")).to_contain("REFUSED release blocked: stale: drawing:CLIP bom:MAIN")
+        expect(said(s, "review by=Tester")).to_contain("REFUSED stale")
+        said(s, "rebuild")
+        expect(statuses(s)).to_equal(["drawing:PLATE: current, reviewed", "drawing:CLIP: current, not reviewed", "bom:MAIN: current, not reviewed", "toolpath:JOB1: current, reviewed"])
+        expect(said(s, "release build/test-release-2")).to_contain("REFUSED release blocked: the review is for another manifest")
+        said(s, "undo")
+        said(s, "undo")
+        expect(said(s, "release-status")).to_end_with("release: allowed")
+
+    it "invalidates the toolpath when the machined part changes, and keeps it stale while the job collides":
+        said(s, "set DEEP 2")
+        expect(said(s, "stale")).to_equal("stale: drawing:PLATE bom:MAIN toolpath:JOB1")
+        said(s, "undo")
+        said(s, "fixture tall-clamp low=-12,10,0 high=-7,20,40")
+        expect(said(s, "stale")).to_equal("stale: toolpath:JOB1")
+        expect(said(s, "rebuild")).to_contain("collision: holder of EM6 with fixture tall-clamp")
+        expect(said(s, "stale")).to_equal("stale: toolpath:JOB1")
+        said(s, "undo")
+
+    it "does not accept a review after an unrelated note is added to the drawing":
+        said(s, "text layer=0 at=0,0 height=5 value=LATE")
+        expect(said(s, "release-status")).to_contain("release: blocked, the review is for another manifest")
+        said(s, "undo")
+
+    it "does not replace another release":
+        said(s, "text layer=0 at=0,0 height=5 value=NEXT")
+        said(s, "review by=Tester")
+        expect(said(s, "release build/test-release")).to_contain("REFUSED build/test-release already holds another release")

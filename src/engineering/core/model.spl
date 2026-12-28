@@ -119,6 +119,10 @@ pub fn records_digest(records: [Record]) -> text:
 pub fn document_digest(doc: Document) -> text:
     records_digest(doc.records)
 
+# Identity of the design itself: everything except review records.
+pub fn design_digest(doc: Document) -> text:
+    records_digest(doc.records.filter(\r: r.kind != "review"))
+
 val ESCAPES = [["%", "%25"], ["|", "%7C"], ["=", "%3D"], [";", "%3B"], [",", "%2C"], ["\"", "%22"], ["\\", "%5C"], ["\n", "%0A"], ["\r", "%0D"], ["\t", "%09"], ["#", "%23"]]
 
 pub fn escape_value(raw: text) -> text:

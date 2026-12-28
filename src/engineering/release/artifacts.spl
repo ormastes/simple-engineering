@@ -7,7 +7,7 @@
 use std.common.crypto.sha256.{sha256_text}
 use engineering.core.units.{ExactLength, unit_name}
 use engineering.core.geom.{Point2}
-use engineering.core.model.{Document, FeatureId, Record, ChangeSet, Field, field, length_field, field_or, field_length, find_named, records_of}
+use engineering.core.model.{Document, FeatureId, Record, ChangeSet, Field, field, length_field, field_or, field_length, find_named, records_of, records_digest}
 use engineering.core.session.{Session}
 use engineering.app.args.{Args, word, need_point, only_options}
 use engineering.drafting.entities.{Entity, entity_record, layer_record, ENTITY_KINDS}
@@ -15,10 +15,13 @@ use engineering.drafting.render.{dimension_text_height}
 use engineering.mech.part.{evaluate_part, plate_digest}
 use engineering.mech.assembly.{bill_of_materials}
 use engineering.mech.commands.{bom_text}
+use engineering.cam.job.{job_source}
+use engineering.cam.simulate.{report_text}
+use engineering.cam.commands.{check_job}
 use engineering.mech.views.{plate_views, view_layers}
 
-val ARTIFACT_KINDS = ["drawing", "bom"]
-val ARTIFACT_VERBS = ["drawing", "bom", "rebuild", "stale"]
+val ARTIFACT_KINDS = ["drawing", "bom", "toolpath"]
+val ARTIFACT_VERBS = ["drawing", "bom", "toolpath", "rebuild", "stale"]
 
 # Records to write and remove for one regenerated artifact.
 struct Regenerated:
@@ -38,7 +41,16 @@ pub fn present_source(doc: Document, artifact: Record) -> Result<text, text>:
             val part_name = field_or(r, "part", "")
             out = out + ";{part_name};{plate_digest(evaluate_part(doc, part_name)?)}"
         return Ok(sha256_text(out))
+    if artifact.kind == "toolpath": return job_source(doc)
     Err("record {artifact.id.n} is not an artifact")
+
+# Hash of what the artifact contains, as opposed to what it was made from.
+pub fn artifact_content(doc: Document, artifact: Record) -> text:
+    if artifact.kind == "drawing":
+        val origin = artifact_name(artifact)
+        return records_digest(doc.records.filter(\r: ENTITY_KINDS.contains(r.kind) and field_or(r, "origin", "") == origin))
+    if artifact.kind == "bom": return sha256_text(field_or(artifact, "content", ""))
+    field_or(artifact, "program", "")
 
 pub fn is_stale(doc: Document, artifact: Record) -> bool:
     match present_source(doc, artifact):
@@ -82,6 +94,11 @@ fn regenerate_drawing(doc: Document, artifact: Record, first_id: i64) -> Result<
 
 fn regenerate(doc: Document, artifact: Record, first_id: i64) -> Result<Regenerated, text>:
     if artifact.kind == "drawing": return regenerate_drawing(doc, artifact, first_id)
+    if artifact.kind == "toolpath":
+        val name = field_or(artifact, "name", "")
+        val job = check_job(doc, name)?
+        val done = Record(id: artifact.id, kind: "toolpath", fields: [field("name", name), field("source", present_source(doc, artifact)?), field("program", sha256_text(job.program)), field("report", report_text(job.report))])
+        return Ok(Regenerated(puts: [done], removes: [], next_id: first_id))
     val content = bom_text(bill_of_materials(doc)?)
     val put = Record(id: artifact.id, kind: "bom", fields: [field("name", field_or(artifact, "name", "")), field("source", present_source(doc, artifact)?), field("content", content)])
     Ok(Regenerated(puts: [put], removes: [], next_id: first_id))
@@ -123,6 +140,16 @@ fn add_bom(s: Session, args: Args) -> Result<text, text>:
     commit_regenerated(s, "bom {name}", [artifact], [], s.doc.next_id + 1)?
     Ok(field_or(records_of(s.doc, "bom")[0], "content", ""))
 
+# The toolpath is kept only after its program has passed the replay.
+fn add_toolpath(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, [])?
+    val name = word(args, 1)
+    if name == "" or name.contains(" "): return Err("a job needs a name without spaces")
+    if records_of(s.doc, "toolpath").len() > 0: return Err("the document has a toolpath; use rebuild")
+    val artifact = Record(id: FeatureId(n: s.doc.next_id), kind: "toolpath", fields: [field("name", name)])
+    commit_regenerated(s, "toolpath {name}", [artifact], [], s.doc.next_id + 1)?
+    Ok("toolpath {name}: {field_or(records_of(s.doc, "toolpath")[0], "report", "")}")
+
 pub fn stale_artifacts(doc: Document) -> [Record]:
     artifacts(doc).filter(\r: is_stale(doc, r))
 
@@ -133,6 +160,7 @@ pub fn run_artifacts(s: Session, args: Args) -> Result<text, text>:
     val verb = word(args, 0)
     if verb == "drawing": return add_drawing(s, args)
     if verb == "bom": return add_bom(s, args)
+    if verb == "toolpath": return add_toolpath(s, args)
     only_options(args, [])?
     val stale = stale_artifacts(s.doc)
     if verb == "stale":

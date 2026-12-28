@@ -5,7 +5,8 @@
 use std.common.math.special.{sin_f64, cos_f64, tan_f64}
 use engineering.core.units.{ExactLength, ExactAngle, format_decimal}
 use engineering.core.geom.{Point2, point_nm, scale_nearest, round_nm, radians}
-use engineering.core.model.{Document}
+use engineering.core.slices.{part}
+use engineering.core.model.{Document, design_digest}
 use engineering.drafting.entities.{Shape, Layer, Layout, layers, find_layout}
 use engineering.drafting.render.{Drawn, flatten}
 
@@ -132,7 +133,7 @@ pub fn plot_layout(doc: Document) -> Result<Plot, text>:
                 if not is_plain(value): notes.push("text \"{value}\" plotted with ? for characters outside ASCII")
             case _: pass_do_nothing
         stream = stream + shape_ops(paper, d)
-    val title = "{doc.id.name}  {layout.name}  SCALE {layout.scale_paper}:{layout.scale_model}  REV {doc.revision.n}"
+    val title = "{doc.id.name}  {layout.name}  SCALE {layout.scale_paper}:{layout.scale_model}  DESIGN {part(design_digest(doc), 0, 12)}"
     val title_at = point_nm(layout.view_at.x.nm, layout.view_at.y.nm / 2)
     stream = stream + "Q\n0 0 0 RG 0 0 0 rg\n" + label_ops(title_at, 3000000, title, ExactAngle(udeg: 0))
     Ok(Plot(content: pdf_file(layout, stream), notes: notes))
