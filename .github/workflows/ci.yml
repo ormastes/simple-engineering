@@ -49,7 +49,9 @@ jobs:
           grep -Eq '^[[:space:]]*package[[:space:]]*:' package.sdn
           grep -Eq '^[[:space:]]*id[[:space:]]*:[[:space:]]*simple-engineering[[:space:]]*$' package.sdn
           [ -s src/main.spl ] || { echo "ERROR: missing entry point src/main.spl" >&2; exit 1; }
-          [ ! -e src/lib ] || { echo "ERROR: src/lib is the SDK's and must not be committed" >&2; exit 1; }
+          for dir in lib compiler app; do
+            [ ! -e "src/$dir" ] || { echo "ERROR: src/$dir is the SDK's and must not be committed" >&2; exit 1; }
+          done
 
       - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
         id: sdk
@@ -103,13 +105,16 @@ jobs:
           export SIMPLE_HOME="$PWD/_simple_stdlib"
           export SIMPLE_LIB="$PWD/_simple_stdlib/src"
           export SIMPLE_BINARY="$SIMPLE_BIN"
-          trap 'rm -rf src/lib' EXIT
+          trap 'rm -rf src/lib src/compiler src/app' EXIT
           cp -RL "$PWD/_simple_stdlib/src/lib" src/lib
 
           # rc.87 needs over 190 s before packaging the 111 modules.
           timeout 900 "$SIMPLE_BIN" compile src/main.spl --format=smf -o "$RUNNER_TEMP/main.smf"
           echo "Compile check PASS (src/main.spl)"
 
+          # std.spec imports compiler modules, and the runner starts src/app tools.
+          cp -RL "$PWD/_simple_stdlib/src/compiler" src/compiler
+          cp -RL "$PWD/_simple_stdlib/src/app" src/app
           failed=0
           for spec in $(find test -name '*_spec.spl' | sort); do
             log="$RUNNER_TEMP/spec.log"

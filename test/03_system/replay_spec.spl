@@ -1,3 +1,5 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/app/replay.spl 0%
 use std.spec
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use engineering.app.replay.{replay_script, replay_file, replay_files}
