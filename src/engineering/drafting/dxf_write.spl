@@ -2,13 +2,16 @@
 # Paper space is written in millimetres whatever the drawing unit is.
 
 use engineering.core.slices.{part}
-use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length, format_angle, format_decimal}
-use engineering.core.geom.{Point2, point_nm, scale_nearest}
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length, format_angle, format_decimal, unit_nm}
+use engineering.core.geom.{Point2, point_nm, scale_nearest, round_nm}
 use engineering.core.model.{Document}
-use engineering.drafting.entities.{Entity, Shape, Block, Layer, Layout, entities_in, layers, blocks, find_block, find_layout, place_point, dimension_value}
+use engineering.drafting.entities.{Entity, Shape, Block, Layer, Layout, entities_in, layers, blocks, find_block, find_layout, place_point, dimension_value, dimension_middle}
+use engineering.drafting.hatch.{HatchLoop, HatchFill, loop_depth, pattern_step}
 use engineering.drafting.render.{dimension_shapes, dimension_text_height, attribute_value}
 
 val DXF_VERSION = "AC1015"
+# Pattern name of a user-defined hatch.
+val HATCH_PATTERN = "_USER"
 
 # Fixed handles; every other object gets the next number from 0x100.
 val H_BLOCK_RECORDS = "1"
@@ -123,6 +126,55 @@ fn write_text_body(out: DxfOut, at: Point2, height: ExactLength, value: text, ro
     out.put(1, dxf_text(value))
     if rotation.udeg != 0: out.put(50, format_angle(rotation))
 
+# Layer 0 content of a block takes the layer of the insert.
+pub fn attribute_layer(slot: Entity, insert_layer: text) -> text:
+    if slot.layer == "0": insert_layer else: slot.layer
+
+# A user-defined pattern of one continuous line. Island style 0 is the
+# odd-even rule of the model. A circle is an edge path with one full arc.
+fn write_hatch(out: DxfOut, fill: HatchFill):
+    out.put(100, "AcDbHatch")
+    out.point(10, point_nm(0, 0))
+    for pair in [["210", "0"], ["220", "0"], ["230", "1"], ["2", HATCH_PATTERN], ["70", "0"], ["71", "0"]]: out.put(pair[0].to_i64(), pair[1])
+    out.put(91, "{fill.loops.len()}")
+    for i in 0..fill.loops.len():
+        val external = if loop_depth(fill.loops, i) == 0: 1 else: 0
+        match fill.loops[i]:
+            case HatchLoop.Ring(points):
+                out.put(92, "{external + 2}")
+                out.put(72, "0")
+                out.put(73, "1")
+                out.put(93, "{points.len()}")
+                for p in points:
+                    out.len(10, p.x)
+                    out.len(20, p.y)
+            case HatchLoop.Disc(center, radius):
+                out.put(92, "{external}")
+                out.put(93, "1")
+                out.put(72, "2")
+                out.len(10, center.x)
+                out.len(20, center.y)
+                out.len(40, radius)
+                out.put(50, "0")
+                out.put(51, "360")
+                out.put(73, "1")
+        out.put(97, "0")
+    out.put(75, "0")
+    out.put(76, "0")
+    out.put(52, format_angle(fill.angle))
+    out.len(41, fill.spacing)
+    out.put(77, "0")
+    out.put(78, "1")
+    out.put(53, format_angle(fill.angle))
+    out.len(43, fill.origin.x)
+    out.len(44, fill.origin.y)
+    # Finer than a nanometre, so that a reader finds the same spacing.
+    val step = pattern_step(fill)
+    out.put(45, format_decimal(round_nm(step[0] * 1000.0), unit_nm(out.unit) * 1000, 15))
+    out.put(46, format_decimal(round_nm(step[1] * 1000.0), unit_nm(out.unit) * 1000, 15))
+    out.put(79, "0")
+    out.put(98, "0")
+
 fn write_shape(out: DxfOut, doc: Document, owner: text, layer: text, shape: Shape, dimension_name: text) -> Result<Nil, text>:
     match shape:
         case Shape.Line(a, b):
@@ -167,8 +219,7 @@ fn write_shape(out: DxfOut, doc: Document, owner: text, layer: text, shape: Shap
             out.put(100, "AcDbDimension")
             out.put(2, dimension_name)
             out.point(10, if vertical: point_nm(at.x.nm, b.y.nm) else: point_nm(b.x.nm, at.y.nm))
-            val middle = if vertical: point_nm(at.x.nm, (a.y.nm + b.y.nm) / 2) else: point_nm((a.x.nm + b.x.nm) / 2, at.y.nm)
-            out.point(11, middle)
+            out.point(11, dimension_middle(a, b, at, vertical))
             out.put(70, "32")
             out.len(42, dimension_value(a, b, vertical))
             out.put(1, "")
@@ -194,13 +245,16 @@ fn write_shape(out: DxfOut, doc: Document, owner: text, layer: text, shape: Shap
             for e in slots:
                 match e.shape:
                     case Shape.AttributeSlot(tag, slot_at, height, fallback):
-                        out.entity("ATTRIB", owner, layer)
+                        out.entity("ATTRIB", owner, attribute_layer(e, layer))
                         write_text_body(out, place_point(slot_at, block.base, at, rotation), height, attribute_value(attributes, tag, fallback), rotation)
                         out.put(100, "AcDbAttribute")
                         out.put(2, dxf_text(tag))
                         out.put(70, "0")
                     case _: pass_do_nothing
             if slots.len() > 0: out.entity("SEQEND", owner, layer)
+        case Shape.Hatch(fill):
+            out.entity("HATCH", owner, layer)
+            write_hatch(out, fill)
     Ok(nil)
 
 fn write_header(out: DxfOut, doc: Document):

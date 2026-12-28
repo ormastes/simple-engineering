@@ -1,0 +1,242 @@
+# Line hatches: closed loops filled with parallel lines at one angle and
+# spacing. A point is filled when an odd number of loops surround it, so a
+# loop inside another is a hole and a loop inside a hole is filled again.
+#
+# Pattern lines are clipped at the loops themselves, not at an approximation
+# of them; the end points are rounded to the nearest nanometre. A pattern line
+# that runs along a straight boundary edge is treated as lying just to its
+# left side, so it is drawn on one of two opposite edges and never on both.
+
+use std.common.math.special.{sin_f64, cos_f64, sqrt_f64}
+use engineering.core.units.{ExactLength, ExactAngle, length_mm}
+use engineering.core.geom.{Point2, point_nm, sub_points, add_points, same_point, normalize_angle, radians, round_nm, rotate_point, outline_error, segments_touch, squared_distance_to_segment, inside_outline}
+
+enum HatchLoop:
+    Ring(points: [Point2])
+    Disc(center: Point2, radius: ExactLength)
+
+# One pattern line passes through `origin`.
+struct HatchFill:
+    loops: [HatchLoop]
+    angle: ExactAngle
+    spacing: ExactLength
+    origin: Point2
+
+struct Segment:
+    a: Point2
+    b: Point2
+
+val HATCH_LINE_LIMIT = 10000
+
+# Coordinates in nanometres along and across one direction from a base point.
+struct Frame:
+    base: Point2
+    c: f64
+    s: f64
+
+    fn along(p: Point2) -> f64:
+        ((p.x.nm - self.base.x.nm) as f64) * self.c + ((p.y.nm - self.base.y.nm) as f64) * self.s
+
+    fn across(p: Point2) -> f64:
+        ((p.y.nm - self.base.y.nm) as f64) * self.c - ((p.x.nm - self.base.x.nm) as f64) * self.s
+
+    fn at(u: f64, v: f64) -> Point2:
+        point_nm(self.base.x.nm + round_nm(u * self.c - v * self.s), self.base.y.nm + round_nm(u * self.s + v * self.c))
+
+# Exact for quarter turns.
+fn frame_at(base: Point2, angle: ExactAngle) -> Frame:
+    val a = normalize_angle(angle).udeg
+    if a == 0: return Frame(base: base, c: 1.0, s: 0.0)
+    if a == 90000000: return Frame(base: base, c: 0.0, s: 1.0)
+    if a == 180000000: return Frame(base: base, c: -1.0, s: 0.0)
+    if a == 270000000: return Frame(base: base, c: 0.0, s: -1.0)
+    Frame(base: base, c: cos_f64(radians(angle)), s: sin_f64(radians(angle)))
+
+# A distance too small to be meant is taken as zero, so that a corner on the
+# line is judged the same way for both of its edges.
+fn settled(v: f64) -> f64:
+    if v < 0.001 and v > -0.001: return 0.0
+    v
+
+fn insert_sorted(values: [f64], v: f64) -> [f64]:
+    var out: [f64] = []
+    var placed = false
+    for x in values:
+        if not placed and v < x:
+            out.push(v)
+            placed = true
+        out.push(x)
+    if not placed: out.push(v)
+    out
+
+# Where the line `across == v` meets the loops, in order. A pair closer than
+# half a nanometre bounds nothing and is left out.
+fn crossings(loops: [HatchLoop], frame: Frame, v: f64) -> [f64]:
+    var found: [f64] = []
+    for l in loops:
+        match l:
+            case HatchLoop.Ring(points):
+                for i in 0..points.len():
+                    val a = points[i]
+                    val b = points[(i + 1) % points.len()]
+                    val sa = settled(frame.across(a) - v)
+                    val sb = settled(frame.across(b) - v)
+                    if (sa > 0.0) != (sb > 0.0):
+                        val u = frame.along(a)
+                        found = insert_sorted(found, u + (frame.along(b) - u) * (sa / (sa - sb)))
+            case HatchLoop.Disc(center, radius):
+                val d = frame.across(center) - v
+                val r = radius.nm as f64
+                if d < r and d > 0.0 - r:
+                    val half = sqrt_f64((r - d) * (r + d))
+                    found = insert_sorted(found, frame.along(center) - half)
+                    found = insert_sorted(found, frame.along(center) + half)
+    var out: [f64] = []
+    var i = 0
+    while i < found.len():
+        if i + 1 < found.len() and found[i + 1] - found[i] < 0.5: i = i + 2
+        else:
+            out.push(found[i])
+            i = i + 1
+    out
+
+# The filled parts of the line through a point, as distances from that point:
+# from, to, from, to.
+pub fn filled_spans(loops: [HatchLoop], through: Point2, angle: ExactAngle) -> [i64]:
+    crossings(loops, frame_at(through, angle), 0.0).map(\u: round_nm(u))
+
+struct Reach:
+    low: f64
+    high: f64
+
+fn reach_across(fill: HatchFill, frame: Frame) -> Reach:
+    var low = 1.0e18
+    var high = -1.0e18
+    for l in fill.loops:
+        match l:
+            case HatchLoop.Ring(points):
+                for p in points:
+                    val v = frame.across(p)
+                    if v < low: low = v
+                    if v > high: high = v
+            case HatchLoop.Disc(center, radius):
+                val v = frame.across(center)
+                val r = radius.nm as f64
+                if v - r < low: low = v - r
+                if v + r > high: high = v + r
+    Reach(low: low, high: high)
+
+pub fn hatch_lines(fill: HatchFill) -> [Segment]:
+    val frame = frame_at(fill.origin, fill.angle)
+    val reach = reach_across(fill, frame)
+    val spacing = fill.spacing.nm as f64
+    var out: [Segment] = []
+    for k in (round_nm(reach.low / spacing) - 1)..(round_nm(reach.high / spacing) + 2):
+        val v = (k as f64) * spacing
+        val cuts = crossings(fill.loops, frame, v)
+        var i = 0
+        while i + 1 < cuts.len():
+            val a = frame.at(cuts[i], v)
+            val b = frame.at(cuts[i + 1], v)
+            if not same_point(a, b): out.push(Segment(a: a, b: b))
+            i = i + 2
+    out
+
+fn squared_mm(a: Point2, b: Point2) -> f64:
+    val dx = length_mm(ExactLength(nm: a.x.nm - b.x.nm))
+    val dy = length_mm(ExactLength(nm: a.y.nm - b.y.nm))
+    dx * dx + dy * dy
+
+fn ring_meets_disc(points: [Point2], center: Point2, radius: ExactLength) -> bool:
+    val limit = length_mm(radius) * length_mm(radius)
+    var nearest = 1.0e30
+    var farthest = 0.0
+    for i in 0..points.len():
+        val d = squared_distance_to_segment(center, points[i], points[(i + 1) % points.len()])
+        if d < nearest: nearest = d
+        val far = squared_mm(center, points[i])
+        if far > farthest: farthest = far
+    nearest <= limit and farthest >= limit
+
+fn loops_meet(a: HatchLoop, b: HatchLoop) -> bool:
+    match a:
+        case HatchLoop.Ring(p):
+            match b:
+                case HatchLoop.Ring(q):
+                    for i in 0..p.len():
+                        for j in 0..q.len():
+                            if segments_touch(p[i], p[(i + 1) % p.len()], q[j], q[(j + 1) % q.len()]): return true
+                    false
+                case HatchLoop.Disc(center, radius): ring_meets_disc(p, center, radius)
+        case HatchLoop.Disc(center, radius):
+            match b:
+                case HatchLoop.Ring(q): ring_meets_disc(q, center, radius)
+                case HatchLoop.Disc(other, size):
+                    val d = squared_mm(center, other)
+                    val sum = length_mm(radius) + length_mm(size)
+                    val difference = length_mm(radius) - length_mm(size)
+                    d <= sum * sum and d >= difference * difference
+
+# How many of the other loops surround loop `index`. Loops never touch, so any
+# point of the loop decides it.
+pub fn loop_depth(loops: [HatchLoop], index: i64) -> i64:
+    val p = match loops[index]:
+        case HatchLoop.Ring(points): points[0]
+        case HatchLoop.Disc(center, radius): point_nm(center.x.nm + radius.nm, center.y.nm)
+    var count = 0
+    for j in 0..loops.len():
+        if j == index: continue
+        val around = match loops[j]:
+            case HatchLoop.Ring(points): inside_outline(points, p)
+            case HatchLoop.Disc(center, radius): squared_mm(center, p) < length_mm(radius) * length_mm(radius)
+        if around: count = count + 1
+    count
+
+pub fn hatch_error(fill: HatchFill) -> text?:
+    if fill.loops.len() == 0: return Some("a hatch needs a boundary")
+    if fill.spacing.nm <= 0: return Some("a hatch needs a positive spacing")
+    for l in fill.loops:
+        match l:
+            case HatchLoop.Ring(points):
+                val problem = outline_error(points)
+                if val why = problem: return Some("hatch boundary: {why}")
+            case HatchLoop.Disc(_, radius):
+                if radius.nm <= 0: return Some("hatch boundary: a radius must be positive")
+    for i in 0..fill.loops.len():
+        for j in (i + 1)..fill.loops.len():
+            if loops_meet(fill.loops[i], fill.loops[j]): return Some("hatch boundaries {i + 1} and {j + 1} touch or cross")
+    val reach = reach_across(fill, frame_at(fill.origin, fill.angle))
+    if (reach.high - reach.low) / (fill.spacing.nm as f64) > (HATCH_LINE_LIMIT as f64): return Some("the hatch needs more than {HATCH_LINE_LIMIT} lines")
+    None
+
+fn map_points(fill: HatchFill, change: fn(Point2) -> Point2) -> [HatchLoop]:
+    var out: [HatchLoop] = []
+    for l in fill.loops:
+        match l:
+            case HatchLoop.Ring(points): out.push(HatchLoop.Ring(points.map(\p: change(p))))
+            case HatchLoop.Disc(center, radius): out.push(HatchLoop.Disc(change(center), radius))
+    out
+
+pub fn move_hatch(fill: HatchFill, by: Point2) -> HatchFill:
+    HatchFill(loops: map_points(fill, \p: add_points(p, by)), angle: fill.angle, spacing: fill.spacing, origin: add_points(fill.origin, by))
+
+# Changes the boundary and leaves the pattern where it is.
+pub fn reshape_hatch(fill: HatchFill, change: fn(Point2) -> Point2) -> HatchFill:
+    HatchFill(loops: map_points(fill, change), angle: fill.angle, spacing: fill.spacing, origin: fill.origin)
+
+# A block-local hatch placed by an insert; the pattern turns with the block.
+pub fn place_hatch(fill: HatchFill, base: Point2, at: Point2, rotation: ExactAngle) -> HatchFill:
+    val place = \p: add_points(at, rotate_point(sub_points(p, base), rotation))
+    HatchFill(loops: map_points(fill, place), angle: normalize_angle(ExactAngle(udeg: fill.angle.udeg + rotation.udeg)), spacing: fill.spacing, origin: place(fill.origin))
+
+# From one pattern line to the next, across the lines, in nanometres.
+pub fn pattern_step(fill: HatchFill) -> [f64]:
+    val f = frame_at(point_nm(0, 0), fill.angle)
+    val d = fill.spacing.nm as f64
+    [0.0 - f.s * d, f.c * d]
+
+# Distance between lines at an angle that repeat by a step in any direction.
+pub fn spacing_of_step(angle: ExactAngle, x: f64, y: f64) -> f64:
+    val f = frame_at(point_nm(0, 0), angle)
+    val d = y * f.c - x * f.s
+    if d < 0.0: 0.0 - d else: d

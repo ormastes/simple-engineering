@@ -1,0 +1,227 @@
+# Object snaps: a query that never changes the drawing.
+#
+# The answer is the candidate nearest to the asked point, at most one aperture
+# away. Equal distances are decided by kind (endpoint, midpoint, centre,
+# intersection), then by the lower record IDs, then by lower x and y, so the
+# same drawing always gives the same answer.
+#
+# Lines, polylines, circles, arcs and the placed content of inserts are
+# searched; texts, dimensions and hatches are not. Midpoints, arc ends and
+# intersections are rounded to the nearest nanometre. Curves that overlap
+# along a length have no single intersection and give none.
+
+use std.common.math.special.{sqrt_f64, sin_f64, cos_f64}
+use engineering.core.units.{ExactLength, ExactAngle}
+use engineering.core.geom.{Point2, point_nm, add_points, rotate_point, normalize_angle, radians, round_nm, scale_nearest}
+use engineering.core.model.{Document, FeatureId}
+use engineering.drafting.entities.{Shape, entities_in, find_block}
+use engineering.drafting.render.{place_shape}
+
+enum SnapKind:
+    Endpoint
+    Midpoint
+    Center
+    Intersection
+
+# `entities` names one record, or for an intersection both in ID order.
+struct SnapHit:
+    kind: SnapKind
+    at: Point2
+    entities: [FeatureId]
+
+struct Straight:
+    owner: FeatureId
+    a: Point2
+    b: Point2
+
+# A circle has a sweep of a full turn.
+struct Round:
+    owner: FeatureId
+    center: Point2
+    radius: i64
+    start: i64
+    sweep: i64
+
+val FULL_TURN = 360000000
+
+pub fn snap_name(kind: SnapKind) -> text:
+    match kind:
+        case SnapKind.Endpoint: "endpoint"
+        case SnapKind.Midpoint: "midpoint"
+        case SnapKind.Center: "centre"
+        case SnapKind.Intersection: "intersection"
+
+fn rank(kind: SnapKind) -> i64:
+    match kind:
+        case SnapKind.Endpoint: 0
+        case SnapKind.Midpoint: 1
+        case SnapKind.Center: 2
+        case SnapKind.Intersection: 3
+
+fn sort_key(h: SnapHit) -> [i64]:
+    [rank(h.kind), h.entities[0].n, h.entities[h.entities.len() - 1].n, h.at.x.nm, h.at.y.nm]
+
+fn comes_first(a: SnapHit, b: SnapHit) -> bool:
+    val p = sort_key(a)
+    val q = sort_key(b)
+    for i in 0..p.len():
+        if p[i] != q[i]: return p[i] < q[i]
+    false
+
+class Finder:
+    near: Point2
+    aperture: f64
+    straights: [Straight]
+    rounds: [Round]
+    best: SnapHit?
+    distance: f64
+
+    fn dx(p: Point2) -> f64: (p.x.nm - self.near.x.nm) as f64
+    fn dy(p: Point2) -> f64: (p.y.nm - self.near.y.nm) as f64
+
+    me offer(kind: SnapKind, at: Point2, entities: [FeatureId]):
+        val d = self.dx(at) * self.dx(at) + self.dy(at) * self.dy(at)
+        if d > self.aperture * self.aperture: return
+        val hit = SnapHit(kind: kind, at: at, entities: entities)
+        if val held = self.best:
+            if d > self.distance or (d == self.distance and not comes_first(hit, held)): return
+        self.best = Some(hit)
+        self.distance = d
+
+    me offer_crossing(p: FeatureId, q: FeatureId, x: f64, y: f64):
+        val pair = if p.n <= q.n: [p, q] else: [q, p]
+        self.offer(SnapKind.Intersection, point_nm(self.near.x.nm + round_nm(x), self.near.y.nm + round_nm(y)), pair)
+
+    me add_straight(owner: FeatureId, a: Point2, b: Point2):
+        self.offer(SnapKind.Endpoint, a, [owner])
+        self.offer(SnapKind.Endpoint, b, [owner])
+        self.offer(SnapKind.Midpoint, point_nm(scale_nearest(a.x.nm + b.x.nm, 1, 2), scale_nearest(a.y.nm + b.y.nm, 1, 2)), [owner])
+        val s = Straight(owner: owner, a: a, b: b)
+        if self.gap_to_straight(s) <= self.aperture + 1.0: self.straights.push(s)
+
+    me add_round(r: Round):
+        self.offer(SnapKind.Center, r.center, [r.owner])
+        if r.sweep != FULL_TURN:
+            for turn in [0, r.sweep]: self.offer(SnapKind.Endpoint, round_point(r, r.start + turn), [r.owner])
+            self.offer(SnapKind.Midpoint, round_point(r, r.start + r.sweep / 2), [r.owner])
+        val out = sqrt_f64(self.dx(r.center) * self.dx(r.center) + self.dy(r.center) * self.dy(r.center)) - (r.radius as f64)
+        if out <= self.aperture + 1.0 and out >= -1.0 - self.aperture: self.rounds.push(r)
+
+    fn gap_to_straight(s: Straight) -> f64:
+        val ux = self.dx(s.b) - self.dx(s.a)
+        val uy = self.dy(s.b) - self.dy(s.a)
+        val size = ux * ux + uy * uy
+        var t = 0.0
+        if size > 0.0: t = 0.0 - (self.dx(s.a) * ux + self.dy(s.a) * uy) / size
+        if t < 0.0: t = 0.0
+        if t > 1.0: t = 1.0
+        val ex = self.dx(s.a) + t * ux
+        val ey = self.dy(s.a) + t * uy
+        sqrt_f64(ex * ex + ey * ey)
+
+    me add_shape(owner: FeatureId, shape: Shape):
+        match shape:
+            case Shape.Line(a, b): self.add_straight(owner, a, b)
+            case Shape.Polyline(points, closed):
+                for i in 1..points.len(): self.add_straight(owner, points[i - 1], points[i])
+                if closed and points.len() > 2: self.add_straight(owner, points[points.len() - 1], points[0])
+            case Shape.Circle(center, radius): self.add_round(Round(owner: owner, center: center, radius: radius.nm, start: 0, sweep: FULL_TURN))
+            case Shape.Arc(center, radius, start, end):
+                val sweep = normalize_angle(ExactAngle(udeg: end.udeg - start.udeg)).udeg
+                self.add_round(Round(owner: owner, center: center, radius: radius.nm, start: normalize_angle(start).udeg, sweep: sweep))
+            case _: pass_do_nothing
+
+    me cross_straights(p: Straight, q: Straight):
+        val ax = self.dx(p.a)
+        val ay = self.dy(p.a)
+        val ux = self.dx(p.b) - ax
+        val uy = self.dy(p.b) - ay
+        val vx = self.dx(q.b) - self.dx(q.a)
+        val vy = self.dy(q.b) - self.dy(q.a)
+        val wx = self.dx(q.a) - ax
+        val wy = self.dy(q.a) - ay
+        val d = ux * vy - uy * vx
+        if d == 0.0: return
+        val t = (wx * vy - wy * vx) / d
+        val u = (wx * uy - wy * ux) / d
+        if within(t, ux, uy) and within(u, vx, vy): self.offer_crossing(p.owner, q.owner, ax + t * ux, ay + t * uy)
+
+    me cross_mixed(p: Straight, r: Round):
+        val ax = self.dx(p.a)
+        val ay = self.dy(p.a)
+        val ux = self.dx(p.b) - ax
+        val uy = self.dy(p.b) - ay
+        val size = sqrt_f64(ux * ux + uy * uy)
+        if size == 0.0: return
+        val cx = self.dx(r.center) - ax
+        val cy = self.dy(r.center) - ay
+        val foot = (cx * ux + cy * uy) / size
+        val off = (cy * ux - cx * uy) / size
+        val radius = r.radius as f64
+        val half = half_chord((radius - off) * (radius + off), radius)
+        if half < 0.0: return
+        for side in [-1.0, 1.0]:
+            val t = (foot + side * half) / size
+            val x = ax + t * ux
+            val y = ay + t * uy
+            if within(t, ux, uy) and on_round(r, x - self.dx(r.center), y - self.dy(r.center)): self.offer_crossing(p.owner, r.owner, x, y)
+
+    me cross_rounds(p: Round, q: Round):
+        val vx = self.dx(q.center) - self.dx(p.center)
+        val vy = self.dy(q.center) - self.dy(p.center)
+        val d = sqrt_f64(vx * vx + vy * vy)
+        if d == 0.0: return
+        val r1 = p.radius as f64
+        val r2 = q.radius as f64
+        val foot = (d + (r1 - r2) * (r1 + r2) / d) / 2.0
+        val half = half_chord((r1 - foot) * (r1 + foot), r1)
+        if half < 0.0: return
+        for side in [-1.0, 1.0]:
+            val x = (foot * vx - side * half * vy) / d
+            val y = (foot * vy + side * half * vx) / d
+            if on_round(p, x, y) and on_round(q, x - vx, y - vy): self.offer_crossing(p.owner, q.owner, self.dx(p.center) + x, self.dy(p.center) + y)
+
+    me cross_all():
+        for i in 0..self.straights.len():
+            for j in (i + 1)..self.straights.len(): self.cross_straights(self.straights[i], self.straights[j])
+            for r in self.rounds: self.cross_mixed(self.straights[i], r)
+        for i in 0..self.rounds.len():
+            for j in (i + 1)..self.rounds.len(): self.cross_rounds(self.rounds[i], self.rounds[j])
+
+fn round_point(r: Round, angle: i64) -> Point2:
+    add_points(r.center, rotate_point(point_nm(r.radius, 0), ExactAngle(udeg: angle)))
+
+# Half a nanometre of tolerance beyond either end, for rounding only.
+fn within(t: f64, ux: f64, uy: f64) -> bool:
+    val slack = 0.5 / sqrt_f64(ux * ux + uy * uy)
+    t >= 0.0 - slack and t <= 1.0 + slack
+
+# Root of a squared half chord; a miss by less than half a nanometre is a
+# touch, and -1 is a miss.
+fn half_chord(squared: f64, radius: f64) -> f64:
+    if squared >= 0.0: return sqrt_f64(squared)
+    if squared > 0.0 - radius: return 0.0
+    return -1.0
+
+# Whether a point of the full circle, given from its centre, is on the arc.
+fn on_round(r: Round, x: f64, y: f64) -> bool:
+    if r.sweep == FULL_TURN: return true
+    val a = radians(ExactAngle(udeg: r.start))
+    val b = radians(ExactAngle(udeg: r.start + r.sweep))
+    val from_start = cos_f64(a) * y - sin_f64(a) * x
+    val to_end = x * sin_f64(b) - y * cos_f64(b)
+    if r.sweep <= FULL_TURN / 2: return from_start >= -0.5 and to_end >= -0.5
+    not (from_start < -0.5 and to_end < -0.5)
+
+# The snap for a point of model space, or None when nothing is close enough.
+pub fn find_snap(doc: Document, near: Point2, aperture: ExactLength) -> Result<SnapHit?, text>:
+    if aperture.nm < 0: return Err("an aperture cannot be negative")
+    val f = Finder(near: near, aperture: aperture.nm as f64, straights: [], rounds: [], best: None, distance: 0.0)
+    for e in entities_in(doc, "")?:
+        match e.shape:
+            case Shape.Insert(name, at, rotation, attributes):
+                val block = find_block(doc, name)?
+                for inner in entities_in(doc, name)?: f.add_shape(e.id, place_shape(inner.shape, block.base, at, rotation, attributes))
+            case _: f.add_shape(e.id, e.shape)
+    f.cross_all()
+    Ok(f.best)

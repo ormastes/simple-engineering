@@ -1,0 +1,80 @@
+use std.spec
+use engineering.core.units.{LengthUnit, ExactLength}
+use engineering.core.geom.{Point2, point_nm}
+use engineering.core.session.{Session}
+use engineering.core.model.{document_digest}
+use engineering.app.replay.{run_command}
+use engineering.drafting.snap.{find_snap, snap_name}
+
+fn drawing(lines: [text]) -> Session:
+    val s = Session.start("s", LengthUnit.Millimetre)
+    for line in lines:
+        val done = run_command(s, line)
+        if done.is_err(): print "{line}: {done.unwrap_err()}"
+    s
+
+# "kind x y ids" in nanometres; positions are given in micrometres.
+fn snap(s: Session, x: i64, y: i64, aperture: i64) -> text:
+    val found = find_snap(s.doc, point_nm(x * 1000, y * 1000), ExactLength(nm: aperture * 1000)).unwrap()
+    if found.is_none(): return "none"
+    val h = found.unwrap()
+    val ids = h.entities.map(\e: "{e.n}").join("+")
+    "{snap_name(h.kind)} {h.at.x.nm} {h.at.y.nm} {ids}"
+
+describe "object snaps":
+    val s = drawing(["line from=0,0 to=10,0", "line from=3,-4 to=3,5", "circle center=20,0 radius=5", "line from=16,-10 to=16,11", "circle center=26,0 radius=5", "arc center=0,20 radius=5 start=0 end=90", "line from=-10,23 to=11,23", "polyline points=40,0;44,0;44,6 closed=yes"])
+
+    it "find ends, middles and centres":
+        expect(snap(s, 9500, 300, 1000)).to_equal("endpoint 10000000 0 1")
+        expect(snap(s, 5200, 100, 1000)).to_equal("midpoint 5000000 0 1")
+        # (-4+5)/2 = 0.5
+        expect(snap(s, 3000, 600, 300)).to_equal("midpoint 3000000 500000 2")
+        expect(snap(s, 20300, 100, 1000)).to_equal("centre 20000000 0 3")
+        # the closing side of the triangle runs from (44,6) to (40,0)
+        expect(snap(s, 42100, 3000, 500)).to_equal("midpoint 42000000 3000000 8")
+
+    it "find the ends and middle of an arc":
+        expect(snap(s, 5100, 20000, 500)).to_equal("endpoint 5000000 20000000 6")
+        expect(snap(s, 100, 25000, 500)).to_equal("endpoint 0 25000000 6")
+        # 5 * sqrt(1/2) = 3.535534
+        expect(snap(s, 3500, 23600, 200)).to_equal("midpoint 3535534 23535534 6")
+
+    it "find where lines, circles and arcs cross":
+        expect(snap(s, 3100, 100, 200)).to_equal("intersection 3000000 0 1+2")
+        # 4 off centre of a radius of 5: 3 up and 3 down
+        expect(snap(s, 16000, 2900, 500)).to_equal("intersection 16000000 3000000 3+4")
+        expect(snap(s, 16000, -2900, 500)).to_equal("intersection 16000000 -3000000 3+4")
+        # centres 6 apart, radius 5: 3 across and 4 up
+        expect(snap(s, 23000, 4200, 500)).to_equal("intersection 23000000 4000000 3+5")
+        expect(snap(s, 4100, 23000, 200)).to_equal("intersection 4000000 23000000 6+7")
+        # the full circle would be crossed here, the arc is not
+        expect(snap(s, -4000, 23000, 200)).to_equal("none")
+
+    it "answer up to the aperture and not beyond":
+        # (47,-4) is exactly 5 from the corner at (44,0)
+        expect(snap(s, 47000, -4000, 5000)).to_equal("endpoint 44000000 0 8")
+        expect(snap(s, 47000, -4000, 4999)).to_equal("none")
+        expect(find_snap(s.doc, point_nm(0, 0), ExactLength(nm: -1)).is_err()).to_equal(true)
+
+    it "decide equal distances by kind, then record, then position":
+        # 2.5 from the end (10,0) and from the middle (5,0)
+        expect(snap(s, 7500, 0, 3000)).to_equal("endpoint 10000000 0 1")
+        val t = drawing(["line from=2,1 to=2,9", "line from=-2,1 to=-2,9", "line from=30,0 to=30,2", "line from=50,0 to=50,2", "circle center=50,1 radius=9"])
+        expect(snap(t, 0, 1000, 3000)).to_equal("endpoint 2000000 1000000 1")
+        # the middle is nearer than either end
+        expect(snap(t, 30000, 1000, 3000)).to_equal("midpoint 30000000 1000000 3")
+        # middle of record 4 and centre of record 5 coincide
+        expect(snap(t, 50000, 1000, 500)).to_equal("midpoint 50000000 1000000 4")
+        val u = drawing(["polyline points=0,0;20,0;20,8;0,8"])
+        # the open side: (0,0) and (0,8) are both 4 away
+        expect(snap(u, 0, 4000, 5000)).to_equal("endpoint 0 0 1")
+
+    it "see into inserts and leave the drawing alone":
+        val b = drawing(["block B base=1,0", "line block=B from=1,0 to=5,0", "insert B at=10,10 rotation=90"])
+        val before = document_digest(b.doc)
+        expect(snap(b, 10000, 14100, 500)).to_equal("endpoint 10000000 14000000 3")
+        expect(snap(b, 5000, 0, 500)).to_equal("none")
+        expect(document_digest(b.doc)).to_equal(before)
+        expect(run_command(b, "snap at=10,12.1 aperture=0.5").unwrap()).to_equal("midpoint 10,12 of 3")
+        expect(run_command(b, "snap at=0,0 aperture=0.5").unwrap()).to_equal("no snap")
+        expect(b.doc.revision.n).to_equal(3)

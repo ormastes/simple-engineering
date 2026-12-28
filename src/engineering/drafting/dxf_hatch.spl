@@ -1,0 +1,142 @@
+# Reads the groups of one DXF HATCH. The same group code means different
+# things in the boundary paths and around them, so they are read in order.
+
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, unit_nm, scale_decimal, parse_whole, MICRODEG}
+use engineering.core.geom.{Point2, same_point, normalize_angle}
+use engineering.drafting.hatch.{HatchLoop, HatchFill, loop_depth, spacing_of_step, hatch_error}
+
+struct HatchGroup:
+    code: i64
+    value: text
+
+# `path_from` and `path_to` bound the groups of the boundary paths.
+struct HatchRead:
+    fill: HatchFill
+    linked: bool
+    path_from: i64
+    path_to: i64
+
+class HatchReader:
+    groups: [HatchGroup]
+    next: i64
+    unit: LengthUnit
+    linked: bool
+
+    me take(code: i64) -> Result<text, text>:
+        if self.next >= self.groups.len() or self.groups[self.next].code != code: return Err("damaged data, group {code} expected")
+        self.next = self.next + 1
+        Ok(self.groups[self.next - 1].value.trim())
+
+    fn peek() -> i64:
+        if self.next < self.groups.len(): self.groups[self.next].code else: -1
+
+    me whole(code: i64) -> Result<i64, text>:
+        val raw = self.take(code)?
+        val n = parse_whole(raw)
+        if n.is_none(): return Err("damaged data, group {code} is {raw}")
+        Ok(n.unwrap())
+
+    me length(code: i64) -> Result<ExactLength, text>:
+        Ok(ExactLength(nm: (scale_decimal(self.take(code)?, unit_nm(self.unit))?).value))
+
+    me angle(code: i64) -> Result<ExactAngle, text>:
+        Ok(ExactAngle(udeg: (scale_decimal(self.take(code)?, MICRODEG)?).value))
+
+    me point(code: i64) -> Result<Point2, text>:
+        val x = self.length(code)?
+        Ok(Point2(x: x, y: self.length(code + 10)?))
+
+    # A plain number of drawing units, as nanometres.
+    me number(code: i64) -> Result<f64, text>:
+        val raw = self.take(code)?
+        scale_decimal(raw, 1)?
+        Ok(raw.to_f64() * (unit_nm(self.unit) as f64))
+
+    me skip_to(codes: [i64]):
+        while self.next < self.groups.len() and not codes.contains(self.peek()): self.next = self.next + 1
+
+    me polyline_path() -> Result<HatchLoop, text>:
+        self.take(72)?
+        if self.whole(73)? != 1: return Err("a boundary that is not closed")
+        val count = self.whole(93)?
+        var points: [Point2] = []
+        for _i in 0..count:
+            points.push(self.point(10)?)
+            if self.peek() == 42:
+                if (scale_decimal(self.take(42)?, 1000000000)?).value != 0: return Err("a boundary with arcs")
+        Ok(HatchLoop.Ring(points))
+
+    me edge_path() -> Result<HatchLoop, text>:
+        val count = self.whole(93)?
+        var points: [Point2] = []
+        var last: Point2? = None
+        for _i in 0..count:
+            val kind = self.whole(72)?
+            if kind == 2:
+                val center = self.point(10)?
+                val radius = self.length(40)?
+                val turn = self.angle(50)?
+                val end = self.angle(51)?
+                self.take(73)?
+                val sweep = end.udeg - turn.udeg
+                if count != 1 or (sweep != 360000000 and sweep != -360000000): return Err("a boundary with arcs")
+                return Ok(HatchLoop.Disc(center, radius))
+            if kind != 1: return Err("a boundary with ellipses or splines")
+            val a = self.point(10)?
+            val b = self.point(11)?
+            if val held = last:
+                if not same_point(held, a): return Err("a boundary that is not closed")
+            points.push(a)
+            last = Some(b)
+        if points.len() == 0 or not same_point(last.unwrap(), points[0]): return Err("a boundary that is not closed")
+        Ok(HatchLoop.Ring(points))
+
+    me path() -> Result<HatchLoop, text>:
+        val flags = self.whole(92)?
+        val found = if flags % 4 >= 2: self.polyline_path()? else: self.edge_path()?
+        if self.peek() == 97:
+            val sources = self.whole(97)?
+            if sources > 0: self.linked = true
+            for _i in 0..sources: self.take(330)?
+        Ok(found)
+
+    me read() -> Result<HatchRead, text>:
+        self.skip_to([70])
+        if self.whole(70)? != 0: return Err("solid fill")
+        self.skip_to([91])
+        val count = self.whole(91)?
+        val path_from = self.next
+        var loops: [HatchLoop] = []
+        for _i in 0..count: loops.push(self.path()?)
+        val path_to = self.next
+        var style = 0
+        var stated = -1
+        var sets = 0
+        self.skip_to([75, 41, 78])
+        while self.peek() == 75 or self.peek() == 41:
+            if self.peek() == 75: style = self.whole(75)?
+            else: stated = (self.length(41)?).nm
+            self.skip_to([75, 41, 78])
+        if self.peek() == 78: sets = self.whole(78)?
+        if sets != 1: return Err("{sets} sets of pattern lines")
+        val angle = self.angle(53)?
+        val origin = Point2(x: self.length(43)?, y: self.length(44)?)
+        val step_x = self.number(45)?
+        val step_y = self.number(46)?
+        if self.whole(79)? != 0: return Err("dashed pattern lines")
+        val measured = (spacing_of_step(angle, step_x, step_y) + 0.5) as i64
+        # A user-defined pattern states its spacing exactly.
+        val spacing = if (measured - stated).abs() <= 1: stated else: measured
+        val fill = HatchFill(loops: loops, angle: normalize_angle(angle), spacing: ExactLength(nm: spacing), origin: origin)
+        val problem = hatch_error(fill)
+        if val why = problem: return Err(why)
+        # Style 1 fills the outermost area only and style 2 ignores islands.
+        for i in 0..loops.len():
+            val depth = loop_depth(loops, i)
+            if (style == 1 and depth > 1) or (style == 2 and depth > 0): return Err("island style {style} with nested boundaries")
+        Ok(HatchRead(fill: fill, linked: self.linked, path_from: path_from, path_to: path_to))
+
+# Err says why the hatch cannot be held.
+pub fn read_hatch(groups: [HatchGroup], unit: LengthUnit) -> Result<HatchRead, text>:
+    val r = HatchReader(groups: groups, next: 0, unit: unit, linked: false)
+    r.read()

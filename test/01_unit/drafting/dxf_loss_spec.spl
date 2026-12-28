@@ -1,0 +1,82 @@
+use std.spec
+use engineering.core.units.{LengthUnit}
+use engineering.core.session.{Session}
+use engineering.app.replay.{run_command}
+use engineering.drafting.dxf_write.{write_dxf}
+use engineering.drafting.dxf_read.{read_dxf, losses_text}
+
+# One block with a turned attribute, one horizontal and one vertical dimension.
+fn written() -> text:
+    val s = Session.start("p", LengthUnit.Millimetre)
+    for line in ["layer A color=2", "layer B color=3", "block BAY base=1,0", "line block=BAY from=0,0 to=5,0", "attdef block=BAY tag=NAME at=3,4 height=1.5 default=X", "insert BAY layer=A at=100,50 rotation=90", "dim from=0,0 to=11,0 at=0,-7", "dim from=0,0 to=0,13 at=-7,0 direction=vertical", "layout S paper=297,210 scale=1:1 view=10,20;277,180 center=0,0"]:
+        val done = run_command(s, line)
+        if done.is_err(): print "{line}: {done.unwrap_err()}"
+    write_dxf(s.doc).unwrap()
+
+val SOURCE = written()
+
+fn losses(source: text) -> text: losses_text(read_dxf(source, None).unwrap().losses)
+
+# Changes the first group `code` with value `old` after the nth `0 / kind`.
+fn changed(kind: text, nth: i64, code: text, old: text, value: text) -> text:
+    val lines = SOURCE.split("\n")
+    var out: [text] = []
+    var seen = -1
+    var inside = false
+    var done = false
+    var i = 0
+    while i + 1 < lines.len():
+        if lines[i] == "0":
+            inside = false
+            if lines[i + 1] == kind:
+                seen = seen + 1
+                inside = seen == nth
+        out.push(lines[i])
+        if inside and not done and lines[i] == code and lines[i + 1] == old:
+            out.push(value)
+            done = true
+        else: out.push(lines[i + 1])
+        i = i + 2
+    if not done: return "NOT FOUND {kind} {code} {old}"
+    out.join("\n") + "\n"
+
+# Adds groups after the subclass marker of the nth object of a kind.
+fn added(kind: text, nth: i64, marker: text, groups: text) -> text:
+    changed(kind, nth, "100", marker, "{marker}\n{groups}")
+
+describe "what a DXF import loses":
+    it "is nothing for a file of this program":
+        expect(losses(SOURCE)).to_equal("")
+
+    it "names moved, resized and turned attribute text":
+        # slot (3,4) from the base (1,0) is (2,4), turned (-4,2): (96,52)
+        expect(losses(changed("ATTRIB", 0, "10", "96", "97"))).to_end_with("ATTRIB NAME position 97,52 instead of 96,52")
+        expect(losses(changed("ATTRIB", 0, "20", "52", "52.5"))).to_end_with("ATTRIB NAME position 96,52.5 instead of 96,52")
+        expect(losses(changed("ATTRIB", 0, "40", "1.5", "2"))).to_end_with("ATTRIB NAME height 2 instead of 1.5")
+        expect(losses(changed("ATTRIB", 0, "50", "90", "0"))).to_end_with("ATTRIB NAME rotation 0 instead of 90")
+        expect(losses(changed("ATTRIB", 0, "8", "A", "B"))).to_end_with("ATTRIB NAME layer B instead of A")
+
+    it "names moved dimension text":
+        expect(losses(changed("DIMENSION", 0, "11", "5.5", "8"))).to_end_with("DIMENSION text position 8,-7 instead of 5.5,-7")
+        expect(losses(changed("DIMENSION", 1, "21", "6.5", "1"))).to_end_with("DIMENSION text position -7,1 instead of -7,6.5")
+
+    it "names a layer lineweight and other layer properties":
+        expect(losses(added("LAYER", 1, "AcDbLayerTableRecord", "370\n50"))).to_end_with("layer A lineweight 50")
+        expect(losses(added("LAYER", 1, "AcDbLayerTableRecord", "370\n-3"))).to_equal("")
+        expect(losses(added("LAYER", 1, "AcDbLayerTableRecord", "420\n255"))).to_end_with("LAYER group 420 = 255")
+
+    it "names block header data":
+        # block 2 follows model and paper space
+        expect(losses(added("BLOCK", 2, "AcDbBlockBegin", "4\nA machine bay"))).to_end_with("block BAY description A machine bay")
+        expect(losses(changed("BLOCK", 2, "1", "", "bay.dwg"))).to_end_with("block BAY path bay.dwg")
+        expect(losses(changed("BLOCK", 2, "30", "0", "5"))).to_end_with("BLOCK group 30 = 5")
+        expect(losses(changed("BLOCK", 2, "8", "0", "A"))).to_end_with("block BAY on layer A")
+        expect(losses(changed("BLOCK", 2, "3", "BAY", "BAY2"))).to_end_with("block BAY second name BAY2")
+        expect(losses(changed("BLOCK", 2, "70", "0", "1"))).to_end_with("block BAY flags 1")
+        expect(losses(changed("BLOCK", 2, "70", "0", "2"))).to_equal("")
+
+    it "states the line of the changed value":
+        val source = changed("DIMENSION", 0, "11", "5.5", "8")
+        val stated = losses(source).split(":")[0].split(" ")[1].to_i64()
+        expect(source.split("\n")[stated - 1]).to_equal("11")
+        expect(source.split("\n")[stated]).to_equal("8")

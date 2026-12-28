@@ -1,10 +1,11 @@
 # Turns a drawing into plain lines, arcs and texts: blocks placed, attributes
-# filled in and dimensions drawn out. Plotting and DXF dimension blocks use it.
+# filled in, dimensions drawn out and hatches cut into lines. Plotting and DXF dimension blocks use it.
 
 use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length}
 use engineering.core.geom.{Point2, point_nm, normalize_angle, scale_nearest}
 use engineering.core.model.{Document}
 use engineering.drafting.entities.{Entity, Shape, AttributeValue, entities_in, find_block, place_point, dimension_value, find_layout, DIMENSION_TEXT_NM}
+use engineering.drafting.hatch.{hatch_lines, place_hatch}
 
 struct Drawn:
     layer: text
@@ -47,7 +48,7 @@ pub fn attribute_value(attributes: [AttributeValue], tag: text, fallback: text) 
         if a.tag == tag: return a.value
     fallback
 
-fn place_shape(shape: Shape, base: Point2, at: Point2, rotation: ExactAngle, attributes: [AttributeValue]) -> Shape:
+pub fn place_shape(shape: Shape, base: Point2, at: Point2, rotation: ExactAngle, attributes: [AttributeValue]) -> Shape:
     match shape:
         case Shape.Line(a, b): Shape.Line(place_point(a, base, at, rotation), place_point(b, base, at, rotation))
         case Shape.Polyline(points, closed): Shape.Polyline(points.map(\p: place_point(p, base, at, rotation)), closed)
@@ -55,10 +56,17 @@ fn place_shape(shape: Shape, base: Point2, at: Point2, rotation: ExactAngle, att
         case Shape.Arc(center, radius, start, end): Shape.Arc(place_point(center, base, at, rotation), radius, turned_angle(start, rotation), turned_angle(end, rotation))
         case Shape.Label(p, height, value): Shape.Label(place_point(p, base, at, rotation), height, value)
         case Shape.AttributeSlot(tag, p, height, fallback): Shape.Label(place_point(p, base, at, rotation), height, attribute_value(attributes, tag, fallback))
+        case Shape.Hatch(fill): Shape.Hatch(place_hatch(fill, base, at, rotation))
         case _: shape
 
 fn turned_angle(angle: ExactAngle, by: ExactAngle) -> ExactAngle:
     normalize_angle(ExactAngle(udeg: angle.udeg + by.udeg))
+
+# A hatch becomes its clipped pattern lines; any other shape stays itself.
+fn drawn_parts(layer: text, shape: Shape, rotation: ExactAngle) -> [Drawn]:
+    match shape:
+        case Shape.Hatch(fill): hatch_lines(fill).map(\s: Drawn(layer: layer, shape: Shape.Line(s.a, s.b), rotation: rotation))
+        case _: [Drawn(layer: layer, shape: shape, rotation: rotation)]
 
 pub fn flatten(doc: Document) -> Result<[Drawn], text>:
     val height = dimension_text_height(doc)
@@ -74,6 +82,6 @@ pub fn flatten(doc: Document) -> Result<[Drawn], text>:
                     val layer = if part.layer == "0": e.layer else: part.layer
                     match part.shape:
                         case Shape.Dimension(_, _, _, _): return Err("block {name} contains a dimension")
-                        case _: out.push(Drawn(layer: layer, shape: place_shape(part.shape, block.base, at, rotation, attributes), rotation: rotation))
-            case _: out.push(Drawn(layer: e.layer, shape: e.shape, rotation: NO_ROTATION))
+                        case _: out = out + drawn_parts(layer, place_shape(part.shape, block.base, at, rotation, attributes), rotation)
+            case _: out = out + drawn_parts(e.layer, e.shape, NO_ROTATION)
     Ok(out)
