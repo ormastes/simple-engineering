@@ -1,0 +1,33 @@
+use std.spec
+use engineering.app.replay.{replay_script, replay_file}
+use engineering.app.args.{parse_args, word, option_or}
+use engineering.core.units.{LengthUnit}
+
+val EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+describe "headless replay":
+    it "prints the same result for the same script and ends with the document state":
+        val a = replay_file("test/fixtures/foundation.cmds")
+        val b = replay_file("test/fixtures/foundation.cmds")
+        expect(a.output).to_equal(b.output)
+        expect(a.ok).to_equal(true)
+        expect(a.output).to_contain("undo -> refused: nothing to undo")
+        expect(a.output).to_end_with("document shop unit in revision 0 records 0 sha256 {EMPTY_SHA}\n")
+
+    it "stops at the first unexpected failure and at a refusal that did not happen":
+        val a = replay_script("new a\nundo\nstatus")
+        expect(a.ok).to_equal(false)
+        expect(a.output).to_contain("line 2: undo -> error: nothing to undo")
+        expect(replay_script("refuse status").ok).to_equal(false)
+        expect(replay_file("build/no-such-script").ok).to_equal(false)
+
+    it "reads quoted words and options":
+        val args = parse_args("text \"two words\" value=\"a = b\" at=1,2", LengthUnit.Millimetre).unwrap()
+        expect(word(args, 1)).to_equal("two words")
+        expect(option_or(args, "value", "")).to_equal("a = b")
+        expect(parse_args("text \"open", LengthUnit.Millimetre).is_err()).to_equal(true)
+
+    it "names each capability that has no provider":
+        val out = replay_script("capabilities").output
+        expect(out).to_contain("step-exchange: unavailable (needs a geometry provider)")
+        expect(out).to_contain("solid-boolean: unavailable (needs a geometry provider)")

@@ -1,0 +1,49 @@
+use std.spec
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, mm, inches, parse_length, parse_angle, format_length, format_decimal, scale_decimal, length_from_mm}
+
+fn nm_of(source: text) -> i64:
+    match parse_length(source, LengthUnit.Millimetre):
+        case Ok(v): v.nm
+        case Err(_): -999
+
+describe "exact units":
+    it "makes one inch exactly 25.4 mm":
+        expect(inches(1).nm).to_equal(25400000)
+        expect(nm_of("1in")).to_equal(nm_of("25.4mm"))
+        expect(nm_of("0.0001in")).to_equal(2540)
+        expect(nm_of("1ft")).to_equal(nm_of("304.8"))
+        expect(nm_of("-1.5m")).to_equal(-1500000000)
+
+    it "keeps 1000 tenths of an inch equal to 100 inches":
+        var sum = 0
+        for _i in 0..1000: sum = sum + nm_of("0.1in")
+        expect(sum).to_equal(2540000000)
+
+    it "refuses a length finer than one nanometre and text that is not a number":
+        expect(parse_length("0.0000001mm", LengthUnit.Millimetre).is_err()).to_equal(true)
+        expect(parse_length("12..5", LengthUnit.Millimetre).is_err()).to_equal(true)
+        expect(parse_length("abc", LengthUnit.Millimetre).is_err()).to_equal(true)
+        expect(parse_length("", LengthUnit.Millimetre).is_err()).to_equal(true)
+        expect(parse_length("9999999999999", LengthUnit.Metre).is_err()).to_equal(true)
+
+    it "rounds only where the caller asks for it and reports that it did":
+        val up = scale_decimal("0.0000005", 1000000).unwrap()
+        expect(up.value).to_equal(1)
+        expect(up.exact).to_equal(false)
+        expect(scale_decimal("1.0000000000000002", 25400000).unwrap().value).to_equal(25400000)
+        expect(scale_decimal("1.25e2", 1000000).unwrap().value).to_equal(125000000)
+        expect(scale_decimal("-2.5E-1", 1000000).unwrap().value).to_equal(-250000)
+        expect(scale_decimal("6.1e-17", 1000000).unwrap().value).to_equal(0)
+
+    it "prints a length that reads back as the same length in mm and inch":
+        for n in [1, 25400000, 900000000, 123456789, -7]:
+            val inch_text = format_length(ExactLength(nm: n), LengthUnit.Inch)
+            expect(scale_decimal(inch_text, 25400000).unwrap().value).to_equal(n)
+            val mm_text = format_length(ExactLength(nm: n), LengthUnit.Millimetre)
+            expect(nm_of(mm_text)).to_equal(n)
+        expect(format_length(mm(900), LengthUnit.Millimetre)).to_equal("900")
+        expect(format_length(ExactLength(nm: -12500000), LengthUnit.Millimetre)).to_equal("-12.5")
+
+    it "reads angles in microdegrees":
+        expect(parse_angle("22.5").unwrap().udeg).to_equal(22500000)
+        expect(length_from_mm(-1.5).nm).to_equal(-1500000)

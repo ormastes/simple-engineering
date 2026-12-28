@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '40 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Manifest, Build & Specs (simple-engineering)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # `use std.X` resolves only under a src/lib directory next to or above
+      # the source file, and `simple test` finds its runner under SIMPLE_HOME.
+      - name: Checkout Simple stdlib and test runner (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: release/1.0.0
+          path: _simple_stdlib
+          fetch-depth: 1
+          sparse-checkout: |
+            src/lib
+            src/app
+            src/compiler
+          persist-credentials: false
+
+      - name: Verify package manifest
+        run: |
+          set -eu
+          [ -s package.sdn ] || { echo "ERROR: missing or empty package.sdn" >&2; exit 1; }
+          grep -Eq '^[[:space:]]*package[[:space:]]*:' package.sdn
+          grep -Eq '^[[:space:]]*id[[:space:]]*:[[:space:]]*simple-engineering[[:space:]]*$' package.sdn
+          [ -s src/main.spl ] || { echo "ERROR: missing entry point src/main.spl" >&2; exit 1; }
+          [ ! -e src/lib ] || { echo "ERROR: src/lib is the SDK's and must not be committed" >&2; exit 1; }
+
+      - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sdk_dir="$RUNNER_TEMP/simple-sdk"
+          cache_dir="$RUNNER_TEMP/rc-cache"
+          mkdir -p "$sdk_dir" "$cache_dir"
+          tag=$(gh api 'repos/ormastes/simple/releases?per_page=40' --jq '
+            [ .[] | select(.tag_name | startswith("rc-1.0.0-rc."))
+                  | ([.assets[].name]) as $n
+                  | select(any($n[]; test("^simple-bootstrap-.*-linux-x86_64\\.spk$")))
+                  | select(any($n[]; test("^simple-bootstrap-.*-linux-x86_64\\.spk\\.sha256$")))
+                  | .tag_name ][0] // empty')
+          [ -n "$tag" ] || { echo "ERROR: no linux-x86_64 RC release found" >&2; exit 1; }
+          echo "Using $tag"
+          gh release download "$tag" --repo ormastes/simple --dir "$cache_dir" \
+            --pattern 'simple-bootstrap-*-linux-x86_64.spk' \
+            --pattern 'simple-bootstrap-*-linux-x86_64.spk.sha256'
+          (cd "$cache_dir" && sha256sum -c ./*.sha256)
+          tar -xzf "$cache_dir"/*.spk -C "$sdk_dir" --strip-components=1
+          simple_bin=$(find "$sdk_dir" -maxdepth 3 -type f -name simple | head -n 1)
+          [ -n "$simple_bin" ] && [ -x "$simple_bin" ] || { echo "ERROR: simple binary not found" >&2; exit 1; }
+          "$simple_bin" --version
+          echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
+
+      - name: Compile check and specs
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+        run: |
+          set -eu
+          export SIMPLE_HOME="$PWD/_simple_stdlib"
+          export SIMPLE_LIB="$PWD/_simple_stdlib/src"
+          trap 'rm -rf src/lib' EXIT
+          cp -RL "$PWD/_simple_stdlib/src/lib" src/lib
+
+          timeout 240 "$SIMPLE_BIN" compile src/main.spl --format=smf -o "$RUNNER_TEMP/main.smf"
+          echo "Compile check PASS (src/main.spl)"
+
+          if ! "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]'; then
+            echo "::warning::This RC compiler has no 'test' command. The specs were NOT run."
+            exit 0
+          fi
+          failed=0
+          for spec in $(find test -name '*_spec.spl' | sort); do
+            log="$RUNNER_TEMP/spec.log"
+            rc=0
+            timeout 240 "$SIMPLE_BIN" test "$spec" --mode=interpreter >"$log" 2>&1 || rc=$?
+            # A run without an OK verdict line is not a pass.
+            if [ "$rc" -eq 0 ] && grep -Eq '^SPEC FILE VERDICT: .* outcome=OK .*executed=[1-9]' "$log"; then
+              grep '^SPEC FILE VERDICT:' "$log" | tail -n 1
+            else
+              echo "::error::$spec failed (rc=$rc)"
+              tail -n 40 "$log"
+              failed=1
+            fi
+          done
+          exit "$failed"

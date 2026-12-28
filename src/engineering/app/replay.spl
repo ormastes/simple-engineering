@@ -1,0 +1,82 @@
+# Headless command replay. The same script always prints the same text.
+
+use engineering.core.units.{LengthUnit, unit_from_name, unit_name}
+use engineering.core.model.{document_digest}
+use engineering.core.session.{Session}
+use engineering.core.storage.{read_text}
+use engineering.app.args.{Args, parse_args, word, option_or, only_options}
+use engineering.app.capabilities.{capability_report}
+
+struct ReplayResult:
+    output: text
+    ok: bool
+
+val CORE_VERBS = ["undo", "redo", "save", "open", "status", "capabilities"]
+
+fn run_core(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, [])?
+    val verb = word(args, 0)
+    val path = word(args, 1)
+    if verb == "undo":
+        val label = s.undo()?
+        return Ok("undid {label}")
+    if verb == "redo":
+        val label = s.redo()?
+        return Ok("redid {label}")
+    if verb == "save":
+        s.save(path)?
+        return Ok("saved {path}")
+    if verb == "open":
+        val revision = s.open(path)?
+        return Ok("opened {s.doc.id.name} at revision {revision.n}")
+    if verb == "capabilities": return Ok(capability_report())
+    Ok(status_line(s))
+
+fn status_line(s: Session) -> text:
+    "document {s.doc.id.name} unit {unit_name(s.doc.unit)} revision {s.doc.revision.n} records {s.doc.records.len()} sha256 {document_digest(s.doc)}"
+
+pub fn run_command(s: Session, line: text) -> Result<text, text>:
+    val args = parse_args(line, s.doc.unit)?
+    if CORE_VERBS.contains(word(args, 0)): return run_core(s, args)
+    Err("unknown command {word(args, 0)}")
+
+# "refuse <command>" states that the command must fail; the script stops when
+# it does not. Any other failure stops the script.
+pub fn replay_script(source: text) -> ReplayResult:
+    var out = ""
+    var session = Session.start("untitled", LengthUnit.Millimetre)
+    var number = 0
+    for raw in source.replace("\r\n", "\n").split("\n"):
+        number = number + 1
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"): continue
+        if line.starts_with("new "):
+            match start_document(line):
+                case Ok(fresh):
+                    session = fresh
+                    out = out + "{line} -> ok\n"
+                case Err(e): return ReplayResult(output: out + "line {number}: {line} -> error: {e}\n", ok: false)
+            continue
+        val must_fail = line.starts_with("refuse ")
+        val command = if must_fail: line.substring(7, line.len()) else: line
+        match run_command(session, command):
+            case Ok(message):
+                if must_fail: return ReplayResult(output: out + "line {number}: {command} -> was not refused: {message}\n", ok: false)
+                out = out + "{command} -> {message}\n"
+            case Err(e):
+                if not must_fail: return ReplayResult(output: out + "line {number}: {command} -> error: {e}\n", ok: false)
+                out = out + "{command} -> refused: {e}\n"
+    ReplayResult(output: out + status_line(session) + "\n", ok: true)
+
+fn start_document(line: text) -> Result<Session, text>:
+    val args = parse_args(line, LengthUnit.Millimetre)?
+    only_options(args, ["unit"])?
+    val unit = unit_from_name(option_or(args, "unit", "mm"))
+    if unit.is_none(): return Err("unknown unit")
+    if word(args, 1) == "": return Err("a document needs a name")
+    Ok(Session.start(word(args, 1), unit.unwrap()))
+
+pub fn replay_file(path: text) -> ReplayResult:
+    match read_text(path):
+        case Ok(source): replay_script(source)
+        case Err(e): ReplayResult(output: "error: {e}\n", ok: false)

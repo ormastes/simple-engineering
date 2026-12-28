@@ -1,0 +1,184 @@
+# Exact lengths and angles.
+#
+# A length is a whole number of nanometres. The millimetre and the inch are
+# both whole numbers of nanometres by definition (1 in = 25.4 mm), so every
+# conversion between them is exact integer arithmetic. An angle is a whole
+# number of microdegrees.
+
+struct ExactLength:
+    nm: i64
+
+struct ExactAngle:
+    udeg: i64
+
+enum LengthUnit:
+    Millimetre
+    Centimetre
+    Metre
+    Inch
+    Foot
+
+# 1000 km. Keeps every sum and scale below the i64 range.
+val LENGTH_LIMIT_NM = 1000000000000000
+val MICRODEG = 1000000
+val E9 = 1000000000
+
+struct Scaled:
+    value: i64
+    exact: bool
+
+pub fn unit_nm(unit: LengthUnit) -> i64:
+    match unit:
+        case LengthUnit.Millimetre: 1000000
+        case LengthUnit.Centimetre: 10000000
+        case LengthUnit.Metre: 1000000000
+        case LengthUnit.Inch: 25400000
+        case LengthUnit.Foot: 304800000
+
+pub fn unit_name(unit: LengthUnit) -> text:
+    match unit:
+        case LengthUnit.Millimetre: "mm"
+        case LengthUnit.Centimetre: "cm"
+        case LengthUnit.Metre: "m"
+        case LengthUnit.Inch: "in"
+        case LengthUnit.Foot: "ft"
+
+pub fn unit_from_name(name: text) -> LengthUnit?:
+    if name == "mm": return Some(LengthUnit.Millimetre)
+    if name == "cm": return Some(LengthUnit.Centimetre)
+    if name == "m": return Some(LengthUnit.Metre)
+    if name == "in": return Some(LengthUnit.Inch)
+    if name == "ft": return Some(LengthUnit.Foot)
+    None
+
+pub fn mm(count: i64) -> ExactLength:
+    ExactLength(nm: count * 1000000)
+
+pub fn inches(count: i64) -> ExactLength:
+    ExactLength(nm: count * 25400000)
+
+pub fn length_mm(value: ExactLength) -> f64:
+    (value.nm as f64) / 1000000.0
+
+# Nearest nanometre; for results of floating-point solves only.
+pub fn length_from_mm(value: f64) -> ExactLength:
+    val scaled = value * 1000000.0
+    if scaled < 0.0:
+        return ExactLength(nm: 0 - ((0.0 - scaled + 0.5) as i64))
+    ExactLength(nm: (scaled + 0.5) as i64)
+
+pub fn is_digits(s: text) -> bool:
+    if s.len() == 0: return false
+    for i in 0..s.len():
+        val c = s[i].ord()
+        if c < 48 or c > 57: return false
+    true
+
+# Whole decimal integer, optional leading minus, at most 18 digits.
+pub fn parse_whole(s: text) -> i64?:
+    val negative = s.starts_with("-")
+    val body = if negative: s.substring(1, s.len()) else: s
+    if not is_digits(body) or body.len() > 18: return None
+    val n = body.to_i64()
+    if negative: return Some(0 - n)
+    Some(n)
+
+fn zeros(count: i64) -> text:
+    var out = ""
+    for _i in 0..count: out = out + "0"
+    out
+
+fn pad9(digits: text) -> i64:
+    (digits + zeros(9 - digits.len())).to_i64()
+
+# decimal text * unit, as an integer. `exact` is false when it was rounded.
+pub fn scale_decimal(source: text, unit: i64) -> Result<Scaled, text>:
+    var body = source.trim()
+    var negative = false
+    if body.starts_with("-"):
+        negative = true
+        body = body.substring(1, body.len())
+    elif body.starts_with("+"):
+        body = body.substring(1, body.len())
+    var exponent = 0
+    val parts_e = body.replace("E", "e").split("e")
+    if parts_e.len() > 2: return Err("not a number: {source}")
+    if parts_e.len() == 2:
+        val raw = if parts_e[1].starts_with("+"): parts_e[1].substring(1, parts_e[1].len()) else: parts_e[1]
+        val e = parse_whole(raw)
+        if e.is_none(): return Err("not a number: {source}")
+        exponent = e.unwrap()
+        if exponent > 40 or exponent < -400: return Err("exponent out of range: {source}")
+    val parts = parts_e[0].split(".")
+    if parts.len() > 2: return Err("not a number: {source}")
+    var whole = parts[0]
+    var frac = if parts.len() == 2: parts[1] else: ""
+    if not is_digits(whole + frac): return Err("not a number: {source}")
+    if exponent > 0:
+        frac = frac + zeros(exponent - frac.len())
+        whole = whole + frac.substring(0, exponent)
+        frac = frac.substring(exponent, frac.len())
+    if exponent < 0:
+        whole = zeros(0 - exponent - whole.len() + 1) + whole
+        val cut = whole.len() + exponent
+        frac = whole.substring(cut, whole.len()) + frac
+        whole = whole.substring(0, cut)
+    while whole.len() > 1 and whole.starts_with("0"):
+        whole = whole.substring(1, whole.len())
+    if whole.len() > 15: return Err("out of range: {source}")
+    val w = if whole == "": 0 else: whole.to_i64()
+    if w > LENGTH_LIMIT_NM / unit: return Err("out of range: {source}")
+    val head = frac.substring(0, if frac.len() < 9: frac.len() else: 9)
+    val mid = if frac.len() > 9: frac.substring(9, if frac.len() < 18: frac.len() else: 18) else: ""
+    val tail = if frac.len() > 18: frac.substring(18, frac.len()) else: ""
+    val low = pad9(mid) * unit
+    val sum = pad9(head) * unit + low / E9
+    var value = w * unit + sum / E9
+    val exact = sum % E9 == 0 and low % E9 == 0 and tail.replace("0", "") == ""
+    if sum % E9 >= E9 / 2: value = value + 1
+    Ok(Scaled(value: if negative: 0 - value else: value, exact: exact))
+
+# "12.5mm", "0.5in" or "12.5" in the default unit. A value that is not a
+# whole number of nanometres is refused, never rounded.
+pub fn parse_length(source: text, default_unit: LengthUnit) -> Result<ExactLength, text>:
+    var unit = default_unit
+    var body = source.trim()
+    for name in ["mm", "cm", "in", "ft", "m"]:
+        if body.ends_with(name):
+            unit = unit_from_name(name).unwrap()
+            body = body.substring(0, body.len() - name.len())
+            break
+    val scaled = scale_decimal(body, unit_nm(unit))?
+    if not scaled.exact: return Err("finer than 1 nm: {source}")
+    Ok(ExactLength(nm: scaled.value))
+
+pub fn parse_angle(source: text) -> Result<ExactAngle, text>:
+    val body = if source.ends_with("deg"): source.substring(0, source.len() - 3) else: source
+    val scaled = scale_decimal(body, MICRODEG)?
+    if not scaled.exact: return Err("finer than 1 microdegree: {source}")
+    Ok(ExactAngle(udeg: scaled.value))
+
+# value / unit in decimal, by integer long division, truncated at `places`
+# and with trailing zeros removed.
+pub fn format_decimal(value: i64, unit: i64, places: i64) -> text:
+    val magnitude = if value < 0: 0 - value else: value
+    var rest = magnitude % unit
+    var frac = ""
+    for _i in 0..places:
+        if rest == 0: break
+        rest = rest * 10
+        frac = frac + "{rest / unit}"
+        rest = rest % unit
+    while frac.ends_with("0"):
+        frac = frac.substring(0, frac.len() - 1)
+    val sign = if value < 0: "-" else: ""
+    if frac == "": return "{sign}{magnitude / unit}"
+    "{sign}{magnitude / unit}.{frac}"
+
+# Exact for every metric unit; twelve places for inch and foot, which is far
+# below half a nanometre, so reading the text back gives the same length.
+pub fn format_length(value: ExactLength, unit: LengthUnit) -> text:
+    format_decimal(value.nm, unit_nm(unit), 12)
+
+pub fn format_angle(value: ExactAngle) -> text:
+    format_decimal(value.udeg, MICRODEG, 6)

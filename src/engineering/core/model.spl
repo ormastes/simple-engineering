@@ -1,0 +1,135 @@
+# The one document model shared by every workspace.
+#
+# A document is an ordered set of records. A record has a feature ID that is
+# never reused, a kind, and named fields. Each workspace owns typed views of
+# its own record kinds; the core only stores, compares and seals them.
+
+use std.common.crypto.sha256.{sha256_text}
+use engineering.core.units.{LengthUnit, ExactLength, ExactAngle, parse_whole}
+
+struct DocumentId:
+    name: text
+
+struct FeatureId:
+    n: i64
+
+# One solid produced by a feature.
+struct BodyId:
+    feature: FeatureId
+    index: i64
+
+struct Revision:
+    n: i64
+
+struct Field:
+    key: text
+    value: text
+
+struct Record:
+    id: FeatureId
+    kind: text
+    fields: [Field]
+
+struct Document:
+    id: DocumentId
+    unit: LengthUnit
+    revision: Revision
+    next_id: i64
+    records: [Record]
+
+# A bounded edit. Puts add or replace by ID; removes name existing IDs.
+struct ChangeSet:
+    label: text
+    puts: [Record]
+    removes: [FeatureId]
+
+pub fn new_document(name: text, unit: LengthUnit) -> Document:
+    Document(id: DocumentId(name: name), unit: unit, revision: Revision(n: 0), next_id: 1, records: [])
+
+pub fn record_field(record: Record, key: text) -> text?:
+    for f in record.fields:
+        if f.key == key: return Some(f.value)
+    None
+
+pub fn field_or(record: Record, key: text, fallback: text) -> text:
+    record_field(record, key) ?? fallback
+
+pub fn field_whole(record: Record, key: text) -> Result<i64, text>:
+    val raw = record_field(record, key)
+    if raw.is_none(): return Err("record {record.id.n} ({record.kind}) has no field {key}")
+    val n = parse_whole(raw.unwrap())
+    if n.is_none(): return Err("record {record.id.n} ({record.kind}) field {key} is not a whole number")
+    Ok(n.unwrap())
+
+pub fn field_length(record: Record, key: text) -> Result<ExactLength, text>:
+    val n = field_whole(record, key)?
+    Ok(ExactLength(nm: n))
+
+pub fn field_angle(record: Record, key: text) -> Result<ExactAngle, text>:
+    val n = field_whole(record, key)?
+    Ok(ExactAngle(udeg: n))
+
+pub fn with_field(record: Record, key: text, value: text) -> Record:
+    var fields: [Field] = []
+    var found = false
+    for f in record.fields:
+        if f.key == key:
+            fields.push(Field(key: key, value: value))
+            found = true
+        else:
+            fields.push(f)
+    if not found: fields.push(Field(key: key, value: value))
+    Record(id: record.id, kind: record.kind, fields: fields)
+
+pub fn field(key: text, value: text) -> Field:
+    Field(key: key, value: value)
+
+pub fn length_field(key: text, value: ExactLength) -> Field:
+    Field(key: key, value: "{value.nm}")
+
+pub fn find_record(doc: Document, id: FeatureId) -> Record?:
+    for r in doc.records:
+        if r.id.n == id.n: return Some(r)
+    None
+
+pub fn records_of(doc: Document, kind: text) -> [Record]:
+    var out: [Record] = []
+    for r in doc.records:
+        if r.kind == kind: out.push(r)
+    out
+
+pub fn find_named(doc: Document, kind: text, name: text) -> Record?:
+    for r in doc.records:
+        if r.kind == kind and field_or(r, "name", "") == name: return Some(r)
+    None
+
+# Text of a record that is independent of its revision, used for hashing.
+pub fn record_text(record: Record) -> text:
+    var out = "{record.id.n}|{record.kind}"
+    for f in record.fields:
+        out = out + "|" + escape_value(f.key) + "=" + escape_value(f.value)
+    out
+
+pub fn records_digest(records: [Record]) -> text:
+    var out = ""
+    for r in records: out = out + record_text(r) + "\n"
+    sha256_text(out)
+
+# Content identity of a document, without its revision number.
+pub fn document_digest(doc: Document) -> text:
+    records_digest(doc.records)
+
+val ESCAPES = [["%", "%25"], ["|", "%7C"], ["=", "%3D"], [";", "%3B"], [",", "%2C"], ["\"", "%22"], ["\\", "%5C"], ["\n", "%0A"], ["\r", "%0D"], ["\t", "%09"], ["#", "%23"]]
+
+pub fn escape_value(raw: text) -> text:
+    var out = raw
+    for pair in ESCAPES: out = out.replace(pair[0], pair[1])
+    out
+
+pub fn unescape_value(raw: text) -> text:
+    var out = raw
+    var i = ESCAPES.len() - 1
+    while i >= 0:
+        out = out.replace(ESCAPES[i][1], ESCAPES[i][0])
+        i = i - 1
+    out
