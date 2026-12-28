@@ -20,7 +20,7 @@ jobs:
   build-and-test:
     name: Manifest, Build & Specs (simple-engineering)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -88,7 +88,8 @@ jobs:
           trap 'rm -rf src/lib' EXIT
           cp -RL "$PWD/_simple_stdlib/src/lib" src/lib
 
-          timeout 240 "$SIMPLE_BIN" compile src/main.spl --format=smf -o "$RUNNER_TEMP/main.smf"
+          # rc.87 needs over 190 s before packaging the 111 modules.
+          timeout 900 "$SIMPLE_BIN" compile src/main.spl --format=smf -o "$RUNNER_TEMP/main.smf"
           echo "Compile check PASS (src/main.spl)"
 
           if ! "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]'; then
