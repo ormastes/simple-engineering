@@ -45,7 +45,7 @@ The commands for the missing solid operations exist only to refuse with that rea
 
 ## Run it
 
-`use std.X` resolves only under a `src/lib` next to the source, so link the library of an [ormastes/simple](https://github.com/ormastes/simple) checkout first. `src/lib` is ignored by git.
+`use std.X` resolves only under a `src/lib` next to the source, so link the library of an [ormastes/simple](https://github.com/ormastes/simple) checkout first. Never commit `src/lib`; CI refuses it. It is not in `.gitignore` because the released compiler skips ignored files and would then find no `std` module.
 
 ```sh
 ln -s /path/to/simple/src/lib src/lib        # Windows: cmd /c mklink /J src\lib C:\path\to\simple\src\lib
