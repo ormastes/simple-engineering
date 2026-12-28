@@ -78,6 +78,23 @@ jobs:
           "$simple_bin" --version
           echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
 
+      # The RC compiler has no `test` command of its own. rc.84.2 is the newest
+      # tools release whose linux-x86_64 archive holds simple_test_runner.
+      - name: Download and SHA-256 verify the test runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tools_dir="$RUNNER_TEMP/simple-tools"
+          mkdir -p "$tools_dir"
+          cd "$tools_dir"
+          gh release download tools-1.0.0-rc.84.2 --repo ormastes/simple \
+            --pattern 'simple-tools-1.0.0-rc.84.2-linux-x86_64.tar.gz'
+          echo "a8aa8097ddf6e7874f190f1f60a00410524bf8d3260024fffe0fb785a91311d7  simple-tools-1.0.0-rc.84.2-linux-x86_64.tar.gz" | sha256sum -c -
+          tar -xzf simple-tools-1.0.0-rc.84.2-linux-x86_64.tar.gz --strip-components=1
+          [ -x bin/simple_test_runner ] || { echo "ERROR: no test runner in the archive" >&2; exit 1; }
+          echo "SIMPLE_TOOL_DIR=$tools_dir/bin" >> "$GITHUB_ENV"
+
       - name: Compile check and specs
         env:
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
@@ -85,6 +102,7 @@ jobs:
           set -eu
           export SIMPLE_HOME="$PWD/_simple_stdlib"
           export SIMPLE_LIB="$PWD/_simple_stdlib/src"
+          export SIMPLE_BINARY="$SIMPLE_BIN"
           trap 'rm -rf src/lib' EXIT
           cp -RL "$PWD/_simple_stdlib/src/lib" src/lib
 
@@ -92,10 +110,6 @@ jobs:
           timeout 900 "$SIMPLE_BIN" compile src/main.spl --format=smf -o "$RUNNER_TEMP/main.smf"
           echo "Compile check PASS (src/main.spl)"
 
-          if ! "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]'; then
-            echo "::warning::This RC compiler has no 'test' command. The specs were NOT run."
-            exit 0
-          fi
           failed=0
           for spec in $(find test -name '*_spec.spl' | sort); do
             log="$RUNNER_TEMP/spec.log"
