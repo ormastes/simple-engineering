@@ -1,0 +1,159 @@
+# CAM commands. The only output is a simulation-only program and its report.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
+use engineering.core.units.{ExactLength, LengthUnit, parse_length}
+use engineering.core.model.{Document, FeatureId, Record, Field, ChangeSet, field, length_field, field_or, find_named, records_of}
+use engineering.core.session.{Session}
+use engineering.core.storage.{read_text, replace_file}
+use engineering.app.args.{Args, word, option_or, need, need_length, only_options}
+use engineering.mech.part.{evaluate_part}
+use engineering.cam.job.{Setup, Point3, Operation, OPERATION_KINDS, point3_fields, load_setup, load_tool, load_operations, job_source}
+use engineering.cam.plan.{Move, Step, plan_toolpath}
+use engineering.cam.simulate.{Stock, SimulationReport, replay_steps, report_text}
+use engineering.cam.program.{write_program}
+use engineering.cam.program_read.{ReadProgram, read_program}
+
+val CAM_VERBS = ["machine", "stock", "fixture", "tool", "operation", "simulate", "write-simulation", "check-simulation"]
+val CELL_LIMIT = 40000
+
+fn need_point3(args: Args, key: text) -> Result<Point3, text>:
+    val parts = (need(args, key)?).split(",")
+    if parts.len() != 3: return Err("expected {key}=x,y,z")
+    Ok(Point3(x: (parse_length(parts[0], args.unit)?).nm, y: (parse_length(parts[1], args.unit)?).nm, z: (parse_length(parts[2], args.unit)?).nm))
+
+fn positive(args: Args, key: text) -> Result<ExactLength, text>:
+    val v = need_length(args, key)?
+    if v.nm <= 0: return Err("{key}= must be positive")
+    Ok(v)
+
+fn put(s: Session, kind: text, id: FeatureId, fields: [Field]) -> Result<text, text>:
+    s.commit(s.doc.revision, ChangeSet(label: "{kind} {id.n}", puts: [Record(id: id, kind: kind, fields: fields)], removes: []))?
+    Ok("{kind} {id.n}")
+
+# The machine and the stock exist once; giving them again replaces them.
+fn single_id(s: Session, kind: text) -> FeatureId:
+    val old = records_of(s.doc, kind)
+    if old.len() > 0: return old[0].id
+    FeatureId(n: s.doc.next_id)
+
+# Fixtures, tools and operations are replaced by name.
+fn named_id(s: Session, kind: text, name: text) -> FeatureId:
+    val old = find_named(s.doc, kind, name)
+    if val r = old: return r.id
+    FeatureId(n: s.doc.next_id)
+
+fn check_box(low: Point3, high: Point3) -> Result<Nil, text>:
+    if low.x >= high.x or low.y >= high.y or low.z >= high.z: return Err("low= must be below high= on every axis")
+    Ok(nil)
+
+fn add_stock(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["low", "high", "origin", "clearance", "cell"])?
+    val plate = evaluate_part(s.doc, word(args, 1))?
+    val low = need_point3(args, "low")?
+    val high = need_point3(args, "high")?
+    check_box(low, high)?
+    val clearance = need_length(args, "clearance")?
+    val cell = positive(args, "cell")?
+    if clearance.nm <= high.z: return Err("clearance= must be above the stock")
+    if ((high.x - low.x) / cell.nm + 1) * ((high.y - low.y) / cell.nm + 1) > CELL_LIMIT: return Err("cell= is too small: more than {CELL_LIMIT} cells")
+    if low.z != 0 or high.z < plate.thickness.nm: return Err("the stock must stand on z 0 and reach the top of the part")
+    put(s, "stock", single_id(s, "stock"), [field("name", plate.name)] + point3_fields("low", low) + point3_fields("high", high) + point3_fields("origin", need_point3(args, "origin")?) + [length_field("clearance", clearance), length_field("cell", cell)])
+
+fn add_tool(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["kind", "diameter", "flute", "stickout", "holder"])?
+    val kind = need(args, "kind")?
+    if kind != "endmill" and kind != "drill": return Err("kind= is endmill or drill")
+    val flute = positive(args, "flute")?
+    val stickout = positive(args, "stickout")?
+    if flute.nm > stickout.nm: return Err("the flutes cannot be longer than the stickout")
+    put(s, "tool", named_id(s, "tool", word(args, 1)), [field("name", word(args, 1)), field("tool_kind", kind), length_field("diameter", positive(args, "diameter")?), length_field("flute", flute), length_field("stickout", stickout), length_field("holder", positive(args, "holder")?)])
+
+fn add_operation(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["kind", "tool", "feed", "stepdown", "stepover", "feature"])?
+    val kind = need(args, "kind")?
+    if not OPERATION_KINDS.contains(kind): return Err("operation kind {kind} is not supported")
+    val tool = load_tool(s.doc, need(args, "tool")?)?
+    if (kind == "drill") != (tool.kind == "drill"): return Err("a {kind} operation cannot use a {tool.kind}")
+    val feature = option_or(args, "feature", "")
+    if (kind == "drill" or kind == "pocket") == (feature == ""): return Err("feature= is for pocket and drill operations, which need it")
+    val stepdown = if kind == "drill": ExactLength(nm: tool.flute) else: positive(args, "stepdown")?
+    val stepover = if kind == "face" or kind == "pocket": positive(args, "stepover")? else: ExactLength(nm: tool.diameter)
+    if (kind == "face" or kind == "pocket") and stepover.nm >= tool.diameter: return Err("stepover= must be less than the tool diameter")
+    put(s, "operation", named_id(s, "operation", word(args, 1)), [field("name", word(args, 1)), field("operation_kind", kind), field("tool", tool.name), length_field("feed", positive(args, "feed")?), length_field("stepdown", stepdown), length_field("stepover", stepover), field("feature", feature)])
+
+struct CheckedJob:
+    program: text
+    report: SimulationReport
+
+# The program text for the present job, without replaying it.
+pub fn job_program(doc: Document, name: text) -> Result<text, text>:
+    val setup = load_setup(doc)?
+    val steps = plan_toolpath(setup, load_operations(doc)?)?
+    Ok(write_program(name, setup.geometry, job_source(doc)?, steps))
+
+# Plans, writes and reads back the job, then replays the program that was
+# read, not the plan it came from.
+pub fn check_job(doc: Document, name: text) -> Result<CheckedJob, text>:
+    val program = job_program(doc, name)?
+    val read = read_program(program)?
+    val report = replay_program(doc, read)?
+    Ok(CheckedJob(program: program, report: report))
+
+fn read_steps(doc: Document, read: ReadProgram) -> Result<[Step], text>:
+    var out: [Step] = []
+    var i = 0
+    while i < read.moves.len():
+        val operation = read.moves[i].operation
+        val tool = load_tool(doc, read.moves[i].tool)?
+        var moves: [Move] = []
+        while i < read.moves.len() and read.moves[i].operation == operation:
+            val m = read.moves[i]
+            if m.tool != tool.name: return Err("operation {operation} changes its tool")
+            moves.push(Move(rapid: not m.cutting, x: m.x, y: m.y, z: m.z, feed: m.feed))
+            i = i + 1
+        out.push(Step(operation: operation, tool: tool, moves: moves))
+    Ok(out)
+
+# Refuses a program made from another geometry or another job.
+pub fn replay_program(doc: Document, read: ReadProgram) -> Result<SimulationReport, text>:
+    val setup = load_setup(doc)?
+    if read.geometry != setup.geometry: return Err("stale program: it was made from another revision of {setup.plate.name}")
+    if read.source != job_source(doc)?: return Err("stale program: the stock, fixtures, tools or operations have changed")
+    val report = replay_steps(Stock.fresh(setup), read_steps(doc, read)?)?
+    if report.gouged > 0: return Err("the job gouges the part: {report_text(report)}")
+    if report.leftover > 0: return Err("the job leaves stock on the part: {report_text(report)}")
+    Ok(report)
+
+fn write_simulation(s: Session, name: text, path: text) -> Result<text, text>:
+    if name == "" or name.contains(" "): return Err("a job needs a name without spaces")
+    if file_exists(path) and not file_read_text(path).starts_with("SIMULATION ONLY"): return Err("will not replace {path}: it is not a simulation program")
+    val lower = path.to_lower()
+    if not lower.ends_with(".simulation.txt"): return Err("a simulation program is written only to a name ending in .simulation.txt")
+    val job = check_job(s.doc, name)?
+    replace_file(path, job.program)?
+    Ok("wrote {path}, SIMULATION ONLY; {report_text(job.report)}")
+
+pub fn run_cam(s: Session, args: Args) -> Result<text, text>:
+    val verb = word(args, 0)
+    val name = word(args, 1)
+    if name == "" and verb != "simulate" or name.contains(" "): return Err("{verb} needs a name without spaces")
+    if verb == "machine":
+        only_options(args, ["travel"])?
+        val travel = need_point3(args, "travel")?
+        if travel.x <= 0 or travel.y <= 0 or travel.z <= 0: return Err("travel= must be positive")
+        return put(s, "machine", single_id(s, "machine"), [field("name", name)] + point3_fields("travel", travel))
+    if verb == "stock": return add_stock(s, args)
+    if verb == "fixture":
+        only_options(args, ["low", "high"])?
+        val low = need_point3(args, "low")?
+        val high = need_point3(args, "high")?
+        check_box(low, high)?
+        return put(s, "fixture", named_id(s, "fixture", name), [field("name", name)] + point3_fields("low", low) + point3_fields("high", high))
+    if verb == "tool": return add_tool(s, args)
+    if verb == "operation": return add_operation(s, args)
+    only_options(args, [])?
+    if verb == "simulate": return Ok(report_text((check_job(s.doc, "job")?).report))
+    if verb == "write-simulation": return write_simulation(s, name, word(args, 2))
+    val report = replay_program(s.doc, read_program(read_text(name)?)?)?
+    Ok("{name} matches the present job; {report_text(report)}")

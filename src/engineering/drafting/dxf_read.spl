@@ -278,16 +278,16 @@ class Reader:
         if views.len() > 1: self.lose(views[1].line, "{views.len() - 1} more layout view(s)")
         val sheet = sheets[0]
         val view = views[0]
-        val w = scale_decimal(first_or(view, 40, "0"), 1000000)?.value
-        val h = scale_decimal(first_or(view, 41, "0"), 1000000)?.value
-        val cx2 = scale_decimal(first_or(view, 10, "0"), 2000000)?.value
-        val cy2 = scale_decimal(first_or(view, 20, "0"), 2000000)?.value
-        val span = self.len(view, 45)?.nm
+        val w = (scale_decimal(first_or(view, 40, "0"), 1000000)?).value
+        val h = (scale_decimal(first_or(view, 41, "0"), 1000000)?).value
+        val cx2 = (scale_decimal(first_or(view, 10, "0"), 2000000)?).value
+        val cy2 = (scale_decimal(first_or(view, 20, "0"), 2000000)?).value
+        val span = (self.len(view, 45)?).nm
         if h <= 0 or span <= 0:
             self.lose(view.line, "layout view without a scale")
             return Ok(nil)
         val g = common_divisor(h, span)
-        val layout = Layout(name: layout_name(sheet), paper_w: ExactLength(nm: scale_decimal(first_or(sheet, 44, "0"), 1000000)?.value), paper_h: ExactLength(nm: scale_decimal(first_or(sheet, 45, "0"), 1000000)?.value), scale_paper: h / g, scale_model: span / g, view_at: point_nm((cx2 - w) / 2, (cy2 - h) / 2), view_w: ExactLength(nm: w), view_h: ExactLength(nm: h), center: Point2(x: self.len(view, 12)?, y: self.len(view, 22)?))
+        val layout = Layout(name: layout_name(sheet), paper_w: ExactLength(nm: (scale_decimal(first_or(sheet, 44, "0"), 1000000)?).value), paper_h: ExactLength(nm: (scale_decimal(first_or(sheet, 45, "0"), 1000000)?).value), scale_paper: h / g, scale_model: span / g, view_at: point_nm((cx2 - w) / 2, (cy2 - h) / 2), view_w: ExactLength(nm: w), view_h: ExactLength(nm: h), center: Point2(x: self.len(view, 12)?, y: self.len(view, 22)?))
         if val why = layout_error(layout): self.lose(view.line, "layout {layout.name}: {why}")
         else: self.add(layout_record(self.next_id(), layout))
         Ok(nil)

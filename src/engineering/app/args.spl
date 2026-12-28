@@ -79,7 +79,7 @@ pub fn parse_point(raw: text, unit: LengthUnit) -> Result<Point2, text>:
 
 pub fn need_points(args: Args, key: text) -> Result<[Point2], text>:
     var out: [Point2] = []
-    for raw in need(args, key)?.split(";"): out.push(parse_point(raw, args.unit)?)
+    for raw in (need(args, key)?).split(";"): out.push(parse_point(raw, args.unit)?)
     Ok(out)
 
 pub fn need_angle(args: Args, key: text) -> Result<ExactAngle, text>:

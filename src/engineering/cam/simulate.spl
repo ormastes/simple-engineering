@@ -1,0 +1,216 @@
+# Height-map replay of a toolpath on the virtual three-axis mill.
+#
+# The stock is a grid of square cells with one height each. A cell is cut when
+# its centre is inside the swept tool. Every move is checked for travel,
+# holder and tool contact before it removes material, and the first problem
+# stops the replay.
+
+use std.common.math.special.{sqrt_f64}
+use engineering.core.units.{ExactLength, length_mm, format_decimal}
+use engineering.core.geom.{Point2, point_nm, six_places}
+use engineering.mech.part.{Plate, plate_box, distance_to_box, inside_outline}
+use engineering.cam.job.{Setup, Block3, Point3, Tool}
+use engineering.cam.plan.{Move, Step}
+
+struct SimulationReport:
+    moves: i64
+    removed_mm3: f64
+    checked: i64
+    boundary: i64
+    gouged: i64
+    leftover: i64
+
+fn grid_mm(nm: i64) -> f64:
+    (nm as f64) / 1000000.0
+
+fn shown(nm: i64) -> text:
+    format_decimal(nm, 1000000, 6)
+
+# Distance from a point to the segment a-b in the plane, in mm.
+fn segment_distance(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64:
+    val dx = bx - ax
+    val dy = by - ay
+    val size = dx * dx + dy * dy
+    var t = 0.0
+    if size > 0.0: t = ((px - ax) * dx + (py - ay) * dy) / size
+    if t < 0.0: t = 0.0
+    if t > 1.0: t = 1.0
+    val ex = px - ax - t * dx
+    val ey = py - ay - t * dy
+    sqrt_f64(ex * ex + ey * ey)
+
+# Whether the segment enters the rectangle, by clipping its parameter range.
+fn segment_enters(ax: f64, ay: f64, bx: f64, by: f64, box: Block3) -> bool:
+    var from_t = 0.0
+    var to_t = 1.0
+    for axis in 0..2:
+        val a = if axis == 0: ax else: ay
+        val d = if axis == 0: bx - ax else: by - ay
+        val low = grid_mm(if axis == 0: box.low.x else: box.low.y)
+        val high = grid_mm(if axis == 0: box.high.x else: box.high.y)
+        if d == 0.0:
+            if a < low or a > high: return false
+        else:
+            val t0 = (low - a) / d
+            val t1 = (high - a) / d
+            val first = if t0 < t1: t0 else: t1
+            val last = if t0 < t1: t1 else: t0
+            if first > from_t: from_t = first
+            if last < to_t: to_t = last
+    from_t <= to_t
+
+fn segment_to_box(ax: i64, ay: i64, bx: i64, by: i64, box: Block3) -> f64:
+    if segment_enters(grid_mm(ax), grid_mm(ay), grid_mm(bx), grid_mm(by), box): return 0.0
+    val low = point_nm(box.low.x, box.low.y)
+    val high = point_nm(box.high.x, box.high.y)
+    var best = distance_to_box(point_nm(ax, ay), low, high)
+    val other = distance_to_box(point_nm(bx, by), low, high)
+    if other < best: best = other
+    for corner in [low, point_nm(box.high.x, box.low.y), high, point_nm(box.low.x, box.high.y)]:
+        val d = segment_distance(grid_mm(corner.x.nm), grid_mm(corner.y.nm), grid_mm(ax), grid_mm(ay), grid_mm(bx), grid_mm(by))
+        if d < best: best = d
+    best
+
+class Stock:
+    setup: Setup
+    columns: i64
+    rows: i64
+    heights: [i64]
+
+    static fn fresh(setup: Setup) -> Stock:
+        val s = setup.stock
+        val columns = (s.high.x - s.low.x + setup.cell - 1) / setup.cell
+        val rows = (s.high.y - s.low.y + setup.cell - 1) / setup.cell
+        var heights: [i64] = []
+        for _i in 0..(columns * rows): heights.push(s.high.z)
+        Stock(setup: setup, columns: columns, rows: rows, heights: heights)
+
+    fn center_x(column: i64) -> i64: self.setup.stock.low.x + self.setup.cell * column + self.setup.cell / 2
+    fn center_y(row: i64) -> i64: self.setup.stock.low.y + self.setup.cell * row + self.setup.cell / 2
+
+    # Cells whose centre is closer than `radius` to the move.
+    fn swept(ax: i64, ay: i64, bx: i64, by: i64, radius: i64) -> [i64]:
+        var out: [i64] = []
+        val c0 = self.clamp((lesser(ax, bx) - radius - self.setup.stock.low.x) / self.setup.cell - 1, self.columns)
+        val c1 = self.clamp((greater(ax, bx) + radius - self.setup.stock.low.x) / self.setup.cell + 1, self.columns)
+        val r0 = self.clamp((lesser(ay, by) - radius - self.setup.stock.low.y) / self.setup.cell - 1, self.rows)
+        val r1 = self.clamp((greater(ay, by) + radius - self.setup.stock.low.y) / self.setup.cell + 1, self.rows)
+        for r in r0..(r1 + 1):
+            for c in c0..(c1 + 1):
+                if segment_distance(grid_mm(self.center_x(c)), grid_mm(self.center_y(r)), grid_mm(ax), grid_mm(ay), grid_mm(bx), grid_mm(by)) < grid_mm(radius): out.push(r * self.columns + c)
+        out
+
+    fn clamp(v: i64, count: i64) -> i64:
+        if v < 0: return 0
+        if v > count - 1: return count - 1
+        v
+
+    fn highest(cells: [i64]) -> i64:
+        var top = -1000000000000000
+        for i in cells: top = greater(top, self.heights[i])
+        top
+
+    me lower(cells: [i64], z: i64) -> i64:
+        var removed = 0
+        for i in cells:
+            if self.heights[i] > z:
+                removed = removed + (self.heights[i] - greater(z, self.setup.stock.low.z))
+                self.heights[i] = greater(z, self.setup.stock.low.z)
+        removed
+
+fn lesser(a: i64, b: i64) -> i64: if a < b: a else: b
+fn greater(a: i64, b: i64) -> i64: if a > b: a else: b
+
+fn travel_error(setup: Setup, m: Move) -> text?:
+    val at = Point3(x: m.x + setup.origin.x, y: m.y + setup.origin.y, z: m.z + setup.origin.z)
+    if at.x < 0 or at.x > setup.travel.x: return Some("travel limit: X {shown(at.x)} is outside 0 to {shown(setup.travel.x)}")
+    if at.y < 0 or at.y > setup.travel.y: return Some("travel limit: Y {shown(at.y)} is outside 0 to {shown(setup.travel.y)}")
+    if at.z < 0 or at.z > setup.travel.z: return Some("travel limit: Z {shown(at.z)} is outside 0 to {shown(setup.travel.z)}")
+    None
+
+fn contact_error(stock: Stock, tool: Tool, ax: i64, ay: i64, m: Move, from_z: i64) -> text?:
+    val z = lesser(from_z, m.z)
+    val holder_z = z + tool.stickout
+    for f in stock.setup.fixtures:
+        val gap = segment_to_box(ax, ay, m.x, m.y, f)
+        if f.high.z > z and gap < grid_mm(tool.diameter / 2): return Some("collision: tool {tool.name} with fixture {f.name}")
+        if f.high.z > holder_z and gap < grid_mm(tool.holder / 2): return Some("collision: holder of {tool.name} with fixture {f.name}")
+    val under_holder = stock.swept(ax, ay, m.x, m.y, tool.holder / 2)
+    if under_holder.len() > 0 and stock.highest(under_holder) > holder_z: return Some("collision: holder of {tool.name} with the stock")
+    val under_tool = stock.swept(ax, ay, m.x, m.y, tool.diameter / 2)
+    if under_tool.len() == 0: return None
+    val top = stock.highest(under_tool)
+    if m.rapid and top > z: return Some("rapid move of {tool.name} into the stock")
+    if top - z > tool.flute: return Some("cut of {shown(top - z)} mm is deeper than the flutes of {tool.name}")
+    None
+
+# Replays the steps. Err names the operation, the move and the problem.
+pub fn replay_steps(stock: Stock, steps: [Step]) -> Result<SimulationReport, text>:
+    var count = 0
+    var removed = 0.0
+    val cell_area = grid_mm(stock.setup.cell) * grid_mm(stock.setup.cell)
+    for s in steps:
+        if s.moves.len() == 0: return Err("{s.operation}: no moves")
+        # A tool change puts the tool above its first position.
+        var x = s.moves[0].x
+        var y = s.moves[0].y
+        var z = stock.setup.clearance
+        for i in 0..s.moves.len():
+            val m = s.moves[i]
+            val at = "{s.operation} move {i + 1}"
+            if m.z != z and (m.x != x or m.y != y): return Err("{at}: unsupported sloped move")
+            if not m.rapid and m.feed <= 0: return Err("{at}: cutting move without a feed")
+            val outside = travel_error(stock.setup, m)
+            if val why = outside: return Err("{at}: {why}")
+            val contact = contact_error(stock, s.tool, x, y, m, z)
+            if val why = contact: return Err("{at}: {why}")
+            if not m.rapid: removed = removed + grid_mm(stock.lower(stock.swept(x, y, m.x, m.y, s.tool.diameter / 2), lesser(z, m.z))) * cell_area
+            x = m.x
+            y = m.y
+            z = m.z
+            count = count + 1
+    Ok(compare_with_part(stock, count, removed))
+
+# Height the finished part has at a point, or -1 outside the part.
+fn part_height(plate: Plate, x: i64, y: i64) -> i64:
+    val p = point_nm(x, y)
+    val b = plate_box(plate)
+    if x < b.low_x or x > b.high_x or y < b.low_y or y > b.high_y or not inside_outline(plate.outline, p): return -1
+    for h in plate.holes:
+        val dx = grid_mm(x - h.center.x.nm)
+        val dy = grid_mm(y - h.center.y.nm)
+        if sqrt_f64(dx * dx + dy * dy) < length_mm(h.diameter) / 2.0: return 0
+    for k in plate.pockets:
+        val r = k.corner.nm
+        val core_low = point_nm(k.low.x.nm + r, k.low.y.nm + r)
+        val core_high = point_nm(k.high.x.nm - r, k.high.y.nm - r)
+        if distance_to_box(p, core_low, core_high) < grid_mm(r): return plate.thickness.nm - k.depth.nm
+    plate.thickness.nm
+
+# Compares only cells that lie wholly in one feature; cells on a feature
+# boundary cannot be judged at this cell size and are counted separately.
+fn compare_with_part(stock: Stock, moves: i64, removed: f64) -> SimulationReport:
+    var checked = 0
+    var boundary = 0
+    var gouged = 0
+    var leftover = 0
+    val half = stock.setup.cell / 2
+    val plate = stock.setup.plate
+    for r in 0..stock.rows:
+        for c in 0..stock.columns:
+            val x = stock.center_x(c)
+            val y = stock.center_y(r)
+            val want = part_height(plate, x, y)
+            var whole = true
+            for corner in [[-1, -1], [1, -1], [1, 1], [-1, 1]]:
+                if part_height(plate, x + corner[0] * half, y + corner[1] * half) != want: whole = false
+            if not whole: boundary = boundary + 1
+            elif want >= 0:
+                checked = checked + 1
+                val have = stock.heights[r * stock.columns + c]
+                if have < want: gouged = gouged + 1
+                if have > want: leftover = leftover + 1
+    SimulationReport(moves: moves, removed_mm3: removed, checked: checked, boundary: boundary, gouged: gouged, leftover: leftover)
+
+pub fn report_text(r: SimulationReport) -> text:
+    "{r.moves} moves, removed about {six_places(r.removed_mm3)} mm3, {r.checked} cells compared with the part: {r.gouged} gouged, {r.leftover} with stock left; {r.boundary} boundary cells not judged"

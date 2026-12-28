@@ -27,6 +27,12 @@ describe "headless replay":
         expect(option_or(args, "value", "")).to_equal("a = b")
         expect(parse_args("text \"open", LengthUnit.Millimetre).is_err()).to_equal(true)
 
+    it "reports a missing or malformed option instead of accepting the command":
+        for line in ["polyline closed=yes", "polyline points=0,0;x,1", "layout A paper=1,1 scale=1:1 center=0,0", "param P 1/x", "fixture f low=1,2 high=3,4,5", "fixture f low=1,2,q high=3,4,5", "line from=0,0"]:
+            val result = replay_script(line)
+            if result.ok: print "accepted {line}: {result.output}"
+            assert_false(result.ok)
+
     it "names each capability that has no provider":
         val out = replay_script("capabilities").output
         expect(out).to_contain("step-exchange: unavailable (needs a geometry provider)")
@@ -46,3 +52,11 @@ describe "headless replay":
         assert_true(result.output.contains("volume 117455.309951 mm3, mass 0.922024 kg, box 150 x 80 x 10 mm"))
         assert_true(result.output.contains("rebuilt drawing:BASE drawing:COVER bom:MAIN"))
         assert_true(result.output.contains("export-step build/bracket.step -> refused: export-step is unavailable"))
+
+    it "simulates the fixture plate and refuses a stale program, a collision and a travel violation":
+        val result = replay_files(["test/fixtures/fixture_plate.cmds", "test/fixtures/fixture_plate_job.cmds"])
+        expect(result.ok).to_equal(true)
+        assert_true(result.output.contains("refused: stale program: it was made from another revision of PLATE"))
+        assert_true(result.output.contains("refused: top move 5: collision: holder of EM6 with fixture tall-clamp"))
+        assert_true(result.output.contains("refused: top move 3: travel limit: X 106 is outside 0 to 105"))
+        expect(replay_script("capabilities").output).to_contain("machine-program: unavailable")

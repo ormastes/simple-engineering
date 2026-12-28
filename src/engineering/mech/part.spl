@@ -1,18 +1,27 @@
-# Prismatic plates with through holes, evaluated analytically from parameters
+# Prismatic plates with through holes and corner-rounded pockets, evaluated analytically from parameters
 # and a solved sketch. This is not a boundary representation: there are no
 # faces, edges or booleans, and nothing here can be exported as a solid.
 
+use std.common.crypto.sha256.{sha256_text}
+use std.common.math.special.{sqrt_f64}
 use engineering.core.slices.{part}
 use engineering.core.units.{ExactLength, LengthUnit, length_mm, length_from_mm, parse_length, parse_whole, is_digits}
 use engineering.core.geom.{Point2, point_nm, scale_nearest}
 use engineering.core.model.{Document, Record, BodyId, field_or, field_whole, field_length, find_named, records_of}
 use engineering.mech.sketch.{SketchPoint, Constraint, ConstraintKind, SketchResult, solve_sketch}
-use std.common.crypto.sha256.{sha256_text}
 
 struct Hole:
     name: text
     center: Point2
     diameter: ExactLength
+
+# A rectangular pocket from the top face with rounded vertical corners.
+struct Pocket:
+    name: text
+    low: Point2
+    high: Point2
+    corner: ExactLength
+    depth: ExactLength
 
 struct Plate:
     name: text
@@ -22,6 +31,7 @@ struct Plate:
     outline: [Point2]
     thickness: ExactLength
     holes: [Hole]
+    pockets: [Pocket]
 
 struct Box3:
     low_x: i64
@@ -68,7 +78,7 @@ fn evaluate_term(doc: Document, term: text, source: text) -> Result<i64, text>:
         if factor < 0 or factor > 1000: return Err("bad factor in {source}")
         return Ok(evaluate_term(doc, if factor_first: cut[1] else: cut[0], source)? * factor)
     val parameter = find_named(doc, "param", term)
-    if val p = parameter: return Ok(field_length(p, "value")?.nm)
+    if val p = parameter: return Ok((field_length(p, "value")?).nm)
     match parse_length(term, doc.unit):
         case Ok(v): Ok(v.nm)
         case Err(_): Err("no parameter or length {term} in {source}")
@@ -128,7 +138,13 @@ pub fn evaluate_part(doc: Document, name: text) -> Result<Plate, text>:
         val diameter = evaluate_length(doc, field_or(r, "diameter", ""))?
         if diameter.nm <= 0: return Err("hole {field_or(r, "name", "")}: the diameter must be positive")
         holes.push(Hole(name: field_or(r, "name", ""), center: Point2(x: x, y: y), diameter: diameter))
-    val plate = Plate(name: name, body: BodyId(feature: plates[0].id, index: 0), material: material_name, density: field_whole(material.unwrap(), "density")?, outline: counterclockwise(outline), thickness: thickness, holes: holes)
+    var pockets: [Pocket] = []
+    for r in owned(doc, "pocket", name):
+        val low = Point2(x: evaluate_length(doc, field_or(r, "x", ""))?, y: evaluate_length(doc, field_or(r, "y", ""))?)
+        val width = evaluate_length(doc, field_or(r, "width", ""))?
+        val height = evaluate_length(doc, field_or(r, "height", ""))?
+        pockets.push(Pocket(name: field_or(r, "name", ""), low: low, high: point_nm(low.x.nm + width.nm, low.y.nm + height.nm), corner: evaluate_length(doc, field_or(r, "corner", ""))?, depth: evaluate_length(doc, field_or(r, "depth", ""))?))
+    val plate = Plate(name: name, body: BodyId(feature: plates[0].id, index: 0), material: material_name, density: field_whole(material.unwrap(), "density")?, outline: counterclockwise(outline), thickness: thickness, holes: holes, pockets: pockets)
     val problem = plate_error(plate)
     if val why = problem: return Err("part {name}: {why}")
     Ok(plate)
@@ -190,7 +206,7 @@ pub fn inside_outline(outline: [Point2], p: Point2) -> bool:
     inside
 
 # The closed-form volume holds only for a simple outline with separate holes
-# that lie wholly inside it, so anything else is refused.
+# and pockets that lie wholly inside it, so anything else is refused.
 fn plate_error(plate: Plate) -> text?:
     val n = plate.outline.len()
     if n < 3: return Some("an outline needs three points")
@@ -212,7 +228,37 @@ fn plate_error(plate: Plate) -> text?:
             val dy = length_mm(h.center.y) - length_mm(other.center.y)
             val reach = radius + length_mm(other.diameter) / 2.0
             if dx * dx + dy * dy <= reach * reach: return Some("holes {h.name} and {other.name} overlap")
+    for i in 0..plate.pockets.len():
+        val p = plate.pockets[i]
+        if p.corner.nm <= 0 or p.high.x.nm - p.low.x.nm < 2 * p.corner.nm or p.high.y.nm - p.low.y.nm < 2 * p.corner.nm: return Some("pocket {p.name} is smaller than its corners")
+        if p.depth.nm <= 0 or p.depth.nm >= plate.thickness.nm: return Some("pocket {p.name} must leave a floor")
+        val corners = pocket_corners(p)
+        for c in corners:
+            if not inside_outline(plate.outline, c): return Some("pocket {p.name} is outside the outline")
+        for k in 0..n:
+            for m in 0..4:
+                if segments_touch(plate.outline[k], plate.outline[(k + 1) % n], corners[m], corners[(m + 1) % 4]): return Some("pocket {p.name} cuts the outline")
+        for h in plate.holes:
+            val radius = length_mm(h.diameter) / 2.0
+            if distance_to_box(h.center, p.low, p.high) <= radius: return Some("pocket {p.name} and hole {h.name} overlap")
+        for j in (i + 1)..plate.pockets.len():
+            val q = plate.pockets[j]
+            if p.low.x.nm <= q.high.x.nm and q.low.x.nm <= p.high.x.nm and p.low.y.nm <= q.high.y.nm and q.low.y.nm <= p.high.y.nm: return Some("pockets {p.name} and {q.name} overlap")
     None
+
+fn pocket_corners(p: Pocket) -> [Point2]:
+    [p.low, Point2(x: p.high.x, y: p.low.y), p.high, Point2(x: p.low.x, y: p.high.y)]
+
+# Zero inside the box.
+pub fn distance_to_box(p: Point2, low_corner: Point2, high_corner: Point2) -> f64:
+    val dx = outside(p.x.nm, low_corner.x.nm, high_corner.x.nm)
+    val dy = outside(p.y.nm, low_corner.y.nm, high_corner.y.nm)
+    sqrt_f64(dx * dx + dy * dy)
+
+fn outside(v: i64, from_nm: i64, to_nm: i64) -> f64:
+    if v < from_nm: return length_mm(ExactLength(nm: from_nm - v))
+    if v > to_nm: return length_mm(ExactLength(nm: v - to_nm))
+    0.0
 
 pub fn plate_box(plate: Plate) -> Box3:
     var x0 = plate.outline[0].x.nm
@@ -231,7 +277,11 @@ pub fn mass_properties(plate: Plate) -> MassProperties:
     for h in plate.holes:
         val d = length_mm(h.diameter)
         area = area - PI * d * d / 4.0
-    val volume = area * length_mm(plate.thickness)
+    var volume = area * length_mm(plate.thickness)
+    for p in plate.pockets:
+        val r = length_mm(p.corner)
+        val floor_area = (length_mm(p.high.x) - length_mm(p.low.x)) * (length_mm(p.high.y) - length_mm(p.low.y)) - (4.0 - PI) * r * r
+        volume = volume - floor_area * length_mm(p.depth)
     MassProperties(volume_mm3: volume, mass_kg: volume * (plate.density as f64) / 1000000000.0, box: plate_box(plate))
 
 # Identity of the evaluated part. A parameter that does not affect the part
@@ -240,4 +290,5 @@ pub fn plate_digest(plate: Plate) -> text:
     var out = "{plate.name};{plate.material};{plate.density};{plate.thickness.nm}"
     for p in plate.outline: out = out + ";{p.x.nm},{p.y.nm}"
     for h in plate.holes: out = out + ";{h.name},{h.center.x.nm},{h.center.y.nm},{h.diameter.nm}"
+    for p in plate.pockets: out = out + ";{p.name},{p.low.x.nm},{p.low.y.nm},{p.high.x.nm},{p.high.y.nm},{p.corner.nm},{p.depth.nm}"
     sha256_text(out)

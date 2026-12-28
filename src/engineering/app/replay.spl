@@ -8,6 +8,7 @@ use engineering.core.storage.{read_text}
 use engineering.app.args.{Args, parse_args, word, option_or, only_options}
 use engineering.drafting.commands.{DRAFTING_VERBS, run_drafting}
 use engineering.mech.commands.{MECHANICAL_VERBS, PROVIDER_VERBS, run_mechanical, provider_error}
+use engineering.cam.commands.{CAM_VERBS, run_cam}
 use engineering.release.artifacts.{ARTIFACT_VERBS, run_artifacts}
 use engineering.app.capabilities.{capability_report}
 
@@ -44,6 +45,7 @@ pub fn run_command(s: Session, line: text) -> Result<text, text>:
     if CORE_VERBS.contains(word(args, 0)): return run_core(s, args)
     if DRAFTING_VERBS.contains(word(args, 0)): return run_drafting(s, args)
     if MECHANICAL_VERBS.contains(word(args, 0)): return run_mechanical(s, args)
+    if CAM_VERBS.contains(word(args, 0)): return run_cam(s, args)
     if ARTIFACT_VERBS.contains(word(args, 0)): return run_artifacts(s, args)
     if PROVIDER_VERBS.contains(word(args, 0)): return Err(provider_error(word(args, 0)))
     Err("unknown command {word(args, 0)}")

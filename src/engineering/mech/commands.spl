@@ -8,7 +8,7 @@ use engineering.app.args.{Args, word, option_or, need, need_point, need_whole, o
 use engineering.mech.part.{evaluate_length, evaluate_part, solve_part_sketch, mass_properties, Box3}
 use engineering.mech.assembly.{place_assembly, assembly_box, bill_of_materials, BomRow}
 
-val MECHANICAL_VERBS = ["param", "set", "material", "part", "point", "constrain", "plate", "hole", "sketch", "measure", "occurrence", "mate", "assembly", "show-bom"]
+val MECHANICAL_VERBS = ["param", "set", "material", "part", "point", "constrain", "plate", "hole", "pocket", "sketch", "measure", "occurrence", "mate", "assembly", "show-bom"]
 val PROVIDER_VERBS = ["boolean", "fillet", "chamfer", "import-step", "export-step"]
 
 fn plan(s: Session, kind: text, fields: [Field]) -> ChangeSet:
@@ -162,6 +162,11 @@ pub fn run_mechanical(s: Session, args: Args) -> Result<text, text>:
         fresh_in_part(s, "hole", name, word(args, 2))?
         if not has_plate(s.doc, name): return Err("part {name} has no plate to drill")
         return commit_checked(s, plan(s, "hole", [field("part", name), field("name", word(args, 2)), field("x", need(args, "x")?), field("y", need(args, "y")?), field("diameter", need(args, "diameter")?)]))
+    if verb == "pocket":
+        only_options(args, ["x", "y", "width", "height", "corner", "depth"])?
+        fresh_in_part(s, "pocket", name, word(args, 2))?
+        if not has_plate(s.doc, name): return Err("part {name} has no plate to mill")
+        return commit_checked(s, plan(s, "pocket", [field("part", name), field("name", word(args, 2)), field("x", need(args, "x")?), field("y", need(args, "y")?), field("width", need(args, "width")?), field("height", need(args, "height")?), field("corner", need(args, "corner")?), field("depth", need(args, "depth")?)]))
     if verb == "occurrence":
         only_options(args, ["part"])?
         fresh_name(s, "occurrence", name)?

@@ -5,7 +5,7 @@
 # drawn, because edge visibility of other outlines is not worked out here.
 # There are no section views.
 
-use engineering.core.units.{ExactLength, LengthUnit, format_length}
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length}
 use engineering.core.geom.{Point2, point_nm}
 use engineering.core.model.{FeatureId}
 use engineering.drafting.entities.{Entity, Shape, Layer}
@@ -31,6 +31,29 @@ class Sheet:
     me size(x0: i64, y0: i64, x1: i64, y1: i64, at: Point2, vertical: bool):
         self.add(SIZES, Shape.Dimension(point_nm(x0, y0), point_nm(x1, y1), at, vertical))
 
+    me rounded(x0: i64, y0: i64, x1: i64, y1: i64, r: i64):
+        self.straight(x0 + r, y0, x1 - r, y0)
+        self.straight(x1, y0 + r, x1, y1 - r)
+        self.straight(x1 - r, y1, x0 + r, y1)
+        self.straight(x0, y1 - r, x0, y0 + r)
+        val quarter = 90000000
+        self.corner(x0 + r, y0 + r, r, quarter * 2)
+        self.corner(x1 - r, y0 + r, r, quarter * 3)
+        self.corner(x1 - r, y1 - r, r, 0)
+        self.corner(x0 + r, y1 - r, r, quarter)
+
+    me straight(x0: i64, y0: i64, x1: i64, y1: i64):
+        if x0 != x1 or y0 != y1: self.line(VISIBLE, x0, y0, x1, y1)
+
+    me corner(x: i64, y: i64, r: i64, start: i64):
+        self.add(VISIBLE, Shape.Arc(point_nm(x, y), ExactLength(nm: r), ExactAngle(udeg: start), ExactAngle(udeg: (start + 90000000) % 360000000)))
+
+    # Side walls and floor of a pocket seen from outside the plate.
+    me hidden_step(x0: i64, x1: i64, floor_z: i64, top_z: i64):
+        self.line(HIDDEN, x0, floor_z, x0, top_z)
+        self.line(HIDDEN, x1, floor_z, x1, top_z)
+        self.line(HIDDEN, x0, floor_z, x1, floor_z)
+
 fn rectangle(x: i64, y: i64, w: i64, h: i64) -> Shape:
     Shape.Polyline([point_nm(x, y), point_nm(x + w, y), point_nm(x + w, y + h), point_nm(x, y + h)], true)
 
@@ -49,11 +72,12 @@ fn distinct(values: [i64]) -> [i64]:
     out.sort()
     out
 
-fn hole_labels(plate: Plate, unit: LengthUnit) -> [text]:
+fn feature_labels(plate: Plate, unit: LengthUnit) -> [text]:
     var out: [text] = []
     for d in distinct(plate.holes.map(\h: h.diameter.nm)):
         val count = plate.holes.filter(\h: h.diameter.nm == d).len()
         out.push("{count}x DIA {format_length(ExactLength(nm: d), unit)} THRU")
+    for p in plate.pockets: out.push("POCKET {p.name} DEEP {format_length(p.depth, unit)} CORNER R{format_length(p.corner, unit)}")
     out
 
 # The lower left corner of the front view is at `at`. IDs are left at zero.
@@ -84,11 +108,25 @@ pub fn plate_views(plate: Plate, at: Point2, origin: text, text_height: ExactLen
         sheet.line(HIDDEN, fx + x + r, fy, fx + x + r, fy + t)
         sheet.line(HIDDEN, rx + y - r, fy, rx + y - r, fy + t)
         sheet.line(HIDDEN, rx + y + r, fy, rx + y + r, fy + t)
+    for p in plate.pockets:
+        val x0 = p.low.x.nm - b.low_x
+        val y0 = p.low.y.nm - b.low_y
+        val x1 = p.high.x.nm - b.low_x
+        val y1 = p.high.y.nm - b.low_y
+        val r = p.corner.nm
+        sheet.rounded(fx + x0, ty + y0, fx + x1, ty + y1, r)
+        val floor_z = fy + t - p.depth.nm
+        sheet.hidden_step(fx + x0, fx + x1, floor_z, fy + t)
+        sheet.hidden_step(rx + y0, rx + y1, floor_z, fy + t)
+        sheet.size(fx, ty, fx + x0, ty, point_nm(fx, ty - step), false)
+        sheet.size(fx + x0, ty + y0, fx + x1, ty + y0, point_nm(fx, ty - step), false)
+        sheet.size(fx + w, ty, fx + w, ty + y0, point_nm(fx + w + step * 2, ty), true)
+        sheet.size(fx + x1, ty + y0, fx + x1, ty + y1, point_nm(fx + w + step * 2, ty), true)
     sheet.size(fx, fy, fx + w, fy, point_nm(fx, fy - step), false)
     sheet.size(fx, fy, fx, fy + t, point_nm(fx - step, fy), true)
     sheet.size(fx + w, ty, fx + w, ty + d, point_nm(fx + w + step, ty), true)
     for i in 0..columns.len(): sheet.size(fx, ty + d, fx + columns[i], ty + d, point_nm(fx, ty + d + step * (i + 1)), false)
     for i in 0..rows.len(): sheet.size(fx, ty, fx, ty + rows[i], point_nm(fx - step * (i + 1), ty), true)
-    val notes = ["{plate.name}  {plate.material}"] + hole_labels(plate, unit)
+    val notes = ["{plate.name}  {plate.material}"] + feature_labels(plate, unit)
     for i in 0..notes.len(): sheet.add(SIZES, Shape.Label(point_nm(rx, ty + d - step * (i + 1)), text_height, notes[i]))
     Ok(sheet.shapes)

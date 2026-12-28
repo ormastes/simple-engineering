@@ -52,12 +52,12 @@ fn place_shape(shape: Shape, base: Point2, at: Point2, rotation: ExactAngle, att
         case Shape.Line(a, b): Shape.Line(place_point(a, base, at, rotation), place_point(b, base, at, rotation))
         case Shape.Polyline(points, closed): Shape.Polyline(points.map(\p: place_point(p, base, at, rotation)), closed)
         case Shape.Circle(center, radius): Shape.Circle(place_point(center, base, at, rotation), radius)
-        case Shape.Arc(center, radius, start, end): Shape.Arc(place_point(center, base, at, rotation), radius, turned(start, rotation), turned(end, rotation))
+        case Shape.Arc(center, radius, start, end): Shape.Arc(place_point(center, base, at, rotation), radius, turned_angle(start, rotation), turned_angle(end, rotation))
         case Shape.Label(p, height, value): Shape.Label(place_point(p, base, at, rotation), height, value)
         case Shape.AttributeSlot(tag, p, height, fallback): Shape.Label(place_point(p, base, at, rotation), height, attribute_value(attributes, tag, fallback))
         case _: shape
 
-fn turned(angle: ExactAngle, by: ExactAngle) -> ExactAngle:
+fn turned_angle(angle: ExactAngle, by: ExactAngle) -> ExactAngle:
     normalize_angle(ExactAngle(udeg: angle.udeg + by.udeg))
 
 pub fn flatten(doc: Document) -> Result<[Drawn], text>:

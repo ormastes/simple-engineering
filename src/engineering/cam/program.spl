@@ -1,0 +1,29 @@
+# Writer for the simulation-only program text.
+#
+# This is deliberately not a machine language: it has no G or M words, no
+# program number and a banner on every page of moves. No controller accepts
+# it, and this repository has no writer for a real one.
+
+use engineering.core.units.{format_decimal}
+use engineering.cam.plan.{Move, Step}
+
+val PROGRAM_BANNER = "SIMULATION ONLY - NOT A MACHINE PROGRAM"
+val PROGRAM_FORMAT = "simple-engineering-simulation 1"
+
+fn program_mm(nm: i64) -> text:
+    format_decimal(nm, 1000000, 6)
+
+pub fn write_program(job: text, geometry: text, source: text, steps: [Step]) -> text:
+    var out: [text] = [PROGRAM_BANNER, "format {PROGRAM_FORMAT}", "job {job}", "geometry {geometry}", "source {source}", "unit mm"]
+    var count = 0
+    for s in steps:
+        out.push(PROGRAM_BANNER)
+        out.push("operation {s.operation}")
+        out.push("use-tool {s.tool.name}")
+        for m in s.moves:
+            if m.rapid: out.push("simulate-rapid-to {program_mm(m.x)} {program_mm(m.y)} {program_mm(m.z)}")
+            else: out.push("simulate-cut-to {program_mm(m.x)} {program_mm(m.y)} {program_mm(m.z)} at {program_mm(m.feed)} per-minute")
+            count = count + 1
+    out.push("end {count} moves")
+    out.push(PROGRAM_BANNER)
+    out.join("\n") + "\n"

@@ -58,7 +58,7 @@ fn insert_ordered(records: [Record], put: Record) -> [Record]:
 
 # The document as it would be after the change, without committing it.
 pub fn preview(doc: Document, changes: ChangeSet) -> Result<Document, text>:
-    Ok(apply_changes(doc, changes)?.doc)
+    Ok((apply_changes(doc, changes)?).doc)
 
 class Session:
     doc: Document
