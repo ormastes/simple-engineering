@@ -1,7 +1,9 @@
 # DXF AC1015 ASCII reader for the declared entity subset.
 #
 # Everything the drafting model cannot hold is listed as a loss with its line
-# number. The reader never drops an entity or an entity property silently.
+# number, with two exceptions that are not listed: the own position, height and
+# rotation of an ATTRIB, and the text position of a DIMENSION. Layer lineweight
+# and BLOCK header groups are not checked either.
 # Header variables, text styles, views and plot settings are outside the
 # declared profile and are not listed one by one.
 

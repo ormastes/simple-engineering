@@ -12,7 +12,7 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 |---|---|---|
 | Document | Exact lengths in whole nanometres, stable IDs, revisioned commands, undo and redo, versioned and hash-sealed native file | |
 | Drafting | Lines, polylines, circles, arcs, texts, linear dimensions, layers, static blocks with attributes, one layout, PDF plot | Texts in PDF are ASCII |
-| DXF | Writes and reads AC1015 ASCII for the entities above; reports what an import loses and will not overwrite the source of a lossy import | Other entities are not kept |
+| DXF | Writes and reads AC1015 ASCII for the entities above; reports what an import loses and will not overwrite the source of an import with reported losses | Other entities are not kept; the placement of attribute and dimension text, layer lineweight and block header data are dropped without a report |
 | Sketch | Distance, horizontal, vertical and coincident constraints; degrees of freedom and conflicts | |
 | Part | One plate with through holes and rounded pockets, driven by parameters; volume, mass and box | Closed-form plate model, not a solid model |
 | Assembly | Planar and concentric mates between plates, BOM | |
@@ -28,6 +28,7 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 - The program text starts with `SIMULATION ONLY - NOT A MACHINE PROGRAM`, uses words no controller knows and is written only to `*.simulation.txt`. There is no G-code writer.
 - Moves are level or vertical. A pocket needs a tool of exactly twice its corner radius; a profile needs a rectangular outline; a drill needs the diameter of its hole.
 - The replay judges cells by their centre. Cells on a feature boundary are counted but not judged, so a gouge, leftover or stock contact smaller than a cell can go unseen. Fixture contact is computed exactly from boxes. Tool changes, spindle, feeds and forces are not modelled.
+- A cut below the bottom of the stock is refused only where it meets a fixture or the travel limit. A bundle check proves that the files agree with each other, not who made them.
 
 ## What is unavailable
 
