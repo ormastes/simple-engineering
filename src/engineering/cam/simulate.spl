@@ -149,12 +149,19 @@ pub fn replay_steps(stock: Stock, steps: [Step]) -> Result<SimulationReport, tex
     var count = 0
     var removed = 0.0
     val cell_area = grid_mm(stock.setup.cell) * grid_mm(stock.setup.cell)
+    var x = 0
+    var y = 0
+    var z = 0
+    var held = ""
     for s in steps:
         if s.moves.len() == 0: return Err("{s.operation}: no moves")
-        # A tool change puts the tool above its first position.
-        var x = s.moves[0].x
-        var y = s.moves[0].y
-        var z = stock.setup.clearance
+        # A new tool starts above its first position; the change itself is not
+        # modelled. The same tool travels on from where it stopped.
+        if s.tool.name != held:
+            x = s.moves[0].x
+            y = s.moves[0].y
+            z = stock.setup.clearance
+            held = s.tool.name
         for i in 0..s.moves.len():
             val m = s.moves[i]
             val at = "{s.operation} move {i + 1}"

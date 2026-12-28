@@ -1,4 +1,5 @@
-# Runs after fixture_plate.cmds in the same session.
+# Runs after fixture_plate.cmds in the same session. Large cells keep it quick.
+stock PLATE low=-3,-3,0 high=43,33,9 origin=60,50,20 clearance=15 cell=3
 simulate
 write-simulation job build/fixture-plate.simulation.txt
 check-simulation build/fixture-plate.simulation.txt

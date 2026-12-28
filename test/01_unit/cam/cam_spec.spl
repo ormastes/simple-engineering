@@ -110,6 +110,18 @@ describe "blocking checks":
         run_command(s, "fixture strap low=-8,12,0 high=-4,18,12")
         expect(refusal(s, "simulate")).to_contain("collision: tool EM6 with fixture strap")
 
+    it "checks the way between two operations of the same tool":
+        val s = coarse()
+        # Stands between x 15 and 20, above the clearance height of 15.
+        run_command(s, "fixture post low=15,-20,0 high=20,60,18")
+        val setup = load_setup(s.doc).unwrap()
+        val tool = load_operations(s.doc).unwrap()[0].tool
+        val left = Step(operation: "left", tool: tool, moves: [Move(rapid: true, x: 0, y: 0, z: 15000000, feed: 0)])
+        val right = Step(operation: "right", tool: tool, moves: [Move(rapid: true, x: 40000000, y: 0, z: 15000000, feed: 0)])
+        assert_true(replay_steps(Stock.fresh(setup), [left]).is_ok())
+        assert_true(replay_steps(Stock.fresh(setup), [right]).is_ok())
+        expect(replay_steps(Stock.fresh(setup), [left, right]).err() ?? "ACCEPTED").to_contain("right move 1: collision: tool EM6 with fixture post")
+
     it "rejects a holder that meets the stock and a cut deeper than the flutes":
         val s = coarse()
         run_command(s, "tool DR4 kind=drill diameter=4 flute=5 stickout=6 holder=20")
