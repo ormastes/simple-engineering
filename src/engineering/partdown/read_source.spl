@@ -1,0 +1,286 @@
+# Reads a tested subset of Partdown 2 source (`.part`, `.asm`).
+#
+# No official description of the language was found. The rules follow public
+# specimens and the PartUp reference; docs/partdown.md names the evidence for
+# each construct. Lengths are millimetres and angles degrees.
+
+use engineering.core.units.{LengthUnit}
+use engineering.partdown.tokens.{Token, TokenKind, SourceError, tokenize, is_kind, token_text}
+use engineering.partdown.expression.{Expr, Cursor, SOURCE_UNITS}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, SOURCE_FORMAT, STEP_LIMIT, rules_for, step_allowed, checked_args, word_arg, expr_arg, failure, notice}
+
+# Statements that describe appearance, manufacturing or checks. They do not
+# change the shape, so the part still builds, but a conversion would lose them.
+val METADATA = ["color", "made", "or", "mass", "com", "designation", "bought", "datum", "tolerance", "check", "pose"]
+
+# One labelled or positional argument of a call.
+struct Given:
+    args: [Arg]
+    unsupported: text
+
+fn joined(tokens: [Token], from_index: i64, to_index: i64) -> text:
+    var out: [text] = []
+    for i in from_index..to_index: out.push(token_text(tokens[i]))
+    out.join(" ")
+
+fn selector(c: Cursor) -> Result<text, SourceError>:
+    var out = c.name()?
+    while c.take("."): out = out + "." + c.name()?
+    Ok(out)
+
+pub fn list_values(c: Cursor) -> Result<[Expr], SourceError>:
+    var out: [Expr] = []
+    c.expect_symbol("[")?
+    while true:
+        out.push(c.expression()?)
+        if not c.take(","): break
+    c.expect_symbol("]")?
+    Ok(out)
+
+fn has_unit(e: Expr, wide: bool) -> bool:
+    for op in e.ops:
+        if op.unit != "" and (not wide or (op.unit != "mm" and op.unit != "deg")): return true
+    false
+
+# `a..b`. In `0..90 deg` the bare end is in degrees anyway. In `5..8 cm` it
+# could mean 5 mm or 5 cm, and no specimen decides that, so it is refused.
+fn range_args(c: Cursor) -> Result<[Arg], SourceError>:
+    val low = c.expression()?
+    c.expect_symbol("..")?
+    val high = c.expression()?
+    if has_unit(high, true) and not has_unit(low, false): return Err(c.failure("write the unit on both ends of the range"))
+    Ok([expr_arg("low", [low]), expr_arg("high", [high])])
+
+# Moves past the rest of a statement: to the first line end outside brackets.
+fn skip_statement(c: Cursor):
+    var depth = 0
+    var line = c.now().line
+    while not is_kind(c.now(), TokenKind.End):
+        val t = c.now()
+        if depth == 0 and (t.line > line or c.sees("\}")): return
+        if c.sees("(") or c.sees("[") or c.sees("\{"):
+            depth = depth + 1
+        if c.sees(")") or c.sees("]") or c.sees("\}"):
+            depth = depth - 1
+        line = t.line
+        c.step()
+
+# (value, ..., key: value, ...) after a call name.
+fn call_args(c: Cursor, op: text) -> Result<Given, SourceError>:
+    var out: [Arg] = []
+    var unsupported = ""
+    val rules = rules_for(op)
+    var position = 0
+    c.expect_symbol("(")?
+    while not c.sees(")"):
+        var key = ""
+        val next = c.ahead(1)
+        if is_kind(c.now(), TokenKind.Name) and is_kind(next, TokenKind.Symbol) and next.value == ":":
+            key = c.name()?
+            c.step()
+        elif position < rules.len() and rules[position].required:
+            key = rules[position].key
+            position = position + 1
+        else: return Err(c.failure("{op} has too many values without a name"))
+        if key == "limit" and op == "revolute":
+            out = out + range_args(c)?
+        else:
+            var kind = ""
+            for r in rules:
+                if r.key == key:
+                    kind = r.kind
+            if kind == "" and op != "use":
+                unsupported = "{op} does not support {key}"
+                skip_value(c)
+            elif kind == "expr" or op == "use": out.push(expr_arg(if op == "use": "set.{key}" else: key, [c.expression()?]))
+            elif kind == "word": out.push(word_arg(key, selector(c)?))
+            elif c.sees("["): out.push(expr_arg(key, list_values(c)?))
+            else:
+                unsupported = "{op}: {key} is supported only as a list of values"
+                skip_value(c)
+        if not c.take(","): break
+    c.expect_symbol(")")?
+    Ok(Given(args: out, unsupported: unsupported))
+
+fn skip_value(c: Cursor):
+    var depth = 0
+    while not is_kind(c.now(), TokenKind.End):
+        if depth == 0 and (c.sees(",") or c.sees(")")): return
+        if c.sees("(") or c.sees("[") or c.sees("\{"):
+            depth = depth + 1
+        if c.sees(")") or c.sees("]") or c.sees("\}"):
+            depth = depth - 1
+        c.step()
+
+struct Built:
+    op: text
+    args: [Arg]
+    shapes: [ShapeStep]
+    unsupported: text
+
+fn built(op: text, given: Given, shapes: [ShapeStep]) -> Built:
+    if given.unsupported != "": return Built(op: op, args: [], shapes: [], unsupported: given.unsupported)
+    val args = checked_args(op, given.args)
+    if args.is_err(): return Built(op: op, args: [], shapes: [], unsupported: args.unwrap_err())
+    Built(op: op, args: args.unwrap(), shapes: shapes, unsupported: "")
+
+fn source_refused(op: text, why: text) -> Built: Built(op: op, args: [], shapes: [], unsupported: why)
+
+fn read_param(c: Cursor) -> Result<Built, SourceError>:
+    c.expect_symbol(":")?
+    var args = [word_arg("type", c.name()?)]
+    c.expect_symbol("=")?
+    args.push(expr_arg("value", [c.expression()?]))
+    if c.sees_word("in"):
+        c.step()
+        args = args + range_args(c)?
+    if is_kind(c.now(), TokenKind.Quoted): args.push(word_arg("label", c.quoted()?))
+    Ok(built("param", Given(args: args, unsupported: ""), []))
+
+fn read_sketch(c: Cursor) -> Result<Built, SourceError>:
+    c.step()
+    var args: [Arg] = []
+    var unsupported = ""
+    if c.sees_word("place"):
+        unsupported = "a sketch on place(...) is not supported"
+        c.step()
+        skip_value(c)
+    else:
+        val plane = selector(c)?
+        args.push(word_arg("on", plane))
+        if c.take("("):
+            args.push(expr_arg("offset", [c.expression()?]))
+            c.expect_symbol(")")?
+    c.expect_symbol("\{")?
+    var shapes: [ShapeStep] = []
+    while not c.sees("\}"):
+        val line = c.now().line
+        val id = c.name()?
+        c.expect_symbol("=")?
+        val op = if is_kind(c.now(), TokenKind.Name): c.now().value else: "expression"
+        val next = c.ahead(1)
+        if (op != "rect" and op != "circle") or next.value != "(":
+            unsupported = "shape {op} is not supported"
+            skip_statement(c)
+            continue
+        c.step()
+        val given = call_args(c, op)?
+        if c.sees("+") or c.sees("-") or c.sees("&"):
+            unsupported = "combined regions are not supported"
+            skip_statement(c)
+            continue
+        val shape = built(op, given, [])
+        if shape.unsupported != "":
+            unsupported = shape.unsupported
+        shapes.push(ShapeStep(id: id, op: op, args: shape.args, line: line))
+        c.take(";")
+    c.expect_symbol("\}")?
+    if unsupported != "": return Ok(source_refused("sketch", unsupported))
+    Ok(built("sketch", Given(args: args, unsupported: ""), shapes))
+
+fn read_use(c: Cursor) -> Result<Built, SourceError>:
+    val kind = c.name()?
+    if kind != "part":
+        skip_statement(c)
+        return Ok(source_refused("use", "use {kind} is not supported"))
+    c.expect_symbol("(")?
+    var args = [word_arg("part", c.quoted()?)]
+    while c.take(","):
+        val key = c.name()?
+        c.expect_symbol(":")?
+        if key == "copies" or key == "mirror":
+            skip_statement(c)
+            return Ok(source_refused("use", "use does not support {key}"))
+        args.push(expr_arg("set.{key}", [c.expression()?]))
+    c.expect_symbol(")")?
+    Ok(built("use", Given(args: args, unsupported: ""), []))
+
+# The part of a statement after its name and "=".
+fn read_call(c: Cursor, wanted: [text]) -> Result<Built, SourceError>:
+    val op = if is_kind(c.now(), TokenKind.Name): c.now().value else: "expression"
+    val next = c.ahead(1)
+    if not wanted.contains(op) or next.value != "(":
+        skip_statement(c)
+        return Ok(source_refused(op, "{op} is not supported"))
+    c.step()
+    val name = if op == "place": "frame" else: op
+    val given = call_args(c, name)?
+    Ok(built(name, given, []))
+
+fn at_error(e: SourceError) -> Diagnostic: failure("PD-SYNTAX", e.message, e.line, e.column, "")
+
+pub fn read_source(source: text) -> Result<Design, Diagnostic>:
+    match tokenize(source, 1):
+        case Err(e): Err(at_error(e))
+        case Ok(tokens):
+            val c = Cursor.over(tokens, SOURCE_UNITS)
+            if not (c.sees_word("partdown") and c.ahead(1).value == "2"):
+                val stated = c.ahead(1).value
+                if c.sees_word("partdown"): return Err(failure("PD-VERSION", "Partdown {stated} is not supported; this program reads a subset of Partdown 2", 1, 1, ""))
+                return Err(failure("PD-FORMAT", "not Partdown source: the file does not start with partdown 2", 1, 1, ""))
+            match design_body(c):
+                case Ok(design): Ok(design)
+                case Err(e): Err(at_error(e))
+
+fn design_body(c: Cursor) -> Result<Design, SourceError>:
+    c.step()
+    c.step()
+    val kind = c.name()?
+    if kind != "part" and kind != "assembly": return Err(c.failure("expected part or assembly"))
+    val name = c.quoted()?
+    if name == "": return Err(c.failure("the {kind} needs a name"))
+    c.expect_symbol("\{")?
+    var steps: [Step] = []
+    var notes: [Diagnostic] = []
+    var material = ""
+    while not c.sees("\}"):
+        if steps.len() > STEP_LIMIT: return Err(c.failure("more than {STEP_LIMIT} steps"))
+        val first = c.at
+        val line = c.now().line
+        val word = c.name()?
+        if word == "material" and kind == "part" and is_kind(c.now(), TokenKind.Quoted):
+            material = c.quoted()?
+            if c.sees("("):
+                skip_statement(c)
+                notes.push(notice("PD-METADATA", "the properties of material {material} are not used", line, ""))
+            continue
+        if METADATA.contains(word) and not c.sees("="):
+            skip_statement(c)
+            notes.push(notice("PD-METADATA", "{joined(c.tokens, first, c.at)} is not used", line, ""))
+            continue
+        var id = word
+        var done = source_refused(word, "")
+        if word == "param" and is_kind(c.now(), TokenKind.Name):
+            id = c.name()?
+            done = read_param(c)?
+        elif word == "sketch" and is_kind(c.now(), TokenKind.Name):
+            id = c.name()?
+            if not c.sees_word("on"): return Err(c.failure("expected on, found {token_text(c.now())}"))
+            done = read_sketch(c)?
+        elif ["let", "use", "frame", "joint"].contains(word) and is_kind(c.now(), TokenKind.Name):
+            id = c.name()?
+            c.expect_symbol("=")?
+            if word == "use":
+                done = read_use(c)?
+            elif word == "frame":
+                done = read_call(c, ["place"])?
+            elif word == "joint":
+                done = read_call(c, ["fixed", "revolute"])?
+            elif c.sees_word("formula") or c.sees("["):
+                skip_statement(c)
+                done = source_refused("let", "let supports one value, not a list or formula")
+            else:
+                done = built("let", Given(args: [expr_arg("value", [c.expression()?])], unsupported: ""), [])
+        elif c.take("="):
+            done = read_call(c, ["extrude", "hole"])?
+        else: return Err(SourceError(message: "unexpected {word}", line: line, column: c.tokens[first].column))
+        c.take(";")
+        if done.unsupported == "" and not step_allowed(kind, done.op):
+            done = source_refused(done.op, "{done.op} is not supported in {kind}")
+        if done.unsupported != "":
+            notes.push(failure("PD-UNSUPPORTED", done.unsupported, line, 1, id))
+            steps.push(Step(id: id, op: "opaque", args: [], shapes: [], line: line, source: joined(c.tokens, first, c.at)))
+        else: steps.push(Step(id: id, op: done.op, args: done.args, shapes: done.shapes, line: line, source: ""))
+    c.expect_symbol("\}")?
+    if not is_kind(c.now(), TokenKind.End): return Err(c.failure("one file holds one {kind}"))
+    Ok(Design(format: SOURCE_FORMAT, kind: kind, name: name, material: material, unit: LengthUnit.Millimetre, steps: steps, notes: notes))

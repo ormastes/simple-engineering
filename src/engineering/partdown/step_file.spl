@@ -1,0 +1,283 @@
+# Exact bodies as STEP (ISO 10303-21, schema AP242).
+#
+# The bodies are the prisms and cylinders of model.spl, written with plane and
+# cylinder surfaces, lines and circles: nothing is approximated. Not written:
+# feature history, parameters, constraints, joints, materials and colours.
+
+use engineering.core.units.{ExactLength, format_decimal}
+use engineering.core.geom.{Point2, round_nm}
+use engineering.core.slices.{part}
+use engineering.drafting.hatch.{HatchLoop}
+use engineering.partdown.model.{Solid, Basis, to_world, world_direction}
+use engineering.partdown.assembly.{Pose, Component, Occurrence}
+
+val STEP_SCHEMA = "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"
+
+fn real(value: i64, unit: i64, places: i64) -> text:
+    val out = format_decimal(value, unit, places)
+    if out.contains("."): out else: out + "."
+
+fn step_mm(nm: i64) -> text: real(nm, 1000000, 6)
+fn position_text(mm: f64) -> text: real(round_nm(mm * 1000000000.0), 1000000000, 9)
+fn direction_text(v: f64) -> text: real(round_nm(v * 1000000000000000.0), 1000000000000000, 15)
+
+val HEX = "0123456789ABCDEF"
+
+fn hex4(n: i64) -> text:
+    var out = ""
+    for shift in [4096, 256, 16, 1]:
+        val d = (n / shift) % 16
+        out = out + part(HEX, d, d + 1)
+    out
+
+# Outside ASCII a character is written as its UTF-16 code.
+fn step_text(raw: text) -> text:
+    var out = "'"
+    for c in raw.chars():
+        val ch = c.to_text()
+        val code = ch.char_code_at(0)
+        if ch == "'":
+            out = out + "''"
+        elif ch == "\\":
+            out = out + "\\\\"
+        elif code < 32:
+            out = out + " "
+        elif code < 127:
+            out = out + ch
+        elif code < 65536:
+            out = out + "\\X2\\" + hex4(code) + "\\X0\\"
+        else:
+            out = out + "\\X2\\" + hex4(55296 + (code - 65536) / 1024) + hex4(56320 + (code - 65536) % 1024) + "\\X0\\"
+    out + "'"
+
+struct Loop3:
+    edges: [i64]
+    forward: [bool]
+
+class StepOut:
+    lines: [text]
+
+    me add(body: text) -> i64:
+        self.lines.push("#{self.lines.len() + 1}={body};")
+        self.lines.len()
+
+    me point_text(x: text, y: text, z: text) -> i64: self.add("CARTESIAN_POINT('',({x},{y},{z}))")
+
+    me at(b: Basis, u: i64, v: i64, w: i64) -> i64:
+        val p = to_world(b, u, v, w)
+        self.point_text(step_mm(p[0]), step_mm(p[1]), step_mm(p[2]))
+
+    me direction(d: [f64]) -> i64:
+        self.add("DIRECTION('',({direction_text(d[0])},{direction_text(d[1])},{direction_text(d[2])}))")
+
+    # `up` is 1.0 along the sketch normal and -1.0 against it.
+    me axes(b: Basis, u: i64, v: i64, w: i64, up: f64) -> i64:
+        val origin = self.at(b, u, v, w)
+        val z = self.direction(world_direction(b, 0.0, 0.0, up))
+        val x = self.direction(world_direction(b, 1.0, 0.0, 0.0))
+        self.add("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})")
+
+    me vertex(b: Basis, u: i64, v: i64, w: i64) -> i64:
+        val p = self.at(b, u, v, w)
+        self.add("VERTEX_POINT('',#{p})")
+
+    # A straight edge between two vertices at the given sketch positions.
+    me straight(b: Basis, from_vertex: i64, to_vertex: i64, a: [i64], c: [i64]) -> i64:
+        val start = self.at(b, a[0], a[1], a[2])
+        val d = self.unit_direction(b, a, c)
+        val vector = self.add("VECTOR('',#{d},1.)")
+        val line = self.add("LINE('',#{start},#{vector})")
+        self.add("EDGE_CURVE('',#{from_vertex},#{to_vertex},#{line},.T.)")
+
+    me unit_direction(b: Basis, a: [i64], c: [i64]) -> i64:
+        self.direction(world_direction(b, sign(c[0] - a[0]), sign(c[1] - a[1]), sign(c[2] - a[2])))
+
+    me round(b: Basis, vertex: i64, center: Point2, radius: ExactLength, w: i64) -> i64:
+        val place = self.axes(b, center.x.nm, center.y.nm, w, 1.0)
+        val circle = self.add("CIRCLE('',#{place},{step_mm(radius.nm)})")
+        self.add("EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.)")
+
+    me bound(l: Loop3, outer: bool) -> i64:
+        var parts: [text] = []
+        for i in 0..l.edges.len():
+            val e = self.add("ORIENTED_EDGE('',*,*,#{l.edges[i]},{flag(l.forward[i])})")
+            parts.push("#{e}")
+        val joined = parts.join(",")
+        val ring = self.add("EDGE_LOOP('',({joined}))")
+        val kind = if outer: "FACE_OUTER_BOUND" else: "FACE_BOUND"
+        self.add("{kind}('',#{ring},.T.)")
+
+    me face(name: text, bounds: [i64], surface: i64, same_sense: bool) -> i64:
+        self.add("ADVANCED_FACE({step_text(name)},({refs(bounds)}),#{surface},{flag(same_sense)})")
+
+    # Product entries of one part or assembly; returns its definition.
+    me product(name: text, context: i64) -> i64:
+        val usage = self.add("PRODUCT_CONTEXT('',#{context},'mechanical')")
+        val p = self.add("PRODUCT({step_text(name)},{step_text(name)},'',(#{usage}))")
+        self.add("PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{p}))")
+        val formation = self.add("PRODUCT_DEFINITION_FORMATION('','',#{p})")
+        val stage = self.add("PRODUCT_DEFINITION_CONTEXT('part definition',#{context},'design')")
+        self.add("PRODUCT_DEFINITION('design','',#{formation},#{stage})")
+
+    me shown_by(definition: i64, representation: i64):
+        val shape = self.add("PRODUCT_DEFINITION_SHAPE('','',#{definition})")
+        self.add("SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})")
+
+    me placement(p: Pose) -> i64:
+        val origin = self.point_text(position_text(p.at[0]), position_text(p.at[1]), position_text(p.at[2]))
+        val z = self.direction(p.z)
+        val x = self.direction(p.x)
+        self.add("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})")
+
+fn sign(n: i64) -> f64: if n > 0: 1.0 elif n < 0: -1.0 else: 0.0
+fn flag(yes: bool) -> text: if yes: ".T." else: ".F."
+
+fn refs(ids: [i64]) -> text:
+    var out: [text] = []
+    for id in ids: out.push("#{id}")
+    out.join(",")
+
+# Lower and upper circle, the seam between them, and the cylinder between.
+struct Tube:
+    lower: i64
+    upper: i64
+    face: i64
+
+fn write_tube(out: StepOut, s: Solid, name: text, center: Point2, radius: ExactLength, is_hole: bool) -> Tube:
+    val b = s.basis
+    val u = center.x.nm + radius.nm
+    val v = center.y.nm
+    val h = s.height.nm
+    val low_vertex = out.vertex(b, u, v, 0)
+    val high_vertex = out.vertex(b, u, v, h)
+    val lower = out.round(b, low_vertex, center, radius, 0)
+    val upper = out.round(b, high_vertex, center, radius, h)
+    val seam = out.straight(b, low_vertex, high_vertex, [u, v, 0], [u, v, h])
+    val place = out.axes(b, center.x.nm, center.y.nm, 0, 1.0)
+    val surface = out.add("CYLINDRICAL_SURFACE('',#{place},{step_mm(radius.nm)})")
+    # Seen from the material, a hole is walked the other way round.
+    val ring = if is_hole: Loop3(edges: [seam, upper, seam, lower], forward: [true, true, false, false]) else: Loop3(edges: [lower, seam, upper, seam], forward: [true, true, false, false])
+    val edge = out.bound(ring, true)
+    Tube(lower: lower, upper: upper, face: out.face(name, [edge], surface, not is_hole))
+
+# One closed solid; returns the MANIFOLD_SOLID_BREP.
+fn write_solid(out: StepOut, s: Solid) -> i64:
+    val b = s.basis
+    val h = s.height.nm
+    var faces: [i64] = []
+    var lower: [i64] = []
+    var upper: [i64] = []
+    match s.outline.edge:
+        case HatchLoop.Disc(center, radius):
+            val tube = write_tube(out, s, "{s.feature}.side", center, radius, false)
+            lower = [tube.lower]
+            upper = [tube.upper]
+            faces.push(tube.face)
+        case HatchLoop.Ring(points):
+            val n = points.len()
+            var low_vertices: [i64] = []
+            var high_vertices: [i64] = []
+            for p in points:
+                low_vertices.push(out.vertex(b, p.x.nm, p.y.nm, 0))
+                high_vertices.push(out.vertex(b, p.x.nm, p.y.nm, h))
+            var posts: [i64] = []
+            for i in 0..n:
+                val p = points[i]
+                val q = points[(i + 1) % n]
+                lower.push(out.straight(b, low_vertices[i], low_vertices[(i + 1) % n], [p.x.nm, p.y.nm, 0], [q.x.nm, q.y.nm, 0]))
+                upper.push(out.straight(b, high_vertices[i], high_vertices[(i + 1) % n], [p.x.nm, p.y.nm, h], [q.x.nm, q.y.nm, h]))
+                posts.push(out.straight(b, low_vertices[i], high_vertices[i], [p.x.nm, p.y.nm, 0], [p.x.nm, p.y.nm, h]))
+            for i in 0..n:
+                val p = points[i]
+                val q = points[(i + 1) % n]
+                val origin = out.at(b, p.x.nm, p.y.nm, 0)
+                # Outward from a counterclockwise edge along a sketch axis.
+                val du = sign(q.x.nm - p.x.nm)
+                val dv = sign(q.y.nm - p.y.nm)
+                val normal = out.direction(world_direction(b, dv, 0.0 - du, 0.0))
+                val along = out.direction(world_direction(b, du, dv, 0.0))
+                val place = out.add("AXIS2_PLACEMENT_3D('',#{origin},#{normal},#{along})")
+                val surface = out.add("PLANE('',#{place})")
+                val edge = out.bound(Loop3(edges: [lower[i], posts[(i + 1) % n], upper[i], posts[i]], forward: [true, true, false, false]), true)
+                faces.push(out.face("{s.feature}.side{i}", [edge], surface, true))
+    val yes = lower.map(\_e: true)
+    val no = lower.map(\_e: false)
+    var under = [out.bound(Loop3(edges: lower.reverse(), forward: no), true)]
+    var over = [out.bound(Loop3(edges: upper, forward: yes), true)]
+    for hole in s.holes:
+        val tube = write_tube(out, s, "{hole.name}.wall", hole.center, ExactLength(nm: hole.diameter.nm / 2), true)
+        faces.push(tube.face)
+        under.push(out.bound(Loop3(edges: [tube.lower], forward: [true]), false))
+        over.push(out.bound(Loop3(edges: [tube.upper], forward: [false]), false))
+    val floor_place = out.axes(b, 0, 0, 0, -1.0)
+    val floor_plane = out.add("PLANE('',#{floor_place})")
+    val top_place = out.axes(b, 0, 0, h, 1.0)
+    val top_plane = out.add("PLANE('',#{top_place})")
+    val up = b.name == "xy"
+    faces.push(out.face("{s.feature}." + (if up: "bottom" else: "start"), under, floor_plane, true))
+    faces.push(out.face("{s.feature}." + (if up: "top" else: "end"), over, top_plane, true))
+    val shell = out.add("CLOSED_SHELL('',({refs(faces)}))")
+    out.add("MANIFOLD_SOLID_BREP({step_text(s.feature)},#{shell})")
+
+struct Setup:
+    application: i64
+    space: i64
+
+fn write_setup(out: StepOut) -> Setup:
+    val application = out.add("APPLICATION_CONTEXT('managed model based 3d engineering')")
+    out.add("APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2014,#{application})")
+    val mm = out.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))")
+    val rad = out.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))")
+    val sr = out.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())")
+    val near = out.add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#{mm},'distance_accuracy_value','')")
+    val space = out.add("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{near}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{rad},#{sr}))REPRESENTATION_CONTEXT('',''))")
+    Setup(application: application, space: space)
+
+struct Shown:
+    definition: i64
+    representation: i64
+    axes: i64
+
+fn write_part(out: StepOut, setup: Setup, name: text, s: Solid) -> Shown:
+    val definition = out.product(name, setup.application)
+    val axes = out.axes(Basis(name: "xy", offset: 0), 0, 0, 0, 1.0)
+    val body = write_solid(out, s)
+    val representation = out.add("ADVANCED_BREP_SHAPE_REPRESENTATION({step_text(name)},(#{axes},#{body}),#{setup.space})")
+    out.shown_by(definition, representation)
+    Shown(definition: definition, representation: representation, axes: axes)
+
+# No date is written, so that equal designs give equal files.
+fn finished(out: StepOut, name: text) -> text:
+    var head = ["ISO-10303-21;", "HEADER;", "FILE_DESCRIPTION(('exact prismatic bodies'),'2;1');"]
+    head.push("FILE_NAME({step_text(name)},'1970-01-01T00:00:00',(''),(''),'simple-engineering partdown','simple-engineering','');")
+    head.push("FILE_SCHEMA(('{STEP_SCHEMA} \{ 1 0 10303 442 1 1 4 \}'));")
+    head.push("ENDSEC;")
+    head.push("DATA;")
+    (head + out.lines + ["ENDSEC;", "END-ISO-10303-21;"]).join("\n") + "\n"
+
+pub fn part_step(name: text, s: Solid) -> text:
+    val out = StepOut(lines: [])
+    val setup = write_setup(out)
+    write_part(out, setup, name, s)
+    finished(out, name)
+
+# Each distinct part is written once and placed as often as it is used.
+pub fn assembly_step(name: text, components: [Component], occurrences: [Occurrence]) -> text:
+    val out = StepOut(lines: [])
+    val setup = write_setup(out)
+    var shown: [Shown] = []
+    for c in components: shown.push(write_part(out, setup, c.model.name, c.solid))
+    val definition = out.product(name, setup.application)
+    var places = [out.axes(Basis(name: "xy", offset: 0), 0, 0, 0, 1.0)]
+    for o in occurrences: places.push(out.placement(o.pose))
+    val representation = out.add("SHAPE_REPRESENTATION({step_text(name)},({refs(places)}),#{setup.space})")
+    out.shown_by(definition, representation)
+    for i in 0..occurrences.len():
+        val o = occurrences[i]
+        val child = shown[o.component]
+        val use_of = out.add("NEXT_ASSEMBLY_USAGE_OCCURRENCE({step_text(o.id)},{step_text(o.id)},'',#{definition},#{child.definition},$)")
+        val shape = out.add("PRODUCT_DEFINITION_SHAPE('','',#{use_of})")
+        val move = out.add("ITEM_DEFINED_TRANSFORMATION('','',#{child.axes},#{places[i + 1]})")
+        val relation = out.add("(REPRESENTATION_RELATIONSHIP('','',#{child.representation},#{representation})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{move})SHAPE_REPRESENTATION_RELATIONSHIP())")
+        out.add("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relation},#{shape})")
+    finished(out, name)

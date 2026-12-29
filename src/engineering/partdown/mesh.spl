@@ -1,0 +1,237 @@
+# Triangles of a body, grouped by the face they stand for.
+#
+# Round edges become chords, so a mesh is an approximation: `deviation` is the
+# largest distance between a chord and its circle. Every edge is shared by
+# exactly two triangles.
+
+use std.common.math.special.{sqrt_f64, sin_f64, cos_f64}
+use engineering.core.units.{length_mm}
+use engineering.drafting.hatch.{HatchLoop}
+use engineering.mech.part.{PI}
+use engineering.partdown.model.{Solid, world_mm}
+
+struct FlatPoint:
+    x: f64
+    y: f64
+
+struct MeshFace:
+    name: text
+    corners: [i64]
+
+# `corners` holds three point numbers for each triangle, counterclockwise
+# seen from outside. Points are millimetres in part space, Z up.
+struct Mesh:
+    points: [[f64]]
+    faces: [MeshFace]
+    deviation: f64
+
+val SEGMENT_LIMIT = 1024
+val POINT_LIMIT = 20000
+
+# A multiple of four, so that the chords reach the true extent of the circle.
+pub fn circle_segments(radius: f64, tolerance: f64) -> i64:
+    var n = 12
+    while n < SEGMENT_LIMIT and sagitta(radius, n) > tolerance: n = n + 4
+    n
+
+fn sagitta(radius: f64, segments: i64) -> f64:
+    radius * (1.0 - cos_f64(PI / (segments as f64)))
+
+fn round_points(x: f64, y: f64, radius: f64, segments: i64) -> [FlatPoint]:
+    var out: [FlatPoint] = []
+    val quarter = segments / 4
+    for i in 0..segments:
+        val turn = 2.0 * PI * ((i % quarter) as f64) / (segments as f64)
+        val c = if i % quarter == 0: 1.0 else: cos_f64(turn)
+        val s = if i % quarter == 0: 0.0 else: sin_f64(turn)
+        val side = i / quarter
+        if side == 0: out.push(FlatPoint(x: x + radius * c, y: y + radius * s))
+        elif side == 1: out.push(FlatPoint(x: x - radius * s, y: y + radius * c))
+        elif side == 2: out.push(FlatPoint(x: x - radius * c, y: y - radius * s))
+        else: out.push(FlatPoint(x: x + radius * s, y: y - radius * c))
+    out
+
+fn turn(a: FlatPoint, b: FlatPoint, c: FlatPoint) -> f64:
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+
+fn same(a: FlatPoint, b: FlatPoint) -> bool: a.x == b.x and a.y == b.y
+
+fn between(a: FlatPoint, b: FlatPoint, p: FlatPoint) -> bool:
+    (p.x - a.x) * (p.x - b.x) + (p.y - a.y) * (p.y - b.y) <= 0.0
+
+fn segments_meet(a: FlatPoint, b: FlatPoint, c: FlatPoint, d: FlatPoint) -> bool:
+    if same(a, c) or same(a, d) or same(b, c) or same(b, d): return false
+    val s1 = turn(a, b, c)
+    val s2 = turn(a, b, d)
+    val s3 = turn(c, d, a)
+    val s4 = turn(c, d, b)
+    if s1 * s2 < 0.0 and s3 * s4 < 0.0: return true
+    (s1 == 0.0 and between(a, b, c)) or (s2 == 0.0 and between(a, b, d)) or (s3 == 0.0 and between(c, d, a)) or (s4 == 0.0 and between(c, d, b))
+
+# Whether the way from corner v to p starts inside the polygon.
+fn opens_to(before: FlatPoint, v: FlatPoint, after: FlatPoint, p: FlatPoint) -> bool:
+    if turn(before, v, after) >= 0.0: return turn(v, p, before) > 0.0 and turn(p, v, after) > 0.0
+    not (turn(v, p, after) >= 0.0 and turn(p, v, before) >= 0.0)
+
+struct Bridge:
+    outer: i64
+    inner: i64
+
+# The shortest cut from a hole to the polygon that crosses nothing.
+fn find_bridge(points: [FlatPoint], ring: [i64], hole: [i64], others: [[i64]]) -> Bridge?:
+    var best: Bridge? = None
+    var reach = 0.0
+    val n = ring.len()
+    for h in 0..hole.len():
+        val p = points[hole[h]]
+        for k in 0..n:
+            val v = points[ring[k]]
+            val d = (p.x - v.x) * (p.x - v.x) + (p.y - v.y) * (p.y - v.y)
+            if best.is_some() and d >= reach: continue
+            if not opens_to(points[ring[(k + n - 1) % n]], v, points[ring[(k + 1) % n]], p): continue
+            if is_blocked(points, ring, p, v) or is_blocked(points, hole, p, v): continue
+            var free = true
+            for o in others:
+                if free and is_blocked(points, o, p, v):
+                    free = false
+            if not free: continue
+            best = Some(Bridge(outer: k, inner: h))
+            reach = d
+    best
+
+fn is_blocked(points: [FlatPoint], ring: [i64], p: FlatPoint, v: FlatPoint) -> bool:
+    for i in 0..ring.len():
+        if segments_meet(p, v, points[ring[i]], points[ring[(i + 1) % ring.len()]]): return true
+    false
+
+# Cuts a region with holes into triangles. The outer ring runs
+# counterclockwise and each hole clockwise.
+pub fn triangulate(points: [FlatPoint], outer: [i64], holes: [[i64]]) -> Result<[i64], text>:
+    var ring = outer
+    for i in 0..holes.len():
+        val hole = holes[i]
+        val found = find_bridge(points, ring, hole, holes.slice(i + 1, holes.len()))
+        if found.is_none(): return Err("the face could not be cut into triangles")
+        val cut = found.unwrap()
+        var next = ring.slice(0, cut.outer + 1)
+        for k in 0..(hole.len() + 1): next.push(hole[(cut.inner + k) % hole.len()])
+        ring = next + ring.slice(cut.outer, ring.len())
+    var out: [i64] = []
+    var at = 0
+    var idle = 0
+    while ring.len() > 3:
+        val n = ring.len()
+        if idle > n: return Err("the face could not be cut into triangles")
+        val i = at % n
+        val a = ring[(i + n - 1) % n]
+        val b = ring[i]
+        val c = ring[(i + 1) % n]
+        if is_ear(points, ring, a, b, c):
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            ring = ring.slice(0, i) + ring.slice(i + 1, n)
+            idle = 0
+        else:
+            idle = idle + 1
+            at = i + 1
+    Ok(out + ring)
+
+fn is_ear(points: [FlatPoint], ring: [i64], a: i64, b: i64, c: i64) -> bool:
+    val pa = points[a]
+    val pb = points[b]
+    val pc = points[c]
+    if turn(pa, pb, pc) <= 0.0: return false
+    for i in ring:
+        val p = points[i]
+        if same(p, pa) or same(p, pb) or same(p, pc): continue
+        if turn(pa, pb, p) >= 0.0 and turn(pb, pc, p) >= 0.0 and turn(pc, pa, p) >= 0.0: return false
+    true
+
+pub fn solid_mesh(s: Solid, tolerance: f64) -> Result<Mesh, text>:
+    var flat: [FlatPoint] = []
+    var deviation = 0.0
+    var rings: [[i64]] = []
+    var names: [text] = []
+    match s.outline.edge:
+        case HatchLoop.Ring(points):
+            for p in points: flat.push(FlatPoint(x: length_mm(p.x), y: length_mm(p.y)))
+        case HatchLoop.Disc(c, r):
+            val n = circle_segments(length_mm(r), tolerance)
+            deviation = sagitta(length_mm(r), n)
+            flat = round_points(length_mm(c.x), length_mm(c.y), length_mm(r), n)
+    rings.push(count_up(0, flat.len()))
+    for h in s.holes:
+        val r = length_mm(h.diameter) / 2.0
+        val n = circle_segments(r, tolerance)
+        if sagitta(r, n) > deviation:
+            deviation = sagitta(r, n)
+        val first = flat.len()
+        val ring = round_points(length_mm(h.center.x), length_mm(h.center.y), r, n)
+        for k in 0..n: flat.push(ring[n - 1 - k])
+        rings.push(count_up(first, flat.len()))
+        names.push("{h.name}.wall")
+    if flat.len() > POINT_LIMIT: return Err("the mesh needs more than {POINT_LIMIT} points in one face; use a larger tolerance")
+    val cap = triangulate(flat, rings[0], rings.slice(1, rings.len()))?
+    val height = length_mm(s.height)
+    val n = flat.len()
+    var points: [[f64]] = []
+    for p in flat: points.push(world_mm(s.basis, p.x, p.y, 0.0))
+    for p in flat: points.push(world_mm(s.basis, p.x, p.y, height))
+    var lower: [i64] = []
+    var upper: [i64] = []
+    var i = 0
+    while i < cap.len():
+        lower = lower + [cap[i], cap[i + 2], cap[i + 1]]
+        upper = upper + [cap[i] + n, cap[i + 1] + n, cap[i + 2] + n]
+        i = i + 3
+    val up = s.basis.name == "xy"
+    var faces = [MeshFace(name: "{s.feature}." + (if up: "top" else: "end"), corners: upper), MeshFace(name: "{s.feature}." + (if up: "bottom" else: "start"), corners: lower)]
+    val straight = match s.outline.edge:
+        case HatchLoop.Ring(_): true
+        case HatchLoop.Disc(_, _): false
+    if straight:
+        for k in 0..rings[0].len(): faces.push(MeshFace(name: "{s.feature}.side{k}", corners: wall(rings[0], k, n)))
+    else: faces.push(MeshFace(name: "{s.feature}.side", corners: walls(rings[0], n)))
+    for k in 0..names.len(): faces.push(MeshFace(name: names[k], corners: walls(rings[k + 1], n)))
+    Ok(Mesh(points: points, faces: faces, deviation: deviation))
+
+fn count_up(from_index: i64, to_index: i64) -> [i64]:
+    var out: [i64] = []
+    for i in from_index..to_index: out.push(i)
+    out
+
+# The upright rectangle on one edge of a ring.
+fn wall(ring: [i64], k: i64, n: i64) -> [i64]:
+    val a = ring[k]
+    val b = ring[(k + 1) % ring.len()]
+    [a, b, b + n, a, b + n, a + n]
+
+fn walls(ring: [i64], n: i64) -> [i64]:
+    var out: [i64] = []
+    for k in 0..ring.len(): out = out + wall(ring, k, n)
+    out
+
+pub fn mesh_volume(m: Mesh) -> f64:
+    var six = 0.0
+    for f in m.faces:
+        var i = 0
+        while i < f.corners.len():
+            val a = m.points[f.corners[i]]
+            val b = m.points[f.corners[i + 1]]
+            val c = m.points[f.corners[i + 2]]
+            six = six + a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+            i = i + 3
+    six / 6.0
+
+pub fn triangle_count(m: Mesh) -> i64:
+    var out = 0
+    for f in m.faces: out = out + f.corners.len() / 3
+    out
+
+pub fn triangle_normal(a: [f64], b: [f64], c: [f64]) -> [f64]:
+    val u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    val v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    val n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    val size = sqrt_f64(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if size == 0.0: [0.0, 0.0, 0.0] else: [n[0] / size, n[1] / size, n[2] / size]

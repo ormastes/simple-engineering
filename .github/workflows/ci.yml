@@ -113,6 +113,11 @@ jobs:
           cat build/refused.txt
           [ "$code" = 1 ] && grep -q overlap build/refused.txt || { echo "::error::an impossible size was not refused as such (exit $code)"; exit 1; }
           ./build/workbench workflow test/fixtures/gusset_inch.dxf build/ci-dxf "stretch window=5,-1;7,5 by=2,0"
+          pd=test/fixtures/partdown
+          ./build/workbench partdown check $pd/gauge.part --json
+          ./build/workbench partdown build $pd/linkage/plate_and_lever.partdown.sdn --out build/ci-linkage.step --out build/ci-linkage.3mf --out build/ci-linkage.scene.sdn
+          code=0; ./build/workbench partdown build $pd/gauge.part --set width=90 --out build/ci-never.step > build/refused.txt || code=$?
+          [ "$code" = 1 ] && grep -q PD-RANGE build/refused.txt && [ ! -e build/ci-never.step ] || { echo "::error::a width outside its range was not refused (exit $code)"; exit 1; }
 
           # A spec with one wrong expectation must fail and name its line.
           mkdir -p build/wrong

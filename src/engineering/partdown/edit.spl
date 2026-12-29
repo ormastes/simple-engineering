@@ -1,0 +1,309 @@
+# Edits of the open source text. Only the edited value changes; comments,
+# spacing, line ends and unknown annotations stay byte for byte.
+#
+# The patcher of the SDK names a value by its keys, and every step of a list
+# has the same keys, so it cannot name one step. The step is found here by its
+# line instead. Every edit is read back and compared as a graph before it is
+# accepted.
+
+use engineering.core.slices.{part}
+use engineering.partdown.tokens.{TokenKind, characters, tokenize, is_kind, is_name}
+use engineering.partdown.expression.{Expr, Cursor, NATIVE_UNITS, SOURCE_UNITS, renamed_expression, expression_text}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, SOURCE_FORMAT, graph_text, find_step, source_revision}
+use engineering.partdown.write.{sdn_value, sdn_list}
+use engineering.partdown.read_source.{list_values}
+use engineering.partdown.assembly.{read_design}
+
+val HISTORY_LIMIT = 100
+
+# A piece of one line, counted in characters.
+struct Region:
+    line: i64
+    from_index: i64
+    to_index: i64
+
+fn replaced(lines: [text], r: Region, value: text) -> [text]:
+    var out = lines
+    val old = lines[r.line]
+    out[r.line] = part(old, 0, r.from_index) + value + part(old, r.to_index, old.len())
+    out
+
+fn word_char(c: text) -> bool: is_name(c) or (c >= "0" and c <= "9")
+
+fn indent_of(line: text) -> i64: line.len() - line.trim_start().len()
+
+# The end of a value that starts at `from_index`: a comma or bracket outside
+# its own brackets and quotes, a comment, or the end of the line.
+fn value_end(chars: [text], from_index: i64) -> i64:
+    var depth = 0
+    var inside = false
+    var last = from_index
+    for i in from_index..chars.len():
+        val c = chars[i]
+        if inside:
+            if c == "\"" and chars[i - 1] != "\\":
+                inside = false
+            last = i + 1
+            continue
+        if c == "\"":
+            inside = true
+        elif c == "[" or c == "\{" or c == "(":
+            depth = depth + 1
+        elif c == "]" or c == "\}" or c == ")":
+            if depth == 0: return last
+            depth = depth - 1
+        elif depth == 0 and (c == "," or c == "#"): return last
+        if c != " " and c != "\r":
+            last = i + 1
+    last
+
+# The value of `key` in the lines of one step, inline or on its own line.
+fn find_value(lines: [text], from_line: i64, to_line: i64, key: text) -> Region?:
+    for n in from_line..to_line:
+        val chars = characters(lines[n])
+        var inside = false
+        for i in 0..chars.len():
+            if chars[i] == "\"":
+                inside = not inside
+            if inside: continue
+            if chars[i] == "#": break
+            if i > 0 and word_char(chars[i - 1]): continue
+            val after = i + key.len()
+            if after >= chars.len() or chars[after] != ":" or part(lines[n], i, after) != key: continue
+            var start = after + 1
+            while start < chars.len() and chars[start] == " ": start = start + 1
+            if start >= chars.len() or chars[start] == "#" or chars[start] == "\r": return None
+            return Some(Region(line: n, from_index: start, to_index: value_end(chars, start)))
+    None
+
+fn block_end(lines: [text], from_line: i64) -> i64:
+    val own = indent_of(lines[from_line])
+    var n = from_line + 1
+    while n < lines.len():
+        if lines[n].trim() != "" and not lines[n].trim().starts_with("#") and indent_of(lines[n]) <= own: return n
+        n = n + 1
+    n
+
+struct NewValue:
+    exprs: [Expr]
+    is_list: bool
+
+fn read_value(raw: text, units: [text]) -> Result<NewValue, text>:
+    val words = tokenize(raw, 1)
+    if words.is_err(): return Err(words.unwrap_err().message)
+    val c = Cursor.over(words.unwrap(), units)
+    val is_list = c.sees("[")
+    var exprs: [Expr] = []
+    if is_list:
+        val got = list_values(c)
+        if got.is_err(): return Err(got.unwrap_err().message)
+        exprs = got.unwrap()
+    else:
+        val got = c.expression()
+        if got.is_err(): return Err(got.unwrap_err().message)
+        exprs = [got.unwrap()]
+    if not is_kind(c.now(), TokenKind.End): return Err("unexpected text after the value")
+    Ok(NewValue(exprs: exprs, is_list: is_list))
+
+# `target` is a parameter or value name, "step.key" or "sketch.shape.key".
+pub fn edited_value(source: text, target: text, value: text) -> Result<text, text>:
+    val before = read_design(source)
+    if before.is_err(): return Err(before.unwrap_err().message)
+    val design = before.unwrap()
+    val path = target.split(".")
+    val step = find_step(design, path[0])
+    if step.is_none(): return Err("there is no step {path[0]}")
+    val s = step.unwrap()
+    if s.op == "opaque": return Err("step {s.id} is not supported and cannot be edited")
+    val lines = source.split("\n")
+    val is_source = design.format == SOURCE_FORMAT
+    val given = read_value(value, if is_source: SOURCE_UNITS else: NATIVE_UNITS)?
+    var key = if path.len() == 1: "value" else: path[path.len() - 1]
+    if path.len() == 1 and s.op != "param" and s.op != "let": return Err("{s.id} has several values; name one, as in {s.id}.key")
+    if path.len() > 1 and (s.op == "param" or s.op == "let") and key != "value": return Err("only the value of {s.id} can be edited")
+    var from_line = s.line - 1
+    if path.len() == 3:
+        var found = false
+        for shape in s.shapes:
+            if shape.id == path[1]:
+                from_line = shape.line - 1
+                found = true
+        if not found: return Err("{s.id} has no shape {path[1]}")
+    elif path.len() > 3: return Err("{target} names no value")
+    var region: Region? = None
+    if is_source:
+        region = source_region(source, s, from_line + 1, key)?
+    else:
+        if s.op == "let":
+            key = "let"
+        region = find_value(lines, from_line, block_end(lines, from_line), key)
+    if region.is_none(): return Err("{target} is not written in this file; add it there first")
+    var written = ""
+    if is_source:
+        written = given.exprs.map(\e: expression_text(e)).join(", ")
+        if given.is_list:
+            written = "[{written}]"
+    else:
+        written = if given.is_list: sdn_list(given.exprs) else: sdn_value(given.exprs[0])
+    val out = replaced(lines, region.unwrap(), written).join("\n")
+    val after = read_design(out)
+    if after.is_err(): return Err("the edit would damage the file: {after.unwrap_err().message}")
+    if after.unwrap().notes.len() > design.notes.len(): return Err("{target}: {after.unwrap().notes[after.unwrap().notes.len() - 1].message}")
+    if without_step(design, s.id) != without_step(after.unwrap(), s.id): return Err("the edit would change another step")
+    Ok(out)
+
+fn without_step(d: Design, id: text) -> text:
+    graph_text(Design(format: d.format, kind: d.kind, name: d.name, material: d.material, unit: d.unit, steps: d.steps.filter(\s: s.id != id), notes: []))
+
+# Partdown 2: `= value` of param and let, or `key: value` of a call.
+fn source_region(source: text, s: Step, line: i64, key: text) -> Result<Region?, text>:
+    val words = tokenize(source, 1)
+    if words.is_err(): return Err(words.unwrap_err().message)
+    val c = Cursor.over(words.unwrap(), SOURCE_UNITS)
+    while c.now().line < line and not is_kind(c.now(), TokenKind.End): c.step()
+    val simple = s.op == "param" or s.op == "let"
+    while not is_kind(c.now(), TokenKind.End):
+        if simple and c.take("="): break
+        val next = c.ahead(1)
+        if not simple and c.sees_word(key) and next.value == ":":
+            c.step()
+            c.step()
+            break
+        if c.now().line > line + 64: return Ok(None)
+        c.step()
+    if is_kind(c.now(), TokenKind.End): return Ok(None)
+    val start = c.now()
+    var problem = ""
+    if c.sees("["):
+        if val why = list_values(c).err():
+            problem = why.message
+    else:
+        if val why = c.expression().err():
+            problem = why.message
+    if problem != "": return Err(problem)
+    val last = c.tokens[c.at - 1]
+    if last.line != start.line: return Err("the value runs over several lines")
+    Ok(Some(Region(line: start.line - 1, from_index: start.column - 1, to_index: last.column - 1 + last.value.len())))
+
+# ---- rename ----
+
+# Values under these keys are plain text, never names of steps.
+val TEXT_KEYS = ["label", "name", "material", "part", "type", "format", "on"]
+
+fn renamed_selector(word: text, old: text, new_name: text) -> text:
+    val pieces = word.split(".")
+    if pieces[0] != old: return word
+    ([new_name] + pieces.slice(1, pieces.len())).join(".")
+
+fn renamed_args(args: [Arg], old: text, new_name: text) -> [Arg]:
+    var out: [Arg] = []
+    for a in args: out.push(Arg(key: a.key, word: if TEXT_KEYS.contains(a.key): a.word else: renamed_selector(a.word, old, new_name), exprs: a.exprs.map(\e: renamed_expression(e, old, new_name))))
+    out
+
+fn renamed_graph(d: Design, old: text, new_name: text) -> text:
+    var steps: [Step] = []
+    for s in d.steps:
+        val shapes = s.shapes.map(\p: ShapeStep(id: p.id, op: p.op, args: renamed_args(p.args, old, new_name), line: p.line))
+        steps.push(Step(id: if s.id == old: new_name else: s.id, op: s.op, args: renamed_args(s.args, old, new_name), shapes: shapes, line: s.line, source: s.source))
+    graph_text(Design(format: d.format, kind: d.kind, name: d.name, material: d.material, unit: d.unit, steps: steps, notes: []))
+
+fn renamed_sdn_line(line: text, old: text, new_name: text) -> text:
+    val chars = characters(line)
+    var out = ""
+    var key = ""
+    var inside = false
+    var i = 0
+    while i < chars.len():
+        val c = chars[i]
+        if c == "#" and not inside: return out + part(line, i, line.len())
+        if c == "\"":
+            inside = not inside
+        if not word_char(c):
+            out = out + c
+            i = i + 1
+            continue
+        var j = i
+        while j < chars.len() and word_char(chars[j]): j = j + 1
+        val word = part(line, i, j)
+        val is_key = not inside and j < chars.len() and chars[j] == ":"
+        if is_key:
+            key = word
+        val member = i > 0 and chars[i - 1] == "."
+        out = out + (if word == old and not is_key and not member and not TEXT_KEYS.contains(key): new_name else: word)
+        i = j
+    out
+
+fn renamed_source(source: text, old: text, new_name: text) -> Result<text, text>:
+    val words = tokenize(source, 1)
+    if words.is_err(): return Err(words.unwrap_err().message)
+    val tokens = words.unwrap()
+    var lines = source.split("\n")
+    var i = tokens.len() - 1
+    while i >= 0:
+        val t = tokens[i]
+        if is_kind(t, TokenKind.Name) and t.value == old:
+            val declared = i > 0 and tokens[i - 1].value == "param"
+            val labels = tokens[i + 1].value == ":" and not declared
+            val member = i > 0 and tokens[i - 1].value == "."
+            if not labels and not member:
+                lines = replaced(lines, Region(line: t.line - 1, from_index: t.column - 1, to_index: t.column - 1 + old.len()), new_name)
+        i = i - 1
+    Ok(lines.join("\n"))
+
+pub fn renamed_step(source: text, old: text, new_name: text) -> Result<text, text>:
+    if not is_name(new_name) or new_name == "world": return Err("{new_name} is not a usable name")
+    val before = read_design(source)
+    if before.is_err(): return Err(before.unwrap_err().message)
+    val design = before.unwrap()
+    if find_step(design, old).is_none(): return Err("there is no step {old}")
+    if find_step(design, new_name).is_some(): return Err("the name {new_name} is already used")
+    for s in design.steps:
+        if s.op == "opaque": return Err("step {s.id} is not supported, so its references cannot be followed")
+    val out = if design.format == SOURCE_FORMAT: renamed_source(source, old, new_name)? else: source.split("\n").map(\l: renamed_sdn_line(l, old, new_name)).join("\n")
+    val after = read_design(out)
+    if after.is_err(): return Err("the rename would damage the file: {after.unwrap_err().message}")
+    if graph_text(after.unwrap()) != renamed_graph(design, old, new_name): return Err("{old} is also used in another sense; rename it by hand")
+    Ok(out)
+
+# ---- one open document ----
+
+# The source text is the only editable copy. A caller states the revision it
+# saw; an edit planned against another one is refused.
+class EditSession:
+    source: text
+    undo_stack: [text]
+    redo_stack: [text]
+
+    static fn open(source: text) -> EditSession:
+        EditSession(source: source, undo_stack: [], redo_stack: [])
+
+    fn revision() -> text: source_revision(self.source)
+
+    me commit(expected: text, changed: Result<text, text>) -> Result<text, text>:
+        if expected != self.revision(): return Err("stale revision: expected {expected}, the document is at {self.revision()}")
+        val next = changed?
+        if next == self.source: return Err("the edit changes nothing")
+        self.undo_stack.push(self.source)
+        if self.undo_stack.len() > HISTORY_LIMIT:
+            self.undo_stack = self.undo_stack.slice(1, self.undo_stack.len())
+        self.redo_stack = []
+        self.source = next
+        Ok(self.revision())
+
+    me set_value(expected: text, target: text, value: text) -> Result<text, text>:
+        self.commit(expected, edited_value(self.source, target, value))
+
+    me rename(expected: text, old: text, new_name: text) -> Result<text, text>:
+        self.commit(expected, renamed_step(self.source, old, new_name))
+
+    me undo() -> Result<text, text>:
+        if self.undo_stack.len() == 0: return Err("nothing to undo")
+        self.redo_stack.push(self.source)
+        self.source = self.undo_stack.pop().unwrap()
+        Ok(self.revision())
+
+    me redo() -> Result<text, text>:
+        if self.redo_stack.len() == 0: return Err("nothing to redo")
+        self.undo_stack.push(self.source)
+        self.source = self.redo_stack.pop().unwrap()
+        Ok(self.revision())

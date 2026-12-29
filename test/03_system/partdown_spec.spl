@@ -1,0 +1,136 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/commands.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_exists, file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.partdown.commands.{run_partdown}
+
+val PLATE = "test/fixtures/partdown/gauge.partdown.sdn"
+val LINKAGE = "test/fixtures/partdown/linkage/plate_and_lever.partdown.sdn"
+val OUT = "build/partdown_spec"
+
+fn fresh(names: [text]) -> [text]:
+    dir_create_all(OUT)
+    var out: [text] = []
+    for n in names:
+        if file_exists("{OUT}/{n}"): file_delete("{OUT}/{n}")
+        out.push("{OUT}/{n}")
+    out
+
+describe "partdown on the command line":
+    it "checks a plate and says why one fails":
+        val good = run_partdown(["check", PLATE])
+        expect(good.code).to_equal(0)
+        expect(good.output).to_contain("volume_mm3: 11378.628\n")
+        expect(good.output).to_contain("box_mm: [-32,-18,0] to [32,18,5]\n")
+        val bad = run_partdown(["check", PLATE, "--set", "width=90"])
+        expect(bad.code).to_equal(1)
+        expect(bad.output).to_contain("error PD-RANGE")
+        expect(bad.output.contains("volume_mm3")).to_equal(false)
+        expect(run_partdown(["check", "test/fixtures/partdown/none.part"]).code).to_equal(1)
+
+    it "answers a program in JSON":
+        val good = run_partdown(["inspect", PLATE, "--json"])
+        expect(good.output).to_start_with("\{\"ok\":true,")
+        expect(good.output).to_contain("\"volume_mm3\":11378.628")
+        expect(run_partdown(["check", PLATE, "--json", "--set", "width=1"]).output).to_contain("\"id\":\"PD-RANGE\"")
+
+    it "tells a wrong command line from a refused design":
+        expect(run_partdown([]).code).to_equal(2)
+        expect(run_partdown(["melt", PLATE]).code).to_equal(2)
+        expect(run_partdown(["check", PLATE, "--wide"]).code).to_equal(2)
+        expect(run_partdown(["build", PLATE]).code).to_equal(2)
+        expect(run_partdown(["check", PLATE, "--set", "width"]).code).to_equal(2)
+
+    it "builds every format at once or none":
+        val f = fresh(["a.step", "a.stl", "a.3mf", "a.glb", "a.scene.sdn"])
+        val good = run_partdown(["build", PLATE, "--out", f[0], "--out", f[1], "--out", f[2], "--out", f[3], "--out", f[4]])
+        expect(good.output).to_contain("a.step: exact STEP AP242, mm")
+        expect(good.code).to_equal(0)
+        for path in f: expect(file_exists(path)).to_equal(true)
+        val g = fresh(["b.step", "b.iges"])
+        expect(run_partdown(["build", PLATE, "--out", g[0], "--out", g[1]]).code).to_equal(1)
+        expect(file_exists(g[0])).to_equal(false)
+        expect(run_partdown(["build", PLATE, "--set", "width=90", "--out", g[0]]).code).to_equal(1)
+        expect(file_exists(g[0])).to_equal(false)
+
+    it "leaves the source alone":
+        val f = fresh(["copy.partdown.sdn"])
+        val source = file_read_text(PLATE)
+        file_write(f[0], source)
+        expect(run_partdown(["preview", f[0], "--out", f[0]]).code).to_equal(1)
+        expect(file_read_text(f[0])).to_equal(source)
+        expect(run_partdown(["build", f[0], "--set", "width=72", "--out", "{OUT}/copy.stl"]).code).to_equal(0)
+        expect(file_read_text(f[0])).to_equal(source)
+        expect(run_partdown(["convert", f[0], "--out", f[0], "--replace"]).code).to_equal(1)
+        expect(file_read_text(f[0])).to_equal(source)
+
+    it "shows a sketch while the body is unfinished":
+        val f = fresh(["half.partdown.sdn", "half.svg", "views.svg"])
+        file_write(f[0], file_read_text(PLATE).replace("blank.top", "blank.bottom"))
+        val sketch = run_partdown(["preview", f[0], "--out", f[1]])
+        expect(sketch.code).to_equal(0)
+        expect(sketch.output).to_contain("INCOMPLETE")
+        expect(run_partdown(["preview", f[0], "--view", "views", "--out", f[2]]).code).to_equal(1)
+        expect(file_exists(f[2])).to_equal(false)
+
+    it "converts an assembly with its parts and back":
+        val f = fresh(["plate_and_lever.asm", "base.part", "lever.part", "back/plate_and_lever.partdown.sdn", "back/base.partdown.sdn", "back/lever.partdown.sdn"])
+        dir_create_all("{OUT}/back")
+        expect(run_partdown(["convert", LINKAGE, "--out", f[0]]).code).to_equal(0)
+        expect(run_partdown(["check", f[0]]).output).to_contain("volume_mm3: 13711.266\n")
+        expect(run_partdown(["convert", f[0], "--out", f[3]]).code).to_equal(0)
+        expect(file_read_text(f[3])).to_contain("part: \"base.partdown.sdn\"")
+        expect(run_partdown(["check", f[3]]).output).to_contain("volume_mm3: 13711.266\n")
+        val again = run_partdown(["convert", LINKAGE, "--out", f[0]])
+        expect(again.code).to_equal(1)
+        expect(again.output).to_contain("--replace")
+
+    it "edits a file against its revision":
+        val f = fresh(["edit.partdown.sdn"])
+        file_write(f[0], file_read_text(PLATE))
+        expect(run_partdown(["edit", f[0], "set", "width", "72", "--expect", "0000"]).code).to_equal(1)
+        expect(file_read_text(f[0])).to_equal(file_read_text(PLATE))
+        expect(run_partdown(["edit", f[0], "set", "width", "72"]).code).to_equal(0)
+        expect(run_partdown(["check", f[0]]).output).to_contain("volume_mm3: 12818.628\n")
+
+    it "poses and inspects an assembly":
+        val got = run_partdown(["inspect", LINKAGE, "--pose", "pivot=90"])
+        expect(got.output).to_contain("place lever: at [16,-7,5] x [0,1,0] z [0,0,1]")
+        expect(got.output).to_contain("joint pivot: revolute base.mount to lever.pivot at 90 in 0..90 deg")
+        expect(run_partdown(["inspect", LINKAGE, "--pose", "pivot=91"]).code).to_equal(1)
+        expect(run_partdown(["inspect", LINKAGE, "--pose", "anchor=1"]).code).to_equal(1)
+
+    it "formats large volumes without overflowing":
+        val f = fresh(["huge.partdown.sdn"])
+        val doc = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Huge\"\n  steps:\n    - id: s\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: r\n            rect: \{width: 300000, height: 300000, center: [0, 0]\}\n    - id: b\n      extrude: \{profile: \"s\", height: 300000\}\n"
+        file_write(f[0], doc)
+        val got = run_partdown(["check", f[0]])
+        expect(got.code).to_equal(0)
+        val vol = got.output.split("volume_mm3: ")[1].split("\n")[0]
+        assert_true(vol == "2.7e+16" or vol.starts_with("27000000000000000"))
+
+    it "guards convert against nested assemblies, colliding names and missing subfolders":
+        val src = "{OUT}/conv_src"
+        dir_create_all("{src}/parts")
+        file_write("{src}/parts/gauge.partdown.sdn", file_read_text(PLATE))
+        file_write("{src}/foo.part", file_read_text("test/fixtures/partdown/gauge.part"))
+        file_write("{src}/foo.partdown.sdn", file_read_text(PLATE))
+        file_write("{src}/sub.partdown.sdn", "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\nassembly:\n  name: \"Sub\"\n  steps:\n    - id: g\n      use: \{part: \"foo.partdown.sdn\"\}\n")
+        file_write("{src}/nested.partdown.sdn", "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\nassembly:\n  name: \"Top\"\n  steps:\n    - id: s\n      use: \{part: \"sub.partdown.sdn\"\}\n")
+        file_write("{src}/dup.partdown.sdn", "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\nassembly:\n  name: \"Dup\"\n  steps:\n    - id: a\n      use: \{part: \"foo.part\"\}\n    - id: b\n      use: \{part: \"foo.partdown.sdn\"\}\n")
+        file_write("{src}/subpath.partdown.sdn", "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\nassembly:\n  name: \"Subpath\"\n  steps:\n    - id: g\n      use: \{part: \"parts/gauge.partdown.sdn\"\}\n")
+        val f = fresh(["conv_out/nested.asm", "conv_out/dup.asm", "conv_out/dup.partdown.sdn", "conv_sub/top.asm", "conv_sub/parts/gauge.part"])
+        val nested = run_partdown(["convert", "{src}/nested.partdown.sdn", "--out", f[0]])
+        expect(nested.code).to_equal(1)
+        expect(nested.output).to_contain("nested assemblies are not supported")
+        expect(file_exists(f[0])).to_equal(false)
+        val dup_asm = run_partdown(["convert", "{src}/dup.partdown.sdn", "--out", f[1]])
+        expect(dup_asm.code).to_equal(1)
+        expect(dup_asm.output).to_contain("written from both")
+        val dup_sdn = run_partdown(["convert", "{src}/dup.partdown.sdn", "--out", f[2]])
+        expect(dup_sdn.code).to_equal(1)
+        expect(dup_sdn.output).to_contain("written from both")
+        val subpath = run_partdown(["convert", "{src}/subpath.partdown.sdn", "--out", f[3]])
+        expect(subpath.code).to_equal(0)
+        expect(file_exists(f[4])).to_equal(true)

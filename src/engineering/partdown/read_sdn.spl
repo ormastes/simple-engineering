@@ -1,0 +1,234 @@
+# Reads native Partdown SDN (`.partdown.sdn`, format version 1).
+#
+# The strict SDN reader of the SDK decides what is valid SDN. This file only
+# maps its values to graph steps, and finds the line of each step, which the
+# SDK reader does not report.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use engineering.core.slices.{part}
+use engineering.core.units.{unit_from_name}
+use engineering.partdown.tokens.{TokenKind, tokenize, is_name, is_kind}
+use engineering.partdown.expression.{Expr, Cursor, NATIVE_UNITS, read_expression}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, NATIVE_FORMAT, STEP_LIMIT, rules_for, step_allowed, checked_args, word_arg, expr_arg, failure, notice}
+
+val NATIVE_VERSION = 1
+
+# Line of the list item with one ID, searched from the previous item on.
+class LineIndex:
+    lines: [text]
+    at: i64
+
+    me line_of(id: text) -> i64:
+        for i in self.at..self.lines.len():
+            val body = self.lines[i].trim()
+            if not body.starts_with("- "): continue
+            val head = part(body, 2, body.len()).replace("\"", "").replace("\{", "").replace(" ", "")
+            if head == "id:{id}" or head.starts_with("id:{id},") or head.starts_with("id:{id}#"):
+                self.at = i + 1
+                return i + 1
+        self.at + 1
+
+fn keys_of(v: SdnValue) -> [text]:
+    if val Some(d) = v.as_dict(): return d.keys()
+    []
+
+fn text_of(v: SdnValue, key: text) -> text:
+    if val Some(found) = v.get(key): return found.as_str() ?? ""
+    ""
+
+fn is_annotation(key: text) -> bool: key.starts_with("x_")
+
+fn expression_of(v: SdnValue, line: i64) -> Result<Expr, text>:
+    var source = ""
+    match v:
+        case SdnValue.Int(i): source = "{i}"
+        case SdnValue.Float(f): source = "{f}"
+        case SdnValue.String(s): source = s
+        case _: return Err("expected a number or an expression, got {v.type_name()}")
+    val out = read_expression(source, line, NATIVE_UNITS)
+    if out.is_err(): return Err("{out.unwrap_err().message} in \"{source}\"")
+    Ok(out.unwrap())
+
+fn list_of(v: SdnValue, line: i64) -> Result<[Expr], text>:
+    var out: [Expr] = []
+    if val Some(items) = v.as_array():
+        for item in items: out.push(expression_of(item, line)?)
+        return Ok(out)
+    Err("expected a list, got {v.type_name()}")
+
+fn argument(op: text, key: text, v: SdnValue, line: i64) -> Result<[Arg], text>:
+    if (key == "in" and op == "param") or (key == "limit" and op == "revolute"):
+        val ends = list_of(v, line)?
+        if ends.len() != 2: return Err("{key} needs two ends")
+        return Ok([expr_arg("low", [ends[0]]), expr_arg("high", [ends[1]])])
+    if key == "set" and op == "use":
+        if not v.is_dict(): return Err("set needs named arguments, got {v.type_name()}")
+        var sets: [Arg] = []
+        for name in keys_of(v): sets.push(expr_arg("set.{name}", [expression_of(v.get(name).unwrap(), line)?]))
+        return Ok(sets)
+    var kind = ""
+    for r in rules_for(op):
+        if r.key == key:
+            kind = r.kind
+    if key == "low" or key == "high" or kind == "": return Err("{op} does not support {key}")
+    if kind == "expr": return Ok([expr_arg(key, [expression_of(v, line)?])])
+    if kind == "pair" or kind == "triple": return Ok([expr_arg(key, list_of(v, line)?)])
+    if val Some(b) = v.as_bool():
+        if key == "same_way": return Ok([word_arg(key, if b: "true" else: "false")])
+    if val Some(s) = v.as_str():
+        if kind == "word" and s != "" and not is_selector(s): return Err("{key} is not a name: {s}")
+        return Ok([word_arg(key, s)])
+    Err("{key} needs text, got {v.type_name()}")
+
+fn is_selector(raw: text) -> bool:
+    for piece in raw.split("."):
+        if not is_name(piece): return false
+    true
+
+fn arguments(op: text, v: SdnValue, line: i64) -> Result<[Arg], text>:
+    if op == "let": return Ok([expr_arg("value", [expression_of(v, line)?])])
+    if not v.is_dict(): return Err("{op} needs named arguments, got {v.type_name()}")
+    var out: [Arg] = []
+    for key in keys_of(v):
+        if key == "shapes" and op == "sketch": continue
+        if key == "on" and op == "sketch":
+            out = out + plane_args(text_of(v, "on"), line)?
+        else:
+            out = out + argument(op, key, v.get(key).unwrap(), line)?
+    checked_args(op, out)
+
+# "xy" or "xy(6)".
+fn plane_args(source: text, line: i64) -> Result<[Arg], text>:
+    val words = tokenize(source, line)
+    if words.is_err(): return Err("on: {words.unwrap_err().message}")
+    val cursor = Cursor.over(words.unwrap(), NATIVE_UNITS)
+    val name = cursor.name()
+    if name.is_err(): return Err("on: {name.unwrap_err().message}")
+    var out = [word_arg("on", name.unwrap())]
+    if cursor.take("("):
+        val offset = cursor.expression()
+        if offset.is_err(): return Err("on: {offset.unwrap_err().message}")
+        out.push(expr_arg("offset", [offset.unwrap()]))
+        if not cursor.take(")"): return Err("on: expected ) in {source}")
+    if not is_kind(cursor.now(), TokenKind.End): return Err("on: expected a plane like xy or xy(6), got {source}")
+    Ok(out)
+
+struct Named:
+    id: text
+    op: text
+    body: SdnValue
+    ignored: [text]
+
+# A list item is its ID, exactly one operation, and x_ annotations.
+fn named_item(v: SdnValue) -> Result<Named, text>:
+    val id = text_of(v, "id")
+    if not is_name(id): return Err("each step needs an id made of letters, digits and _")
+    var ops: [text] = []
+    var ignored: [text] = []
+    for key in keys_of(v):
+        if key == "id": continue
+        if is_annotation(key): ignored.push(key)
+        else: ops.push(key)
+    if ops.len() != 1:
+        val listed = ops.join(", ")
+        return Err("step {id} needs exactly one operation, got: {listed}")
+    Ok(Named(id: id, op: ops[0], body: v.get(ops[0]).unwrap(), ignored: ignored))
+
+fn read_shapes(v: SdnValue, index: LineIndex) -> Result<[ShapeStep], text>:
+    var out: [ShapeStep] = []
+    if val Some(items) = (v.get("shapes") ?? SdnValue.Null).as_array():
+        for item in items:
+            val named = named_item(item)?
+            val line = index.line_of(named.id)
+            if rules_for(named.op).len() == 0 or (named.op != "rect" and named.op != "circle"): return Err("shape {named.op} is not supported")
+            out.push(ShapeStep(id: named.id, op: named.op, args: arguments(named.op, named.body, line)?, line: line))
+        return Ok(out)
+    Err("a sketch needs a list of shapes")
+
+fn opaque(named: Named, op: text, line: i64) -> Step:
+    Step(id: named.id, op: "opaque", args: [], shapes: [], line: line, source: "{op} {value_text(named.body)}")
+
+# Text of a value for keeping and comparing opaque steps.
+fn value_text(v: SdnValue) -> text:
+    match v:
+        case SdnValue.Null: "null"
+        case SdnValue.Bool(b): "{b}"
+        case SdnValue.Int(i): "{i}"
+        case SdnValue.Float(f): "{f}"
+        case SdnValue.String(s): "\"{s}\""
+        case SdnValue.Array(items):
+            var out: [text] = []
+            for item in items: out.push(value_text(item))
+            val joined = out.join(", ")
+            "[{joined}]"
+        case SdnValue.Dict(d):
+            var out: [text] = []
+            for key in d.keys(): out.push(key + ": " + value_text(d[key]))
+            "(" + out.join(", ") + ")"
+        case SdnValue.Table(_, _): "table"
+
+pub fn read_sdn(source: text) -> Result<Design, Diagnostic>:
+    val parsed = sdn_parse_strict_v1(source, sdn_strict_limits_v1())
+    if parsed.is_err():
+        val e = parsed.unwrap_err()
+        return Err(failure("PD-SYNTAX", e.message, e.line, e.column, ""))
+    val root = parsed.unwrap().value
+    if text_of(root, "format") != NATIVE_FORMAT: return Err(failure("PD-FORMAT", "not a Partdown document: format: \"partdown\" is missing", 1, 1, ""))
+    val version = (root.get("version") ?? SdnValue.Null).as_i64() ?? 0
+    if version != NATIVE_VERSION: return Err(failure("PD-VERSION", "document version {version} is not supported; this program reads version {NATIVE_VERSION}", 1, 1, ""))
+    val units = root.get("units") ?? SdnValue.Null
+    val unit = unit_from_name(text_of(units, "length"))
+    if unit.is_none() or text_of(units, "angle") != "deg" or keys_of(units).len() != 2: return Err(failure("PD-UNITS", "units needs length (mm, cm, m, in or ft) and angle (deg)", 1, 1, ""))
+    var notes: [Diagnostic] = []
+    var kinds: [text] = []
+    for key in keys_of(root):
+        if key == "part" or key == "assembly": kinds.push(key)
+        elif is_annotation(key): notes.push(notice("PD-ANNOTATION", "{key} has no meaning here", 1, ""))
+        elif key != "format" and key != "version" and key != "units": return Err(failure("PD-FIELD", "unknown field {key}", 1, 1, ""))
+    if kinds.len() != 1: return Err(failure("PD-KIND", "a document holds exactly one part or assembly", 1, 1, ""))
+    val kind = kinds[0]
+    val body = root.get(kind).unwrap()
+    for key in keys_of(body):
+        if is_annotation(key): notes.push(notice("PD-ANNOTATION", "{key} has no meaning here", 1, ""))
+        elif key != "name" and key != "steps" and not (key == "material" and kind == "part"): return Err(failure("PD-FIELD", "unknown field {kind}.{key}", 1, 1, ""))
+    val name = text_of(body, "name")
+    if name == "": return Err(failure("PD-FIELD", "{kind}.name is missing", 1, 1, ""))
+    val index = LineIndex(lines: source.replace("\r", "").split("\n"), at: 0)
+    var steps: [Step] = []
+    val items = (body.get("steps") ?? SdnValue.Null).as_array()
+    if items.is_none(): return Err(failure("PD-FIELD", "{kind}.steps needs a list", 1, 1, ""))
+    if items.unwrap().len() > STEP_LIMIT: return Err(failure("PD-LIMIT", "more than {STEP_LIMIT} steps", 1, 1, ""))
+    for item in items.unwrap():
+        val named_or = named_item(item)
+        if named_or.is_err(): return Err(failure("PD-STEP", named_or.unwrap_err(), index.at + 1, 1, ""))
+        val named = named_or.unwrap()
+        val line = index.line_of(named.id)
+        for key in named.ignored: notes.push(notice("PD-ANNOTATION", "{key} has no meaning here", line, named.id))
+        var op = named.op
+        var content = named.body
+        # joint: {fixed: {...}} names its type one level down.
+        if op == "joint" and keys_of(content).len() == 1:
+            op = keys_of(content)[0]
+            content = content.get(op).unwrap()
+        if not step_allowed(kind, op) or (named.op != "joint" and (op == "fixed" or op == "revolute")):
+            notes.push(failure("PD-UNSUPPORTED", "{op} is not supported in {kind}", line, 1, named.id))
+            steps.push(opaque(named, op, line))
+            continue
+        val args = arguments(op, content, line)
+        if args.is_err():
+            val why = args.unwrap_err()
+            notes.push(failure(if why.contains("does not support"): "PD-UNSUPPORTED" else: "PD-ARGUMENT", why, line, 1, named.id))
+            steps.push(opaque(named, op, line))
+            continue
+        var shapes: [ShapeStep] = []
+        if op == "sketch":
+            val found = read_shapes(content, index)
+            if found.is_err():
+                notes.push(failure("PD-SHAPE", found.unwrap_err(), line, 1, named.id))
+                steps.push(opaque(named, op, line))
+                continue
+            shapes = found.unwrap()
+        steps.push(Step(id: named.id, op: op, args: args.unwrap(), shapes: shapes, line: line, source: ""))
+    Ok(Design(format: NATIVE_FORMAT, kind: kind, name: name, material: text_of(body, "material"), unit: unit.unwrap(), steps: steps, notes: notes))

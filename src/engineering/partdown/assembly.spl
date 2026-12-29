@@ -1,0 +1,307 @@
+# Places the parts of an assembly with fixed and revolute joints.
+#
+# Joints are taken in order. The parent must already be placed, the first one
+# to `world` or to a frame of the assembly; the child must not be. That gives
+# one tree and no loops. A joint puts the child frame on the parent frame:
+# with same_way both Z axes agree, without it they face each other and X still
+# agrees. A revolute joint then turns the child about the parent Z.
+
+use std.common.math.special.{sin_f64, cos_f64}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use std.common.text_bytes.{bytes_to_text}
+use engineering.core.units.{LengthUnit, ExactAngle}
+use engineering.core.geom.{radians, normalize_angle}
+use engineering.partdown.quantity.{Quantity, as_angle}
+use engineering.partdown.expression.{NATIVE_UNITS, read_expression, evaluate}
+use engineering.partdown.graph.{Design, Step, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors, is_error, source_revision}
+use engineering.partdown.read_sdn.{read_sdn}
+use engineering.partdown.read_source.{read_source}
+use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, Frame3, NamedFrame, Binder, begin, bind_value, bind_part, finished_solid, world_frame}
+
+# Columns are the images of the axes; `at` is in millimetres.
+struct Pose:
+    x: [f64]
+    y: [f64]
+    z: [f64]
+    at: [f64]
+
+# One distinct part: repeated uses with the same file and values share it.
+struct Component:
+    key: text
+    file: text
+    model: PartModel
+    solid: Solid
+    revision: text
+
+struct Occurrence:
+    id: text
+    component: i64
+    placed: bool
+    pose: Pose
+    # Joints between this part and the anchor, and the axis it was put on by.
+    depth: i64
+    axis: [f64]
+
+struct JointState:
+    id: text
+    kind: text
+    parent: text
+    child: text
+    angle: ExactAngle
+    has_limit: bool
+    low: ExactAngle
+    high: ExactAngle
+
+struct AssemblyModel:
+    name: text
+    unit: LengthUnit
+    params: [ParamValue]
+    components: [Component]
+    occurrences: [Occurrence]
+    joints: [JointState]
+    diagnostics: [Diagnostic]
+
+val PART_BYTES_LIMIT = 1048576
+val OCCURRENCE_LIMIT = 128
+
+pub fn identity_pose() -> Pose: Pose(x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0], at: [0.0, 0.0, 0.0])
+
+pub fn turn_vector(p: Pose, v: [f64]) -> [f64]:
+    [p.x[0] * v[0] + p.y[0] * v[1] + p.z[0] * v[2], p.x[1] * v[0] + p.y[1] * v[1] + p.z[1] * v[2], p.x[2] * v[0] + p.y[2] * v[1] + p.z[2] * v[2]]
+
+pub fn move_point(p: Pose, v: [f64]) -> [f64]:
+    val t = turn_vector(p, v)
+    [t[0] + p.at[0], t[1] + p.at[1], t[2] + p.at[2]]
+
+fn compose(a: Pose, b: Pose) -> Pose:
+    Pose(x: turn_vector(a, b.x), y: turn_vector(a, b.y), z: turn_vector(a, b.z), at: move_point(a, b.at))
+
+fn inverse(p: Pose) -> Pose:
+    val back = Pose(x: [p.x[0], p.y[0], p.z[0]], y: [p.x[1], p.y[1], p.z[1]], z: [p.x[2], p.y[2], p.z[2]], at: [0.0, 0.0, 0.0])
+    val t = turn_vector(back, p.at)
+    Pose(x: back.x, y: back.y, z: back.z, at: [0.0 - t[0], 0.0 - t[1], 0.0 - t[2]])
+
+fn frame_pose(f: Frame3) -> Pose: Pose(x: f.x, y: f.y, z: f.z, at: f.origin)
+
+# Exact for quarter turns.
+fn turn_about_z(angle: ExactAngle) -> Pose:
+    val a = normalize_angle(angle).udeg
+    var c = cos_f64(radians(angle))
+    var s = sin_f64(radians(angle))
+    if a % 90000000 == 0:
+        c = if a == 0: 1.0 elif a == 180000000: -1.0 else: 0.0
+        s = if a == 90000000: 1.0 elif a == 270000000: -1.0 else: 0.0
+    Pose(x: [c, s, 0.0], y: [0.0 - s, c, 0.0], z: [0.0, 0.0, 1.0], at: [0.0, 0.0, 0.0])
+
+# X agrees, Y and Z are turned round.
+fn facing() -> Pose: Pose(x: [1.0, 0.0, 0.0], y: [0.0, -1.0, 0.0], z: [0.0, 0.0, -1.0], at: [0.0, 0.0, 0.0])
+
+# Either format, told apart by content.
+pub fn read_design(source: text) -> Result<Design, Diagnostic>:
+    for raw in source.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("//"): continue
+        if line.starts_with("partdown "): return read_source(source)
+        break
+    read_sdn(source)
+
+# A part file must stand inside the folder of the assembly. Links are refused
+# at every step of the path when the file is opened, not by looking first.
+pub fn read_inside(root: text, path: text) -> Result<text, text>:
+    if path == "" or path.starts_with("/") or path.contains("\\") or path.contains(":"): return Err("{path} is not a relative path with forward slashes")
+    for piece in path.split("/"):
+        if piece == ".." or piece == "." or piece == "": return Err("{path} leaves the folder of the assembly")
+    match file_read_under_root_bytes(root, path, PART_BYTES_LIMIT):
+        case Ok(bytes):
+            if bytes.len() == 0: Err("{path} is missing or empty")
+            else: Ok(bytes_to_text(bytes))
+        case Err(why): if why == "under-root-link": Err("{path} goes through a link") else: Err("cannot read {path}, or it is larger than 1 MiB")
+
+fn find_component(list: [Component], key: text) -> i64:
+    for i in 0..list.len():
+        if list[i].key == key: return i
+    -1
+
+fn find_occurrence(list: [Occurrence], id: text) -> i64:
+    for i in 0..list.len():
+        if list[i].id == id: return i
+    -1
+
+fn override_text(q: Quantity) -> text: "{q.num}/{q.den}:{q.length}:{q.angle}:{q.bare}"
+
+fn load_component(b: Binder, step: Step, root: text, own_path: text, nearest: bool) -> Component?:
+    val path = arg_word(step.args, "part")
+    if path == own_path:
+        b.report("PD-CYCLE", "{path} uses itself", step)
+        return None
+    var overrides: [Override] = []
+    for a in step.args:
+        if not a.key.starts_with("set."): continue
+        val q = b.value(a.exprs[0], step)
+        if q.is_none(): return None
+        overrides.push(Override(name: a.key.replace("set.", ""), value: override_text(q.unwrap()), exact: q))
+    val source = read_inside(root, path)
+    if source.is_err():
+        b.report("PD-IMPORT", source.unwrap_err(), step)
+        return None
+    val design = read_design(source.unwrap())
+    if design.is_err():
+        val e = design.unwrap_err()
+        b.report(e.id, "{path}:{e.line}: {e.message}", step)
+        return None
+    val part_design = design.unwrap()
+    if part_design.kind != "part":
+        b.report("PD-UNSUPPORTED", "{path} is an assembly; nested assemblies are not supported", step)
+        return None
+    val model = bind_part(part_design, overrides, nearest)
+    for d in model.diagnostics:
+        val message = "{path}:{d.line}: {d.message}"
+        if is_error(d): b.report(d.id, message, step)
+        else: b.diagnostics.push(notice(d.id, message, step.line, step.id))
+    val solid = finished_solid(model)
+    if solid.is_err():
+        if not has_errors(model.diagnostics): b.report("PD-GEOMETRY", "{path}: {solid.unwrap_err()}", step)
+        return None
+    var key = path
+    for o in overrides: key = key + ";{o.name}={o.value}"
+    Some(Component(key: key, file: path, model: model, solid: solid.unwrap(), revision: source_revision(source.unwrap())))
+
+# A pose for "world", a frame of the assembly, or "occurrence.frame".
+struct Endpoint:
+    occurrence: i64
+    pose: Pose
+
+fn endpoint(b: Binder, raw: text, step: Step, frames: [NamedFrame], occurrences: [Occurrence], components: [Component]) -> Endpoint?:
+    if raw == "world": return Some(Endpoint(occurrence: -1, pose: frame_pose(world_frame())))
+    val cut = raw.split(".")
+    if cut.len() == 1:
+        for f in frames:
+            if f.id == raw: return Some(Endpoint(occurrence: -1, pose: frame_pose(f.frame)))
+    elif cut.len() == 2:
+        val at = find_occurrence(occurrences, cut[0])
+        if at >= 0:
+            for f in components[occurrences[at].component].model.frames:
+                if f.id == cut[1]: return Some(Endpoint(occurrence: at, pose: frame_pose(f.frame)))
+            b.report("PD-REFERENCE", "{cut[0]} has no frame {cut[1]}", step)
+            return None
+    b.report("PD-REFERENCE", "there is no frame {raw} before this step", step)
+    None
+
+fn joint_angle(b: Binder, step: Step, key: text) -> ExactAngle?:
+    val exprs = arg_exprs(step.args, key)
+    if exprs.len() == 0: return None
+    val q = b.value(exprs[0], step)
+    if q.is_none(): return None
+    val got = as_angle(q.unwrap(), b.grid)
+    if got.is_ok(): return Some(got.unwrap())
+    b.report("PD-VALUE", got.unwrap_err(), step)
+    None
+
+# `at_overrides` sets the angle of a joint for one run, as "joint=degrees".
+fn read_joint(b: Binder, step: Step, poses: [Override]) -> JointState?:
+    var angle = ExactAngle(udeg: 0)
+    val before = b.diagnostics.len()
+    val low = joint_angle(b, step, "low")
+    val high = joint_angle(b, step, "high")
+    if val given = joint_angle(b, step, "at"):
+        angle = given
+    for p in poses:
+        if p.name != step.id: continue
+        val raw = as_angle_text(p.value, b)
+        if raw.is_err():
+            b.report("PD-OVERRIDE", "--pose {p.name}: {raw.unwrap_err()}", step)
+            return None
+        angle = raw.unwrap()
+    if b.diagnostics.len() > before: return None
+    var has_limit = false
+    var low_angle = ExactAngle(udeg: 0)
+    var high_angle = ExactAngle(udeg: 0)
+    if low.is_some() and high.is_some():
+        low_angle = low.unwrap()
+        high_angle = high.unwrap()
+        if low_angle.udeg > high_angle.udeg:
+            b.report("PD-RANGE", "the limit is empty", step)
+            return None
+        if angle.udeg < low_angle.udeg or angle.udeg > high_angle.udeg:
+            b.report("PD-POSE", "the angle of {step.id} is outside its limit", step)
+            return None
+        has_limit = true
+    Some(JointState(id: step.id, kind: step.op, parent: arg_word(step.args, "parent"), child: arg_word(step.args, "child"), angle: angle, has_limit: has_limit, low: low_angle, high: high_angle))
+
+fn as_angle_text(raw: text, b: Binder) -> Result<ExactAngle, text>:
+    val e = read_expression(raw, 0, NATIVE_UNITS)
+    if e.is_err(): return Err(e.unwrap_err().message)
+    as_angle(evaluate(e.unwrap(), [], b.grid.unit)?, b.grid)
+
+pub fn bind_assembly(design: Design, root: text, own_path: text, overrides: [Override], poses: [Override], nearest: bool) -> AssemblyModel:
+    val b = begin(design, overrides, nearest)
+    var params: [ParamValue] = []
+    var components: [Component] = []
+    var occurrences: [Occurrence] = []
+    var joints: [JointState] = []
+    var frames: [NamedFrame] = []
+    for p in poses:
+        var known = false
+        for s in design.steps:
+            if s.id == p.name and s.op == "revolute":
+                known = true
+        if not known: b.diagnostics.push(failure("PD-OVERRIDE", "--pose {p.name}: there is no such revolute joint", 0, 1, p.name))
+    for step in design.steps:
+        if not b.declare(step.id, step) or step.op == "opaque": continue
+        if step.op == "param":
+            if val p = b.param(step, overrides): params.push(p)
+        elif step.op == "let": bind_value(b, step)
+        elif step.op == "frame":
+            if val f = b.frame(step): frames.push(f)
+        elif step.op == "use":
+            if occurrences.len() >= OCCURRENCE_LIMIT:
+                b.report("PD-LIMIT", "more than {OCCURRENCE_LIMIT} parts", step)
+                continue
+            if val c = load_component(b, step, root, own_path, nearest):
+                var at = find_component(components, c.key)
+                if at < 0:
+                    at = components.len()
+                    components.push(c)
+                occurrences.push(Occurrence(id: step.id, component: at, placed: false, pose: identity_pose(), depth: 0, axis: [0.0, 0.0, 1.0]))
+        else:
+            val parent = endpoint(b, arg_word(step.args, "parent"), step, frames, occurrences, components)
+            val child = endpoint(b, arg_word(step.args, "child"), step, frames, occurrences, components)
+            val state = read_joint(b, step, poses)
+            if parent.is_none() or child.is_none() or state.is_none(): continue
+            val from_end = parent.unwrap()
+            val to_end = child.unwrap()
+            if to_end.occurrence < 0:
+                b.report("PD-JOINT", "the child of a joint must be a frame of a part", step)
+                continue
+            if from_end.occurrence >= 0 and not occurrences[from_end.occurrence].placed:
+                b.report("PD-JOINT", "{occurrences[from_end.occurrence].id} is not placed before this joint", step)
+                continue
+            if occurrences[to_end.occurrence].placed:
+                b.report("PD-OVERCONSTRAINED", "{occurrences[to_end.occurrence].id} is already placed by an earlier joint", step)
+                continue
+            var base = from_end.pose
+            var depth = 0
+            if from_end.occurrence >= 0:
+                base = compose(occurrences[from_end.occurrence].pose, from_end.pose)
+                depth = occurrences[from_end.occurrence].depth + 1
+            val joint = state.unwrap()
+            var on_parent = compose(base, turn_about_z(joint.angle))
+            if arg_word(step.args, "same_way") != "true":
+                on_parent = compose(on_parent, facing())
+            val old = occurrences[to_end.occurrence]
+            occurrences[to_end.occurrence] = Occurrence(id: old.id, component: old.component, placed: true, pose: compose(on_parent, inverse(to_end.pose)), depth: depth, axis: base.z)
+            joints.push(joint)
+    for o in occurrences:
+        if not o.placed: b.diagnostics.push(failure("PD-UNPLACED", "{o.id} has no joint to a placed part", 0, 1, o.id))
+    if occurrences.len() == 0 and not has_errors(b.diagnostics): b.diagnostics.push(failure("PD-GEOMETRY", "the assembly has no part", 1, 1, ""))
+    AssemblyModel(name: design.name, unit: design.unit, params: params, components: components, occurrences: occurrences, joints: joints, diagnostics: b.diagnostics)
+
+# Moves every part along the axis of its joint, further for each joint
+# between it and the anchor. For viewing only.
+pub fn exploded(list: [Occurrence], step_mm: f64) -> [Occurrence]:
+    var out: [Occurrence] = []
+    for o in list:
+        val far = step_mm * (o.depth as f64)
+        val at = [o.pose.at[0] + o.axis[0] * far, o.pose.at[1] + o.axis[1] * far, o.pose.at[2] + o.axis[2] * far]
+        out.push(Occurrence(id: o.id, component: o.component, placed: o.placed, pose: Pose(x: o.pose.x, y: o.pose.y, z: o.pose.z, at: at), depth: o.depth, axis: o.axis))
+    out

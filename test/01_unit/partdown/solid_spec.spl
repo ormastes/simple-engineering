@@ -1,0 +1,130 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/mesh.spl 0%
+# @cover src/engineering/partdown/step_file.spl 0%
+# @cover src/engineering/partdown/export_mesh.spl 0%
+# @cover src/engineering/partdown/drawing.spl 0%
+use std.spec
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.partdown.assembly.{Pose, read_design}
+use engineering.partdown.model.{PartModel, Solid, bind_part, finished_solid, solid_volume, solid_box}
+use engineering.partdown.mesh.{Mesh, solid_mesh, mesh_volume, triangle_count}
+use engineering.partdown.export_mesh.{MeshSet, Placed3, single_mesh, write_stl, write_glb, write_scene}
+use engineering.partdown.step_file.{part_step}
+use engineering.partdown.drawing.{View, make_drawing, drawing_svg, drawing_dxf}
+use engineering.partdown.commands.{run_partdown}
+
+fn model_of(name: text) -> PartModel:
+    bind_part(read_design(file_read_text("test/fixtures/partdown/{name}")).unwrap(), [], false)
+
+fn solid_of(name: text) -> Solid: finished_solid(model_of(name)).unwrap()
+
+# Every edge must be walked once in each direction.
+fn open_edges(m: Mesh) -> i64:
+    var edges: Dict<text, i64> = {}
+    for f in m.faces:
+        var i = 0
+        while i < f.corners.len():
+            for k in 0..3:
+                val a = f.corners[i + k]
+                val b = f.corners[i + (k + 1) % 3]
+                val key = if a < b: "{a}-{b}" else: "{b}-{a}"
+                val step = if a < b: 1 else: -1
+                val old = if edges.contains_key(key): edges[key] else: 0
+                edges[key] = old + step
+            i = i + 3
+    var open = 0
+    for key in edges.keys():
+        if edges[key] != 0: open = open + 1
+    open
+
+fn near(a: f64, b: f64, slack: f64) -> bool: a - b < slack and b - a < slack
+
+fn count_of(source: text, piece: text) -> i64: source.split(piece).len() - 1
+
+describe "a body":
+    it "stands on its plane with its normal":
+        # XZ looks along -Y, and the offset follows the normal
+        val inch = solid_box(solid_of("inch_block.partdown.sdn"))
+        expect(inch.low_y).to_equal(-25400000)
+        expect(inch.high_y).to_equal(-12700000)
+        expect(inch.high_z).to_equal(12700000)
+        val boss = solid_box(solid_of("round_boss.partdown.sdn"))
+        expect(boss.low_x).to_equal(-3000000)
+        expect(boss.high_x).to_equal(3000000)
+        expect(boss.high_y).to_equal(25000000)
+        expect(boss.low_z).to_equal(-18000000)
+
+    it "has the volume of its drawing":
+        expect(near(solid_volume(solid_of("gauge.part")), 11378.628330588, 0.000001)).to_equal(true)
+        expect(near(solid_volume(solid_of("round_boss.partdown.sdn")), 6950.773746067, 0.000001)).to_equal(true)
+
+    it "gives a closed mesh that nears the true volume":
+        for name in ["gauge.part", "inch_block.partdown.sdn", "round_boss.partdown.sdn"]:
+            val s = solid_of(name)
+            val coarse = solid_mesh(s, 0.5).unwrap()
+            val fine = solid_mesh(s, 0.001).unwrap()
+            expect(open_edges(coarse)).to_equal(0)
+            expect(open_edges(fine)).to_equal(0)
+            expect(triangle_count(fine)).to_be_greater_than(triangle_count(coarse))
+            expect(fine.deviation <= 0.001).to_equal(true)
+            expect(near(mesh_volume(fine), solid_volume(s), solid_volume(s) / 1000.0)).to_equal(true)
+            expect(near(mesh_volume(coarse), mesh_volume(fine), solid_volume(s) / 1000000.0)).to_equal(false)
+
+    it "names faces after their features":
+        val m = solid_mesh(solid_of("gauge.part"), 0.05).unwrap()
+        var names: [text] = []
+        for f in m.faces: names.push(f.name)
+        expect(names.join(" ")).to_equal("blank.top blank.bottom blank.side0 blank.side1 blank.side2 blank.side3 bore.wall")
+
+describe "written bodies":
+    it "are exact in STEP":
+        val out = part_step("Gauge plate", solid_of("gauge.part"))
+        expect(out).to_start_with("ISO-10303-21;\n")
+        expect(out).to_contain("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF")
+        expect(out).to_contain("SI_UNIT(.MILLI.,.METRE.)")
+        expect(count_of(out, "=ADVANCED_FACE(")).to_equal(7)
+        expect(count_of(out, "=CYLINDRICAL_SURFACE(")).to_equal(1)
+        expect(count_of(out, "=MANIFOLD_SOLID_BREP(")).to_equal(1)
+        expect(out).to_contain("CARTESIAN_POINT('',(16.,-7.,0.))")
+        expect(part_step("Gauge plate", solid_of("gauge.part"))).to_equal(out)
+
+    it "keep names outside ASCII in STEP":
+        expect(part_step("Bride Ø40", solid_of("round_boss.partdown.sdn"))).to_contain("'Bride \\X2\\00D8\\X0\\40'")
+
+    it "state their unit in STL and are Y up in a scene":
+        val set = single_mesh("Gauge plate", solid_mesh(solid_of("gauge.part"), 0.05).unwrap())
+        expect(write_stl(set)).to_start_with("solid partdown unit=mm\n")
+        val scene = write_scene(set)
+        expect(count_of(scene, "shape: \"mesh\"")).to_equal(7)
+        expect(scene).to_contain("target: [0, 2.5, 0]")
+        # the corner (32, -18, 5) of the part
+        expect(scene).to_contain("[32, 5, 18]")
+
+    it "formats large coordinates in GLB without overflowing":
+        val doc = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Huge\"\n  steps:\n    - id: s\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: r\n            rect: \{width: 30000000, height: 1000, center: [0, 0]\}\n    - id: b\n      extrude: \{profile: \"s\", height: 1000\}\n"
+        val m = solid_mesh(finished_solid(bind_part(read_design(doc).unwrap(), [], false)).unwrap(), 0.05).unwrap()
+        val pose = Pose(x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0], at: [15000000.0, 0.0, 0.0])
+        val glb = write_glb(MeshSet(name: "Huge", names: ["Huge"], meshes: [m], placed: [Placed3(id: "h", mesh: 0, pose: pose)]))
+        val json_len = (glb[12] as i64) + (glb[13] as i64) * 256 + (glb[14] as i64) * 65536 + (glb[15] as i64) * 16777216
+        var json_bytes: [u8] = []
+        for i in 20..(20 + json_len): json_bytes.push(glb[i])
+        val json = bytes_to_text(json_bytes)
+        expect(json).to_contain("\"min\":[-15000000,-500,0]")
+        expect(json).to_contain("\"max\":[15000000,500,1000]")
+        expect(json).to_contain(",15000000,0,0,1]")
+
+describe "drawings of a body":
+    it "show the sketch with true circles":
+        val m = model_of("gauge.part")
+        val d = make_drawing(m, View.Sketch("")).unwrap()
+        val svg = drawing_svg(m, d)
+        expect(svg).to_contain("<circle cx=\"16\" cy=\"7\" r=\"3\"/>")
+        expect(svg).to_contain("data-feature=\"bore\"")
+        expect(svg).to_contain(">64</text>")
+        val dxf = drawing_dxf(m, d).unwrap()
+        expect(count_of(dxf, "\nCIRCLE\n")).to_equal(1)
+        expect(make_drawing(m, View.Sketch("other")).is_err()).to_equal(true)
+
+    it "ignore a word that is not a view":
+        expect(run_partdown(["preview", "test/fixtures/partdown/gauge.part", "--view", "inside", "--out", "build/never.svg"]).code).to_equal(1)

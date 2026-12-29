@@ -1,0 +1,512 @@
+# `partdown` on the command line.
+#
+# Exit code 0: done. 1: the design or the request was refused, with a reason.
+# 2: the command line was not understood. Outputs are prepared in memory and
+# written only when all of them are ready.
+
+use std.common.json.serializer.{json_escape_string}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded, file_rename, file_delete}
+use std.nogc_sync_mut.sffi.io.{file_write_bytes}
+use std.nogc_sync_mut.rt_path_prims.{file_read_bytes}
+use engineering.core.slices.{part}
+use engineering.core.storage.{replace_file}
+use engineering.core.units.{ExactLength, unit_name, length_mm, format_decimal, parse_length, LengthUnit}
+use engineering.core.geom.{round_nm}
+use engineering.mech.section.{SectionPlane}
+use engineering.partdown.quantity.{quantity_text}
+use engineering.partdown.graph.{Design, Diagnostic, Step, Arg, is_error, has_errors, graph_digest, source_revision, arg_word, failure}
+use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, finished_solid, solid_volume, solid_box, geometry_digest}
+use engineering.partdown.assembly.{AssemblyModel, bind_assembly, read_design, read_inside, exploded}
+use engineering.partdown.mesh.{Mesh, solid_mesh, triangle_count}
+use engineering.partdown.export_mesh.{MeshSet, Placed3, single_mesh, write_stl, write_3mf, write_glb, write_scene}
+use engineering.partdown.step_file.{part_step, assembly_step}
+use engineering.partdown.drawing.{View, make_drawing, drawing_svg, drawing_dxf}
+use engineering.partdown.write.{conversion_losses, write_sdn, write_source}
+use engineering.partdown.edit.{EditSession}
+
+struct Outcome:
+    code: i64
+    output: text
+
+struct Options:
+    words: [text]
+    json: bool
+    replace: bool
+    nearest: bool
+    outs: [text]
+    sets: [Override]
+    poses: [Override]
+    view: text
+    at: text
+    tolerance: f64
+    explode: f64
+    expect_revision: text
+
+struct Artifact:
+    path: text
+    data: [u8]
+
+val SOURCE_LIMIT = 1048576
+val VALUE_FLAGS = ["--out", "--set", "--pose", "--view", "--at", "--tolerance", "--explode", "--quantize", "--expect"]
+
+val USAGE_LINES = [
+    "usage: partdown <command> <file> [options]",
+    "  check <file>            read, bind and check the design",
+    "  inspect <file>          list parameters, bodies, parts, joints and digests",
+    "  preview <file> --out <file.svg|file.dxf> [--view sketch[:name]|views|section-x|section-y] [--at <mm>]",
+    "  build <file> --out <file.step|file.stl|file.3mf|file.glb|file.scene.sdn> [--out ...] [--tolerance <mm>] [--explode <mm>]",
+    "  convert <file> --out <file.partdown.sdn|file.part|file.asm> [--replace]",
+    "  edit <file> set <name> <value> | edit <file> rename <old> <new>   [--expect <revision>]",
+    "options: --set name=value, --pose joint=degrees, --quantize nearest-nm, --json"
+]
+
+fn usage() -> text: USAGE_LINES.join("\n")
+
+fn refuse_outcome(message: text) -> Outcome: Outcome(code: 1, output: "error: {message}")
+
+fn pair(raw: text, flag: text) -> Result<Override, text>:
+    val at = raw.index_of("=") ?? -1
+    if at <= 0 or at == raw.len() - 1: return Err("{flag} needs name=value, got {raw}")
+    Ok(Override(name: part(raw, 0, at), value: part(raw, at + 1, raw.len()), exact: None))
+
+# Millimetres within the exact range.
+fn millimetres(raw: text, flag: text) -> Result<f64, text>:
+    match parse_length(raw, LengthUnit.Millimetre):
+        case Ok(l): if l.nm > 0: Ok(length_mm(l)) else: Err("{flag} must be greater than zero")
+        case Err(_): Err("{flag} needs a length in millimetres, got {raw}")
+
+fn read_options(args: [text]) -> Result<Options, text>:
+    var o = Options(words: [], json: false, replace: false, nearest: false, outs: [], sets: [], poses: [], view: "sketch", at: "0", tolerance: 0.05, explode: 0.0, expect_revision: "")
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        i = i + 1
+        if a == "--json":
+            o.json = true
+            continue
+        if a == "--replace":
+            o.replace = true
+            continue
+        if not a.starts_with("--"):
+            o.words.push(a)
+            continue
+        if not VALUE_FLAGS.contains(a): return Err("unknown option {a}")
+        if i >= args.len(): return Err("{a} needs a value")
+        val v = args[i]
+        i = i + 1
+        if a == "--out": o.outs.push(v)
+        elif a == "--set": o.sets.push(pair(v, a)?)
+        elif a == "--pose": o.poses.push(pair(v, a)?)
+        elif a == "--view":
+            o.view = v
+        elif a == "--at":
+            o.at = v
+        elif a == "--tolerance":
+            o.tolerance = millimetres(v, a)?
+        elif a == "--explode":
+            o.explode = millimetres(v, a)?
+        elif a == "--expect":
+            o.expect_revision = v
+        elif v == "nearest-nm":
+            o.nearest = true
+        else: return Err("--quantize knows only nearest-nm")
+    Ok(o)
+
+fn folder_of(path: text) -> text:
+    val at = path.replace("\\", "/").last_index_of("/") ?? -1
+    if at < 0: "." elif at == 0: "/" else: part(path, 0, at)
+
+fn file_of(path: text) -> text:
+    val at = path.replace("\\", "/").last_index_of("/") ?? -1
+    part(path, at + 1, path.len())
+
+# ---- a bound design ----
+
+enum Bound:
+    OnePart(model: PartModel)
+    Parts(model: AssemblyModel)
+
+struct Loaded:
+    path: text
+    source: text
+    design: Design
+    bound: Bound
+    diagnostics: [Diagnostic]
+
+fn load(path: text, o: Options) -> Result<Loaded, Diagnostic>:
+    val got = file_read_regular_no_follow_bounded(path, SOURCE_LIMIT)
+    if got.is_err(): return Err(failure("PD-READ", "cannot read {path}, or it is larger than 1 MiB", 0, 1, ""))
+    val source = got.unwrap()
+    val design = read_design(source)?
+    if design.kind == "part":
+        val m = bind_part(design, o.sets, o.nearest)
+        var all = m.diagnostics
+        if o.poses.len() > 0: all.push(failure("PD-OVERRIDE", "--pose needs an assembly", 0, 1, ""))
+        return Ok(Loaded(path: path, source: source, design: design, bound: Bound.OnePart(m), diagnostics: all))
+    val m = bind_assembly(design, folder_of(path), file_of(path), o.sets, o.poses, o.nearest)
+    Ok(Loaded(path: path, source: source, design: design, bound: Bound.Parts(m), diagnostics: m.diagnostics))
+
+fn diagnostic_line(path: text, d: Diagnostic) -> text:
+    val kind = if is_error(d): "error" else: "warning"
+    val step = if d.step == "": "" else: " (step {d.step})"
+    "{path}:{d.line}:{d.column}: {kind} {d.id}: {d.message}{step}"
+
+fn js(raw: text) -> text: "\"" + json_escape_string(raw) + "\""
+
+fn diagnostic_json(d: Diagnostic) -> text:
+    val kind = if is_error(d): "error" else: "warning"
+    "\{\"id\":{js(d.id)},\"severity\":\"{kind}\",\"message\":{js(d.message)},\"line\":{d.line},\"column\":{d.column},\"step\":{js(d.step)}\}"
+
+fn json_list(items: [text]) -> text:
+    val joined = items.join(",")
+    "[{joined}]"
+
+# A file that cannot be read at all.
+fn unread(path: text, d: Diagnostic, o: Options) -> Outcome:
+    if o.json: return Outcome(code: 1, output: "\{\"ok\":false,\"file\":{js(path)},\"diagnostics\":[{diagnostic_json(d)}]\}")
+    Outcome(code: 1, output: diagnostic_line(path, d))
+
+fn mm3(v: f64) -> text:
+    if v >= -9000000000000000.0 and v <= 9000000000000000.0:
+        return format_decimal(round_nm(v * 1000.0), 1000, 3)
+    "{v}"
+fn report_mm(v: f64) -> text: format_decimal(round_nm(v * 1000000.0), 1000000, 6)
+fn triple(v: [f64]) -> text: "[{report_mm(v[0])},{report_mm(v[1])},{report_mm(v[2])}]"
+
+# Facts as "key: value" lines or JSON members, from one list.
+struct Fact:
+    key: text
+    value: text
+    json: text
+
+fn word_fact(key: text, value: text) -> Fact: Fact(key: key, value: value, json: js(value))
+
+fn solid_facts(prefix: text, s: Solid) -> [Fact]:
+    val b = solid_box(s)
+    val low = [length_mm(ExactLength(nm: b.low_x)), length_mm(ExactLength(nm: b.low_y)), length_mm(ExactLength(nm: b.low_z))]
+    val high = [length_mm(ExactLength(nm: b.high_x)), length_mm(ExactLength(nm: b.high_y)), length_mm(ExactLength(nm: b.high_z))]
+    [
+        Fact(key: "{prefix}volume_mm3", value: mm3(solid_volume(s)), json: mm3(solid_volume(s))),
+        Fact(key: "{prefix}box_mm", value: "{triple(low)} to {triple(high)}", json: "[{triple(low)},{triple(high)}]"),
+        Fact(key: "{prefix}holes", value: "{s.holes.len()}", json: "{s.holes.len()}"),
+        word_fact("{prefix}geometry", geometry_digest(s))
+    ]
+
+fn param_facts(params: [ParamValue], unit: LengthUnit) -> [Fact]:
+    var out: [Fact] = []
+    for p in params:
+        var span = ""
+        if p.low.is_some() and p.high.is_some():
+            span = " in {quantity_text(p.low.unwrap(), unit)}..{quantity_text(p.high.unwrap(), unit)}"
+        val name = if p.label == "": "" else: " \"{p.label}\""
+        out.push(word_fact("param {p.id}", "{p.type_name} {quantity_text(p.value, unit)}{span}{name}"))
+    out
+
+fn facts(l: Loaded, full: bool) -> [Fact]:
+    var out = [word_fact("name", l.design.name), word_fact("kind", l.design.kind), word_fact("format", l.design.format), word_fact("unit", unit_name(l.design.unit)), word_fact("revision", source_revision(l.source)), word_fact("graph", graph_digest(l.design))]
+    if l.design.material != "": out.push(word_fact("material", "{l.design.material} (a label; no density or strength is implied)"))
+    match l.bound:
+        case Bound.OnePart(m):
+            if full:
+                out = out + param_facts(m.params, m.unit)
+            if val s = finished_solid(m).ok():
+                out = out + solid_facts("", s)
+        case Bound.Parts(m):
+            if full:
+                out = out + param_facts(m.params, m.unit)
+            out.push(Fact(key: "parts", value: "{m.occurrences.len()}", json: "{m.occurrences.len()}"))
+            if has_errors(l.diagnostics): return out
+            var total = 0.0
+            for i in 0..m.components.len():
+                var count = 0
+                for item in m.occurrences:
+                    if item.component == i:
+                        count = count + 1
+                total = total + solid_volume(m.components[i].solid) * (count as f64)
+                out.push(word_fact("bom {i + 1}", "{count} x {m.components[i].model.name} ({m.components[i].file}, revision {m.components[i].revision})"))
+            out.push(Fact(key: "volume_mm3", value: mm3(total), json: mm3(total)))
+            if full:
+                for item in m.occurrences: out.push(word_fact("place {item.id}", "at {triple(item.pose.at)} x {triple(item.pose.x)} z {triple(item.pose.z)}"))
+                for j in m.joints:
+                    var limit = ""
+                    if j.has_limit:
+                        limit = " in {format_decimal(j.low.udeg, 1000000, 6)}..{format_decimal(j.high.udeg, 1000000, 6)}"
+                    val turn = if j.kind == "revolute": " at {format_decimal(j.angle.udeg, 1000000, 6)}{limit} deg" else: ""
+                    out.push(word_fact("joint {j.id}", "{j.kind} {j.parent} to {j.child}{turn}"))
+    out
+
+# A design without a body is readable but not complete.
+fn complete(l: Loaded) -> [Diagnostic]:
+    if has_errors(l.diagnostics): return l.diagnostics
+    match l.bound:
+        case Bound.OnePart(m): if m.solids.len() == 0: l.diagnostics + [failure("PD-GEOMETRY", "the part has no solid", 1, 1, "")] else: l.diagnostics
+        case Bound.Parts(_): l.diagnostics
+
+fn report(l: Loaded, o: Options, full: bool) -> Outcome:
+    val all = complete(l)
+    val ok = not has_errors(all)
+    val listed = facts(l, full)
+    val code = if ok: 0 else: 1
+    if o.json:
+        var members = ["\"ok\":{ok}", "\"file\":{js(l.path)}"]
+        for f in listed: members.push("{js(f.key)}:{f.json}")
+        members.push("\"diagnostics\":" + json_list(all.map(\d: diagnostic_json(d))))
+        return Outcome(code: code, output: "\{" + members.join(",") + "\}")
+    var out = all.map(\d: diagnostic_line(l.path, d))
+    for f in listed: out.push("{f.key}: {f.value}")
+    out.push(if ok: "ok" else: "refused: the design is incomplete")
+    Outcome(code: code, output: out.join("\n"))
+
+# ---- outputs ----
+
+# Links, letter case and other spellings of a path all end at the same bytes,
+# so the contents are compared and not the names.
+fn is_one_of(path: text, sources: [text]) -> bool:
+    if not file_exists(path): return false
+    match file_read_regular_no_follow_bounded(path, SOURCE_LIMIT):
+        case Ok(old): sources.contains(old)
+        case Err(_): false
+
+fn refuses_input(l: Loaded, path: text) -> bool:
+    var sources = [l.source]
+    match l.bound:
+        case Bound.OnePart(_): pass_do_nothing
+        case Bound.Parts(m):
+            for c in m.components:
+                if val s = read_inside(folder_of(l.path), c.file).ok():
+                    sources.push(s)
+    is_one_of(path, sources)
+
+# All files are complete beside their targets before the first is renamed.
+fn publish(list: [Artifact]) -> Result<Nil, text>:
+    var staged: [text] = []
+    for a in list:
+        val beside = "{a.path}.staged"
+        if not file_write_bytes(beside, a.data) or file_read_bytes(beside) != a.data:
+            file_delete(beside)
+            for s in staged: file_delete(s)
+            return Err("cannot write {a.path}")
+        staged.push(beside)
+    for a in list:
+        if not file_rename("{a.path}.staged", a.path): return Err("cannot replace {a.path}; its new content is in {a.path}.staged")
+    Ok(nil)
+
+fn text_bytes(raw: text) -> [u8]: raw.bytes()
+
+fn mesh_set(l: Loaded, o: Options) -> Result<MeshSet, text>:
+    match l.bound:
+        case Bound.OnePart(m):
+            if o.explode > 0.0: return Err("--explode needs an assembly")
+            Ok(single_mesh(m.name, solid_mesh(finished_solid(m)?, o.tolerance)?))
+        case Bound.Parts(m):
+            var meshes: [Mesh] = []
+            var names: [text] = []
+            for c in m.components:
+                meshes.push(solid_mesh(c.solid, o.tolerance)?)
+                names.push(c.model.name)
+            val list = if o.explode > 0.0: exploded(m.occurrences, o.explode) else: m.occurrences
+            Ok(MeshSet(name: m.name, names: names, meshes: meshes, placed: list.map(\p: Placed3(id: p.id, mesh: p.component, pose: p.pose))))
+
+fn build_command(l: Loaded, o: Options) -> Outcome:
+    if o.outs.len() == 0: return Outcome(code: 2, output: "build needs --out <file>\n{usage()}")
+    val all = complete(l)
+    var lines = all.map(\d: diagnostic_line(l.path, d))
+    if has_errors(all): return Outcome(code: 1, output: (lines + ["refused: nothing was written"]).join("\n"))
+    var made: [Artifact] = []
+    var set: MeshSet? = None
+    for path in o.outs:
+        val name = path.to_lower()
+        if refuses_input(l, path): return refuse_outcome("{path} is an input of this design")
+        for a in made:
+            if a.path == path: return refuse_outcome("{path} is named twice")
+        if name.ends_with(".step") or name.ends_with(".stp"):
+            if o.explode > 0.0: return refuse_outcome("--explode is for viewing; STEP holds the real positions")
+            val body = match l.bound:
+                case Bound.OnePart(m): part_step(m.name, m.solids[0])
+                case Bound.Parts(m): assembly_step(m.name, m.components, m.occurrences)
+            made.push(Artifact(path: path, data: text_bytes(body)))
+            lines.push("{path}: exact STEP AP242, mm")
+            continue
+        if not (name.ends_with(".stl") or name.ends_with(".3mf") or name.ends_with(".glb") or name.ends_with(".scene.sdn")): return refuse_outcome("no writer for {path}; use .step, .stl, .3mf, .glb or .scene.sdn")
+        if set.is_none():
+            val got = mesh_set(l, o)
+            if got.is_err(): return refuse_outcome(got.unwrap_err())
+            set = Some(got.unwrap())
+        val s = set.unwrap()
+        var data: [u8] = []
+        if name.ends_with(".stl"):
+            data = text_bytes(write_stl(s))
+        elif name.ends_with(".3mf"):
+            data = write_3mf(s)
+        elif name.ends_with(".glb"):
+            data = write_glb(s)
+        else:
+            data = text_bytes(write_scene(s))
+        made.push(Artifact(path: path, data: data))
+        var triangles = 0
+        var deviation = 0.0
+        for p in s.placed: triangles = triangles + triangle_count(s.meshes[p.mesh])
+        for m in s.meshes:
+            if m.deviation > deviation:
+                deviation = m.deviation
+        lines.push("{path}: mesh, {triangles} triangles, at most {report_mm(deviation)} mm off the round faces")
+    match publish(made):
+        case Ok(_): Outcome(code: 0, output: lines.join("\n"))
+        case Err(why): refuse_outcome(why)
+
+fn read_view(o: Options) -> Result<View, text>:
+    if o.view == "sketch": return Ok(View.Sketch(""))
+    if o.view.starts_with("sketch:"): return Ok(View.Sketch(o.view.replace("sketch:", "")))
+    if o.view == "views": return Ok(View.ThreeViews)
+    if o.view == "section-x" or o.view == "section-y":
+        val at = parse_length(o.at, LengthUnit.Millimetre)
+        if at.is_err(): return Err("--at needs a position in millimetres, got {o.at}")
+        return Ok(View.Section(if o.view == "section-x": SectionPlane.AtX(at.unwrap()) else: SectionPlane.AtY(at.unwrap())))
+    Err("unknown view {o.view}; use sketch, sketch:<name>, views, section-x or section-y")
+
+fn preview_command(l: Loaded, o: Options) -> Outcome:
+    if o.outs.len() != 1: return Outcome(code: 2, output: "preview needs one --out <file.svg|file.dxf>\n{usage()}")
+    val path = o.outs[0]
+    val view = read_view(o)
+    if view.is_err(): return refuse_outcome(view.unwrap_err())
+    if refuses_input(l, path): return refuse_outcome("{path} is an input of this design")
+    match l.bound:
+        case Bound.Parts(_): refuse_outcome("preview draws one part; build an assembly as .scene.sdn, .glb or .step")
+        case Bound.OnePart(m):
+            var lines = l.diagnostics.map(\d: diagnostic_line(l.path, d))
+            val incomplete = has_errors(l.diagnostics)
+            # A sketch may be looked at while the rest is unfinished. A body may not.
+            if incomplete and not o.view.starts_with("sketch"): return Outcome(code: 1, output: (lines + ["refused: nothing was written"]).join("\n"))
+            val d = make_drawing(m, view.unwrap())
+            if d.is_err(): return refuse_outcome(d.unwrap_err())
+            var body = ""
+            if path.to_lower().ends_with(".svg"):
+                body = drawing_svg(m, d.unwrap())
+            elif path.to_lower().ends_with(".dxf"):
+                val got = drawing_dxf(m, d.unwrap())
+                if got.is_err(): return refuse_outcome(got.unwrap_err())
+                body = got.unwrap()
+            else: return refuse_outcome("no drawing writer for {path}; use .svg or .dxf")
+            match publish([Artifact(path: path, data: text_bytes(body))]):
+                case Err(why): refuse_outcome(why)
+                case Ok(_):
+                    lines.push("{path}: {o.view}, scale {d.unwrap().scale.paper}:{d.unwrap().scale.model} on A3" + (if incomplete: "; the part itself is INCOMPLETE" else: ""))
+                    Outcome(code: 0, output: lines.join("\n"))
+
+# ---- conversion ----
+
+fn converted_name(path: text, to_source: bool, kind: text) -> text:
+    var base = path
+    for tail in [".partdown.sdn", ".part", ".asm"]:
+        if base.ends_with(tail):
+            base = part(base, 0, base.len() - tail.len())
+    if not to_source: return base + ".partdown.sdn"
+    if kind == "part": base + ".part" else: base + ".asm"
+
+fn converted(design: Design, to_source: bool) -> text:
+    if to_source: write_source(design) else: write_sdn(design)
+
+fn clean_path(p: text) -> text:
+    var out = p
+    while out.starts_with("./"): out = part(out, 2, out.len())
+    out
+
+# An assembly names its parts by file, so its parts are converted with it.
+fn convert_command(path: text, o: Options) -> Outcome:
+    if o.outs.len() != 1: return Outcome(code: 2, output: "convert needs one --out <file>\n{usage()}")
+    if o.sets.len() > 0 or o.poses.len() > 0: return refuse_outcome("convert keeps the source values; --set and --pose do not apply")
+    val target = o.outs[0]
+    val to_source = target.ends_with(".part") or target.ends_with(".asm")
+    if not to_source and not target.ends_with(".partdown.sdn"): return refuse_outcome("the name must end in .partdown.sdn, .part or .asm")
+    val got = file_read_regular_no_follow_bounded(path, SOURCE_LIMIT)
+    if got.is_err(): return refuse_outcome("cannot read {path}, or it is larger than 1 MiB")
+    val read = read_design(got.unwrap())
+    if read.is_err(): return unread(path, read.unwrap_err(), o)
+    var design = read.unwrap()
+    if to_source and target.ends_with(if design.kind == "part": ".asm" else: ".part"): return refuse_outcome("a {design.kind} needs the other extension")
+    var made: [Artifact] = []
+    var lines: [text] = []
+    var seen: [text] = []
+    var dests: [text] = []
+    var sources = [got.unwrap()]
+    if design.kind == "assembly":
+        for i in 0..design.steps.len():
+            val s = design.steps[i]
+            if s.op != "use": continue
+            val name = arg_word(s.args, "part")
+            val next = converted_name(name, to_source, "part")
+            var args = s.args
+            for k in 0..args.len():
+                if args[k].key == "part":
+                    args[k] = Arg(key: "part", word: next, exprs: [])
+            design.steps[i] = Step(id: s.id, op: s.op, args: args, shapes: s.shapes, line: s.line, source: s.source)
+            for m in 0..dests.len():
+                if dests[m] == next and seen[m] != name:
+                    return refuse_outcome("{folder_of(target)}/{next} is written from both {seen[m]} and {name}")
+            if seen.contains(name): continue
+            seen.push(name)
+            dests.push(next)
+            if next == name: continue
+            val source = read_inside(folder_of(path), name)
+            if source.is_err(): return refuse_outcome(source.unwrap_err())
+            sources.push(source.unwrap())
+            val child = read_design(source.unwrap())
+            if child.is_err(): return unread(name, child.unwrap_err(), o)
+            if child.unwrap().kind != "part": return refuse_outcome("{name} is an assembly; nested assemblies are not supported")
+            for loss in conversion_losses(child.unwrap(), to_source): lines.push(diagnostic_line(name, loss))
+            made.push(Artifact(path: folder_of(target) + "/" + next, data: text_bytes(converted(child.unwrap(), to_source))))
+    for loss in conversion_losses(design, to_source): lines.push(diagnostic_line(path, loss))
+    if lines.len() > 0: return Outcome(code: 1, output: (lines + ["refused: the conversion would lose the above; nothing was written"]).join("\n"))
+    val body = converted(design, to_source)
+    val back = read_design(body)
+    if back.is_err() or graph_digest(back.unwrap()) != graph_digest(design): return refuse_outcome("the converted file does not read back as the same design; nothing was written")
+    made.push(Artifact(path: target, data: text_bytes(body)))
+    for i in 0..made.len():
+        for j in (i + 1)..made.len():
+            if clean_path(made[i].path) == clean_path(made[j].path): return refuse_outcome("{made[j].path} is named twice")
+    for a in made:
+        if file_exists(a.path) and not o.replace: return refuse_outcome("{a.path} exists; use --replace")
+        if is_one_of(a.path, sources): return refuse_outcome("{a.path} is an input of this conversion")
+    for a in made:
+        val dir = folder_of(a.path)
+        if dir != "." and not file_exists(dir):
+            if not dir_create_all(dir): return refuse_outcome("cannot create directory {dir}")
+    match publish(made):
+        case Err(why): refuse_outcome(why)
+        case Ok(_): Outcome(code: 0, output: (made.map(\a: "{a.path}: written") + ["graph: {graph_digest(design)}", "comments and layout of the text are not carried over"]).join("\n"))
+
+# ---- edit ----
+
+fn edit_command(o: Options) -> Outcome:
+    if o.words.len() != 5 or (o.words[2] != "set" and o.words[2] != "rename"): return Outcome(code: 2, output: usage())
+    val path = o.words[1]
+    val got = file_read_regular_no_follow_bounded(path, SOURCE_LIMIT)
+    if got.is_err(): return refuse_outcome("cannot read {path}, or it is larger than 1 MiB")
+    val session = EditSession.open(got.unwrap())
+    val expected = if o.expect_revision == "": session.revision() else: o.expect_revision
+    val done = if o.words[2] == "set": session.set_value(expected, o.words[3], o.words[4]) else: session.rename(expected, o.words[3], o.words[4])
+    if done.is_err(): return refuse_outcome(done.unwrap_err())
+    # Another program may have saved the file since it was read.
+    match file_read_regular_no_follow_bounded(path, SOURCE_LIMIT):
+        case Ok(now): if now != got.unwrap(): return refuse_outcome("{path} changed while it was edited; nothing was written")
+        case Err(_): return refuse_outcome("{path} is gone")
+    match replace_file(path, session.source):
+        case Err(why): refuse_outcome(why)
+        case Ok(_): Outcome(code: 0, output: "{path}: {o.words[2]} {o.words[3]} {o.words[4]}\nrevision: {done.unwrap()}")
+
+pub fn run_partdown(args: [text]) -> Outcome:
+    val read = read_options(args)
+    if read.is_err(): return Outcome(code: 2, output: "error: {read.unwrap_err()}\n{usage()}")
+    val o = read.unwrap()
+    if o.words.len() < 2: return Outcome(code: 2, output: usage())
+    val command = o.words[0]
+    if command == "edit": return edit_command(o)
+    if o.words.len() != 2 or not ["check", "inspect", "preview", "build", "convert"].contains(command): return Outcome(code: 2, output: usage())
+    if command == "convert": return convert_command(o.words[1], o)
+    val got = load(o.words[1], o)
+    if got.is_err(): return unread(o.words[1], got.unwrap_err(), o)
+    val l = got.unwrap()
+    if command == "check": return report(l, o, false)
+    if command == "inspect": return report(l, o, true)
+    if command == "preview": preview_command(l, o) else: build_command(l, o)

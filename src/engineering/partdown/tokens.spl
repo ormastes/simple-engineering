@@ -1,0 +1,133 @@
+# Words of Partdown source and of expression text, with their positions.
+
+
+enum TokenKind:
+    Name
+    Number
+    Quoted
+    Symbol
+    End
+
+struct Token:
+    kind: TokenKind
+    value: text
+    line: i64
+    column: i64
+
+struct SourceError:
+    message: text
+    line: i64
+    column: i64
+
+val TOKEN_LIMIT = 200000
+
+fn code_of(c: text) -> i64: c.char_code_at(0)
+
+fn is_digit(c: text) -> bool:
+    val n = code_of(c)
+    n >= 48 and n <= 57
+
+fn is_name_start(c: text) -> bool:
+    val n = code_of(c)
+    (n >= 65 and n <= 90) or (n >= 97 and n <= 122) or n == 95
+
+pub fn is_name(raw: text) -> bool:
+    if raw == "" or raw.len() > 64: return false
+    val chars = characters(raw)
+    if not is_name_start(chars[0]): return false
+    for c in chars:
+        if not is_name_start(c) and not is_digit(c): return false
+    true
+
+pub fn characters(source: text) -> [text]:
+    var out: [text] = []
+    for c in source.chars(): out.push(c.to_text())
+    out
+
+val SYMBOLS = ["(", ")", "[", "]", "\{", "\}", ",", ":", "=", "+", "-", "*", "/", ".", ";", ">", "<", "\"", "#", "&", "@"]
+
+# `first_line` places errors of text that stands inside a larger file.
+pub fn tokenize(source: text, first_line: i64) -> Result<[Token], SourceError>:
+    val chars = characters(source)
+    val n = chars.len()
+    var out: [Token] = []
+    var i = 0
+    var line = first_line
+    var start = 0
+    while i < n:
+        val c = chars[i]
+        val column = i - start + 1
+        if c == "\n":
+            line = line + 1
+            i = i + 1
+            start = i
+            continue
+        if c == " " or c == "\t" or c == "\r":
+            i = i + 1
+            continue
+        if out.len() >= TOKEN_LIMIT: return Err(SourceError(message: "more than {TOKEN_LIMIT} words", line: line, column: column))
+        if c == "/" and i + 1 < n and chars[i + 1] == "/":
+            while i < n and chars[i] != "\n": i = i + 1
+            continue
+        var j = i
+        if is_name_start(c):
+            while j < n and (is_name_start(chars[j]) or is_digit(chars[j])): j = j + 1
+            out.push(Token(kind: TokenKind.Name, value: chars.slice(i, j).join(""), line: line, column: column))
+            i = j
+            continue
+        if is_digit(c):
+            while j < n and is_digit(chars[j]): j = j + 1
+            # Two points are a range, so a fraction needs a digit after its point.
+            if j + 1 < n and chars[j] == "." and is_digit(chars[j + 1]):
+                j = j + 1
+                while j < n and is_digit(chars[j]): j = j + 1
+            if j < n and (chars[j] == "e" or chars[j] == "E"):
+                var k = j + 1
+                if k < n and (chars[k] == "+" or chars[k] == "-"):
+                    k = k + 1
+                if k < n and is_digit(chars[k]):
+                    while k < n and is_digit(chars[k]): k = k + 1
+                    j = k
+            out.push(Token(kind: TokenKind.Number, value: chars.slice(i, j).join(""), line: line, column: column))
+            i = j
+            continue
+        if c == "\"":
+            var value: [text] = []
+            j = i + 1
+            while j < n and chars[j] != "\"":
+                if chars[j] == "\n": return Err(SourceError(message: "text is not closed on its line", line: line, column: column))
+                if chars[j] == "\\" and j + 1 < n:
+                    j = j + 1
+                    if chars[j] != "\"" and chars[j] != "\\": return Err(SourceError(message: "unknown escape in text", line: line, column: column))
+                value.push(chars[j])
+                j = j + 1
+            if j >= n: return Err(SourceError(message: "text is not closed", line: line, column: column))
+            out.push(Token(kind: TokenKind.Quoted, value: value.join(""), line: line, column: column))
+            i = j + 1
+            continue
+        if c == "." and i + 1 < n and chars[i + 1] == ".":
+            out.push(Token(kind: TokenKind.Symbol, value: "..", line: line, column: column))
+            i = i + 2
+            continue
+        if not SYMBOLS.contains(c): return Err(SourceError(message: "unexpected character {c}", line: line, column: column))
+        out.push(Token(kind: TokenKind.Symbol, value: c, line: line, column: column))
+        i = i + 1
+    out.push(Token(kind: TokenKind.End, value: "", line: line, column: n - start + 1))
+    Ok(out)
+
+pub fn is_kind(t: Token, kind: TokenKind) -> bool:
+    kind_name(t.kind) == kind_name(kind)
+
+fn kind_name(kind: TokenKind) -> text:
+    match kind:
+        case TokenKind.Name: "a name"
+        case TokenKind.Number: "a number"
+        case TokenKind.Quoted: "text"
+        case TokenKind.Symbol: "a symbol"
+        case TokenKind.End: "the end"
+
+pub fn token_text(t: Token) -> text:
+    match t.kind:
+        case TokenKind.End: "the end"
+        case TokenKind.Quoted: "\"{t.value}\""
+        case _: t.value

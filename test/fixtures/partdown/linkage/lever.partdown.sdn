@@ -1,0 +1,27 @@
+format: "partdown"
+version: 1
+units: {length: "mm", angle: "deg"}
+part:
+  name: "Lever"
+  material: "PLA"
+  steps:
+    - id: reach
+      param:
+        type: "length"
+        value: 40
+        in: [30, 60]
+        label: "Reach"
+    - id: outline
+      sketch:
+        on: "xy"
+        shapes:
+          - id: boundary
+            rect: {width: "reach + 12", height: 12, center: ["reach / 2", 0]}
+    - id: arm
+      extrude: {profile: "outline", height: 4}
+    - id: bore
+      hole: {face: "arm.top", at: [0, 0], d: 6}
+    - id: grip
+      hole: {face: "arm.top", at: ["reach", 0], d: 4}
+    - id: pivot
+      frame: {origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0]}

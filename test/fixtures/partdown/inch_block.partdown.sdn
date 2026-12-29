@@ -1,0 +1,18 @@
+format: "partdown"
+version: 1
+units: {length: "in", angle: "deg"}
+part:
+  name: "Inch block"
+  steps:
+    - id: side
+      let: 2
+    - id: outline
+      sketch:
+        on: "xz(1/2)"
+        shapes:
+          - id: boundary
+            rect: {width: "side", height: "25.4 mm"}
+    - id: block
+      extrude: {profile: "outline", height: 0.5}
+    - id: bore
+      hole: {face: "block.end", at: [0.25, 0.125], d: "1/4"}

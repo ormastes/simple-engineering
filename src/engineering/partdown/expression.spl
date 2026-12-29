@@ -1,0 +1,270 @@
+# Bounded value expressions: numbers with units, earlier names, + - * /, and
+# four pure functions. An expression is stored as its postfix program, so a
+# deep one cannot exhaust the stack when it is evaluated, and two spellings
+# of one expression compare equal.
+
+use engineering.core.units.{LengthUnit}
+use engineering.partdown.quantity.{Quantity, parse_number, with_unit, negated, sum, product, quotient, compare, floored}
+use engineering.partdown.tokens.{Token, TokenKind, SourceError, tokenize, token_text, is_kind}
+
+# num, name, neg, call, + - * /. `value` is the number as written, the name,
+# or the function.
+struct ExprOp:
+    kind: text
+    value: text
+    unit: text
+    number: Quantity
+
+struct Expr:
+    ops: [ExprOp]
+
+struct Binding:
+    name: text
+    value: Quantity
+
+val OP_LIMIT = 256
+val DEPTH_LIMIT = 32
+val NONE = Quantity(num: 0, den: 1, length: 0, angle: 0, bare: true)
+val SOURCE_UNITS = ["mm", "cm", "m", "deg"]
+val NATIVE_UNITS = ["mm", "cm", "m", "deg", "in", "ft"]
+val FUNCTIONS = ["abs", "min", "max", "floor"]
+
+fn plain_op(kind: text, value: text) -> ExprOp:
+    ExprOp(kind: kind, value: value, unit: "", number: NONE)
+
+# Reads tokens from left to right; the source reader shares it.
+class Cursor:
+    tokens: [Token]
+    at: i64
+    units: [text]
+    ops: [ExprOp]
+    depth: i64
+
+    static fn over(tokens: [Token], units: [text]) -> Cursor:
+        Cursor(tokens: tokens, at: 0, units: units, ops: [], depth: 0)
+
+    fn now() -> Token: self.tokens[self.at]
+
+    fn ahead(count: i64) -> Token:
+        val i = self.at + count
+        if i < self.tokens.len(): self.tokens[i] else: self.tokens[self.tokens.len() - 1]
+
+    fn sees(symbol: text) -> bool:
+        is_kind(self.now(), TokenKind.Symbol) and self.now().value == symbol
+
+    fn sees_word(word: text) -> bool:
+        is_kind(self.now(), TokenKind.Name) and self.now().value == word
+
+    fn failure(message: text) -> SourceError:
+        SourceError(message: message, line: self.now().line, column: self.now().column)
+
+    me step() -> Token:
+        val t = self.now()
+        if self.at < self.tokens.len() - 1:
+            self.at = self.at + 1
+        t
+
+    me take(symbol: text) -> bool:
+        if not self.sees(symbol): return false
+        self.step()
+        true
+
+    me expect_symbol(symbol: text) -> Result<Nil, SourceError>:
+        if not self.take(symbol): return Err(self.failure("expected {symbol}, found {token_text(self.now())}"))
+        Ok(nil)
+
+    me name() -> Result<text, SourceError>:
+        if not is_kind(self.now(), TokenKind.Name): return Err(self.failure("expected a name, found {token_text(self.now())}"))
+        Ok(self.step().value)
+
+    me quoted() -> Result<text, SourceError>:
+        if not is_kind(self.now(), TokenKind.Quoted): return Err(self.failure("expected text in quotes, found {token_text(self.now())}"))
+        Ok(self.step().value)
+
+    # One complete expression.
+    me expression() -> Result<Expr, SourceError>:
+        self.ops = []
+        self.depth = 0
+        self.sum_level()?
+        Ok(Expr(ops: self.ops))
+
+    me emit(op: ExprOp) -> Result<Nil, SourceError>:
+        if self.ops.len() >= OP_LIMIT: return Err(self.failure("the expression has more than {OP_LIMIT} parts"))
+        self.ops.push(op)
+        Ok(nil)
+
+    me sum_level() -> Result<Nil, SourceError>:
+        self.product_level()?
+        while self.sees("+") or self.sees("-"):
+            val op = self.step().value
+            self.product_level()?
+            self.emit(plain_op(op, ""))?
+        Ok(nil)
+
+    me product_level() -> Result<Nil, SourceError>:
+        self.unary()?
+        while self.sees("*") or self.sees("/"):
+            val op = self.step().value
+            self.unary()?
+            self.emit(plain_op(op, ""))?
+        Ok(nil)
+
+    me unary() -> Result<Nil, SourceError>:
+        var minus = 0
+        while self.take("-"): minus = minus + 1
+        if minus > DEPTH_LIMIT: return Err(self.failure("too many signs"))
+        self.atom()?
+        for _i in 0..minus: self.emit(plain_op("neg", ""))?
+        Ok(nil)
+
+    me atom() -> Result<Nil, SourceError>:
+        val t = self.now()
+        if is_kind(t, TokenKind.Number):
+            self.step()
+            return self.number(t)
+        if self.take("("):
+            self.depth = self.depth + 1
+            if self.depth > DEPTH_LIMIT: return Err(self.failure("more than {DEPTH_LIMIT} nested brackets"))
+            self.sum_level()?
+            self.depth = self.depth - 1
+            return self.expect_symbol(")")
+        if is_kind(t, TokenKind.Name):
+            self.step()
+            if self.sees("("): return self.call(t)
+            return self.emit(plain_op("name", t.value))
+        Err(self.failure("expected a value, found {token_text(t)}"))
+
+    me number(t: Token) -> Result<Nil, SourceError>:
+        var unit = ""
+        # `64 in 50..80` is a range and `1 in` a length: only native text has inches.
+        if is_kind(self.now(), TokenKind.Name) and self.units.contains(self.now().value):
+            unit = self.step().value
+        val parsed = parse_number(t.value)
+        if parsed.is_err(): return Err(SourceError(message: parsed.unwrap_err(), line: t.line, column: t.column))
+        var q = parsed.unwrap()
+        if unit != "":
+            val scaled = with_unit(q, unit)
+            if scaled.is_err(): return Err(SourceError(message: scaled.unwrap_err(), line: t.line, column: t.column))
+            q = scaled.unwrap()
+        self.emit(ExprOp(kind: "num", value: t.value, unit: unit, number: q))
+
+    me call(t: Token) -> Result<Nil, SourceError>:
+        if not FUNCTIONS.contains(t.value): return Err(SourceError(message: "function {t.value} is not supported; available: abs, min, max, floor", line: t.line, column: t.column))
+        self.step()
+        self.depth = self.depth + 1
+        if self.depth > DEPTH_LIMIT: return Err(self.failure("more than {DEPTH_LIMIT} nested brackets"))
+        self.sum_level()?
+        if t.value == "min" or t.value == "max":
+            self.expect_symbol(",")?
+            self.sum_level()?
+        self.depth = self.depth - 1
+        self.expect_symbol(")")?
+        self.emit(plain_op("call", t.value))
+
+# Text that holds nothing but one expression.
+pub fn read_expression(source: text, line: i64, units: [text]) -> Result<Expr, SourceError>:
+    val cursor = Cursor.over(tokenize(source, line)?, units)
+    val out = cursor.expression()?
+    if not is_kind(cursor.now(), TokenKind.End): return Err(cursor.failure("unexpected {token_text(cursor.now())}"))
+    Ok(out)
+
+pub fn whole_expression(n: i64) -> Expr:
+    Expr(ops: [ExprOp(kind: "num", value: "{n}", unit: "", number: Quantity(num: n, den: 1, length: 0, angle: 0, bare: true))])
+
+pub fn expression_names(e: Expr) -> [text]:
+    var out: [text] = []
+    for op in e.ops:
+        if op.kind == "name" and not out.contains(op.value): out.push(op.value)
+    out
+
+pub fn renamed_expression(e: Expr, old: text, new_name: text) -> Expr:
+    var ops: [ExprOp] = []
+    for op in e.ops:
+        if op.kind == "name" and op.value == old: ops.push(plain_op("name", new_name))
+        else: ops.push(op)
+    Expr(ops: ops)
+
+pub fn is_constant(e: Expr) -> bool: expression_names(e).len() == 0
+
+fn lookup(scope: [Binding], name: text) -> Quantity?:
+    for b in scope:
+        if b.name == name: return Some(b.value)
+    None
+
+pub fn evaluate(e: Expr, scope: [Binding], unit: LengthUnit) -> Result<Quantity, text>:
+    var stack: [Quantity] = []
+    for op in e.ops:
+        if op.kind == "num":
+            stack.push(op.number)
+            continue
+        if op.kind == "name":
+            val found = lookup(scope, op.value)
+            if found.is_none(): return Err("no value named {op.value} before this step")
+            stack.push(found.unwrap())
+            continue
+        val last = stack.pop().unwrap()
+        if op.kind == "neg": stack.push(negated(last))
+        elif op.kind == "call" and op.value == "abs": stack.push(if last.num < 0: negated(last) else: last)
+        elif op.kind == "call" and op.value == "floor": stack.push(floored(last)?)
+        else:
+            val first = stack.pop().unwrap()
+            stack.push(combined(op, first, last, unit)?)
+    Ok(stack[0])
+
+fn combined(op: ExprOp, a: Quantity, b: Quantity, unit: LengthUnit) -> Result<Quantity, text>:
+    if op.kind == "+": return sum(a, b, unit)
+    if op.kind == "-": return sum(a, negated(b), unit)
+    if op.kind == "*": return product(a, b)
+    if op.kind == "/": return quotient(a, b)
+    val order = compare(a, b, unit)?
+    # Adding nothing of the other's kind gives a bare number its dimension.
+    val zero = Quantity(num: 0, den: 1, length: b.length, angle: b.angle, bare: b.bare)
+    val zero_a = Quantity(num: 0, den: 1, length: a.length, angle: a.angle, bare: a.bare)
+    val first = (op.value == "min") == (order <= 0)
+    if first: sum(a, zero, unit) else: sum(b, zero_a, unit)
+
+# One text for all spellings of the same program.
+pub fn canonical_expression(e: Expr) -> text:
+    var out: [text] = []
+    for op in e.ops:
+        if op.kind == "num":
+            val q = op.number
+            out.push("{q.num}/{q.den}:{q.length}:{q.angle}")
+        else: out.push(op.kind + op.value)
+    out.join(" ")
+
+struct Piece:
+    value: text
+    level: i64
+
+# Ordinary notation with the fewest brackets that keep the program.
+pub fn expression_text(e: Expr) -> text:
+    var stack: [Piece] = []
+    for op in e.ops:
+        if op.kind == "num":
+            stack.push(Piece(value: if op.unit == "": op.value else: "{op.value} {op.unit}", level: 4))
+            continue
+        if op.kind == "name":
+            stack.push(Piece(value: op.value, level: 4))
+            continue
+        val last = stack.pop().unwrap()
+        if op.kind == "neg":
+            stack.push(Piece(value: "-" + bracketed(last, 3), level: 3))
+            continue
+        if op.kind == "call" and op.value != "min" and op.value != "max":
+            stack.push(Piece(value: "{op.value}({last.value})", level: 4))
+            continue
+        val first = stack.pop().unwrap()
+        if op.kind == "call": stack.push(Piece(value: "{op.value}({first.value}, {last.value})", level: 4))
+        else:
+            val level = if op.kind == "+" or op.kind == "-": 1 else: 2
+            stack.push(Piece(value: "{bracketed(first, level)} {op.kind} {bracketed(last, level + 1)}", level: level))
+    stack[0].value
+
+fn bracketed(p: Piece, level: i64) -> text:
+    if p.level < level: "({p.value})" else: p.value
+
+# A single number without a unit, optionally negative.
+pub fn is_plain_number(e: Expr) -> bool:
+    if e.ops[0].kind != "num" or e.ops[0].unit != "": return false
+    e.ops.len() == 1 or (e.ops.len() == 2 and e.ops[1].kind == "neg")
