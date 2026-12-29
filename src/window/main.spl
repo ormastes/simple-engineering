@@ -72,7 +72,7 @@ fn main() -> i64:
                     dirty = true
                 else:
                     open = false
-            elif e.kind == GUI_EVT_KEYBOARD or e.kind == GUI_EVT_MOUSE_BUTTON:
+            elif (e.kind == GUI_EVT_KEYBOARD or e.kind == GUI_EVT_MOUSE_BUTTON) and e.pressed:
                 leaving = false
         if open and dirty:
             if not gui.present_argb_u32(WIDE, TALL, v.draw().px):
