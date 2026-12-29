@@ -1,0 +1,164 @@
+# A picture in memory: lines, text and shaded triangles.
+#
+# The drawing engines of the SDK take a native build past the time limit of
+# the checks (hundreds of modules), so this file holds the little that the
+# linked view needs. ponytail: one thread, no smoothing; use Engine2D and
+# Engine3D here once they build natively in minutes.
+
+use std.common.math.special.{sqrt_f64, tan_f64}
+use std.common.ui.glyph_bitmap_5x7.{glyph_index_for_char_code, glyph_row_bits}
+use std.gpu.scene_view.view3d.{Vec3, Part3, Camera3, vec3, shaded_color, part_matches}
+
+struct Area:
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+
+pub fn inside(a: Area, x: i64, y: i64) -> bool: x >= a.x and y >= a.y and x < a.x + a.w and y < a.y + a.h
+
+# The font of the SDK has no braces.
+val OPENING = [6, 4, 4, 8, 4, 4, 6]
+val CLOSING = [12, 4, 4, 2, 4, 4, 12]
+
+class Canvas:
+    w: i64
+    h: i64
+    px: [u32]
+    clip: Area
+    # One over the distance of what is drawn, for one body.
+    depth: [f64]
+
+    static fn blank(w: i64, h: i64, color: u32) -> Canvas:
+        var px: [u32] = []
+        for _i in 0..(w * h): px.push(color)
+        Canvas(w: w, h: h, px: px, clip: Area(x: 0, y: 0, w: w, h: h), depth: [])
+
+    # Nothing is drawn outside `a` until the next call.
+    me clip_to(a: Area):
+        val x = if a.x < 0: 0 else: a.x
+        val y = if a.y < 0: 0 else: a.y
+        val right = if a.x + a.w > self.w: self.w else: a.x + a.w
+        val low = if a.y + a.h > self.h: self.h else: a.y + a.h
+        self.clip = Area(x: x, y: y, w: right - x, h: low - y)
+
+    me dot(x: i64, y: i64, color: u32):
+        if inside(self.clip, x, y):
+            self.px[y * self.w + x] = color
+
+    me fill(a: Area, color: u32):
+        for y in a.y..(a.y + a.h):
+            for x in a.x..(a.x + a.w): self.dot(x, y, color)
+
+    me line(x0: f64, y0: f64, x1: f64, y1: f64, color: u32, thick: i64):
+        val dx = x1 - x0
+        val dy = y1 - y0
+        val wide = if dx < 0.0: 0.0 - dx else: dx
+        val tall = if dy < 0.0: 0.0 - dy else: dy
+        val most = if wide > tall: wide else: tall
+        if not (most < 100000.0): return
+        val steps = most as i64 + 1
+        for i in 0..(steps + 1):
+            val t = (i as f64) / (steps as f64)
+            val x = (x0 + dx * t) as i64
+            val y = (y0 + dy * t) as i64
+            for a in 0..thick:
+                for b in 0..thick: self.dot(x + a, y + b, color)
+
+    # Letters are 5 by 7 dots, 6 apart; `size` is the width of a dot.
+    me write(x: i64, y: i64, content: text, color: u32, size: i64):
+        var left = x
+        for code in content.bytes():
+            val glyph = glyph_index_for_char_code(code as i32)
+            for row in 0..7:
+                val bits = if code as i64 == 123: OPENING[row] elif code as i64 == 125: CLOSING[row] else: glyph_row_bits(glyph, row as i32) as i64
+                for column in 0..5:
+                    if (bits >> (4 - column)) % 2 == 1:
+                        for a in 0..size:
+                            for b in 0..size: self.dot(left + column * size + a, y + row * size + b, color)
+            left = left + 6 * size
+
+    # Corners in points of `a`, z one over the distance.
+    me triangle(a: Area, p: Vec3, q: Vec3, r: Vec3, color: u32):
+        val whole = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+        if whole == 0.0: return
+        val x0 = within(least3(p.x, q.x, r.x), a.w)
+        val x1 = within(0.0 - least3(0.0 - p.x, 0.0 - q.x, 0.0 - r.x) + 1.0, a.w)
+        val y0 = within(least3(p.y, q.y, r.y), a.h)
+        val y1 = within(0.0 - least3(0.0 - p.y, 0.0 - q.y, 0.0 - r.y) + 1.0, a.h)
+        for y in y0..y1:
+            for x in x0..x1:
+                val u = (x as f64) + 0.5
+                val v = (y as f64) + 0.5
+                val at_q = ((u - p.x) * (r.y - p.y) - (v - p.y) * (r.x - p.x)) / whole
+                val at_r = ((q.x - p.x) * (v - p.y) - (q.y - p.y) * (u - p.x)) / whole
+                if at_q < 0.0 or at_r < 0.0 or at_q + at_r > 1.0: continue
+                val z = p.z + (q.z - p.z) * at_q + (r.z - p.z) * at_r
+                if z > self.depth[y * a.w + x]:
+                    self.depth[y * a.w + x] = z
+                    self.dot(a.x + x, a.y + y, color)
+
+# ---- the shaded body ----
+
+fn dot3(a: Vec3, b: Vec3) -> f64: a.x * b.x + a.y * b.y + a.z * b.z
+fn less(a: Vec3, b: Vec3) -> Vec3: vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+fn cross3(a: Vec3, b: Vec3) -> Vec3: vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+fn unit3(a: Vec3) -> Vec3:
+    val size = sqrt_f64(dot3(a, a))
+    if size == 0.0: a else: vec3(a.x / size, a.y / size, a.z / size)
+
+val NEAR = 0.001
+
+# The part of a triangle in front of the eye, as 0, 3 or 4 points.
+fn in_front(p: [Vec3]) -> [Vec3]:
+    var out: [Vec3] = []
+    for i in 0..3:
+        val a = p[i]
+        val b = p[(i + 1) % 3]
+        if a.z >= NEAR: out.push(a)
+        if (a.z >= NEAR) != (b.z >= NEAR):
+            val t = (NEAR - a.z) / (b.z - a.z)
+            out.push(vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, NEAR))
+    out
+
+# Uses the camera the way pick_part does, so a click finds what is drawn.
+pub fn draw_body(c: Canvas, a: Area, parts: [Part3], cam: Camera3, selected: text, mark: u32):
+    if a.w <= 0 or a.h <= 0: return
+    c.clip_to(a)
+    val ahead = unit3(less(cam.target, cam.eye))
+    val side = unit3(cross3(ahead, cam.up))
+    val above = cross3(side, ahead)
+    val scale = (a.h as f64) / 2.0 / tan_f64(cam.fov_deg * 0.008726646259971648)
+    val middle_x = (a.w as f64) / 2.0
+    val middle_y = (a.h as f64) / 2.0
+    c.depth = []
+    for _i in 0..(a.w * a.h): c.depth.push(0.0)
+    for p in parts:
+        val own = if selected != "" and part_matches(p.name, selected): mark else: p.color
+        var i = 0
+        while i + 2 < p.corners.len():
+            var seen: [Vec3] = []
+            for k in 0..3:
+                val v = less(p.corners[i + k], cam.eye)
+                seen.push(vec3(dot3(v, side), dot3(v, above), dot3(v, ahead)))
+            val color = shaded_color(own, p.corners[i], p.corners[i + 1], p.corners[i + 2], cam)
+            # x and y on the picture; z is one over the distance.
+            val flat = in_front(seen).map(\v: vec3(middle_x + v.x * scale / v.z, middle_y - v.y * scale / v.z, 1.0 / v.z))
+            for k in 2..flat.len(): c.triangle(a, flat[0], flat[k - 1], flat[k], color)
+            i = i + 3
+
+fn least3(a: f64, b: f64, c: f64) -> f64:
+    val d = if a < b: a else: b
+    if c < d: c else: d
+
+fn within(v: f64, top: i64) -> i64: if v < 0.0: 0 elif v > (top as f64): top else: v as i64
+
+# Binary PPM: a header and three bytes for each point.
+pub fn canvas_ppm(c: Canvas) -> [u8]:
+    var out = "P6\n{c.w} {c.h}\n255\n".bytes()
+    for p in c.px:
+        val v = p.to_i64()
+        out.push((v / 65536 % 256) as u8)
+        out.push((v / 256 % 256) as u8)
+        out.push((v % 256) as u8)
+    out

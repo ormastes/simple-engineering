@@ -1,0 +1,93 @@
+# The window of the linked view: source, sketch and part of one file.
+#
+#   partdown-window <file.partdown.sdn | file.part>
+#
+# A program of its own, so that the workbench loads and builds without the
+# window library. All behaviour is in engineering.partdown.linked.
+
+use std.nogc_sync_mut.sffi.cli_args.{get_cli_args}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.ui.gui_renderer.{GuiRenderer, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_REDRAW_REQUESTED, GUI_EVT_RESIZED, GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL}
+use engineering.partdown.linked.{LinkedView}
+
+val WIDE = 1440
+val TALL = 860
+
+fn main() -> i64:
+    val args = get_cli_args()
+    if args.len() != 1:
+        print "usage: partdown-window <file.partdown.sdn | file.part>"
+        return 2
+    val got = LinkedView.open(args[0], WIDE, TALL)
+    if got.is_err():
+        print "error: {got.unwrap_err()}"
+        return 1
+    val v = got.unwrap()
+    val made = GuiRenderer.create("winit", WIDE as i32, TALL as i32, "{v.picture.model.name} - partdown")
+    if made.is_none():
+        print "error: no window could be opened; partdown view <file> --out <file.ppm> draws into a file"
+        return 1
+    val gui = made.unwrap()
+    print "drag an edge: change its value; click: select; Enter: type a value; Ctrl+Z, Ctrl+Y, Ctrl+S: undo, redo, save"
+    print "part: drag, wheel, 1-7 views, F fit, X Y Z section, [ ] move it, C none, H hide, I isolate, A all, W wider; R read the file, Esc close"
+    var dirty = true
+    var open = true
+    var leaving = false
+    var idle = 0
+    var code = 0
+    while open:
+        var polled = 0
+        while open and polled < 256:
+            val e = gui.poll_event()
+            polled = polled + 1
+            if e.kind == GUI_EVT_NONE: break
+            idle = 0
+            val at = gui.scale_pointer_to_surface(e.x, e.y, WIDE, TALL)
+            var close = false
+            if e.kind == GUI_EVT_CLOSE:
+                close = true
+            elif e.kind == GUI_EVT_REDRAW_REQUESTED or e.kind == GUI_EVT_RESIZED:
+                dirty = true
+            elif e.kind == GUI_EVT_MOUSE_BUTTON and e.btn == 0:
+                if e.pressed: v.press(at[0], at[1])
+                else: v.release(at[0], at[1])
+                dirty = true
+            elif e.kind == GUI_EVT_MOUSE_MOVED:
+                if v.move(at[0], at[1]):
+                    dirty = true
+            elif e.kind == GUI_EVT_MOUSE_WHEEL:
+                v.wheel(e.y)
+                dirty = true
+            elif e.kind == GUI_EVT_TEXT_INPUT:
+                v.enter(e.text_ch)
+                dirty = true
+            elif e.kind == GUI_EVT_KEYBOARD and e.pressed:
+                close = not v.key(e.keycode, (e.mods & 10) != 0, (e.mods & 1) != 0)
+                dirty = true
+            if close:
+                # The first time only a warning, when there is something to lose.
+                if v.unsaved() and not leaving:
+                    leaving = true
+                    v.status = "NOT SAVED: Ctrl+S saves, closing again throws the changes away"
+                    dirty = true
+                else:
+                    open = false
+            elif e.kind == GUI_EVT_KEYBOARD or e.kind == GUI_EVT_MOUSE_BUTTON:
+                leaving = false
+        if open and dirty:
+            if not gui.present_argb_u32(WIDE, TALL, v.draw().px):
+                print "error: the window took no picture"
+                code = 1
+                open = false
+            dirty = false
+        elif open:
+            sleep_ms(16)
+            idle = idle + 1
+            # What another program saved shows up within a second.
+            if idle % 40 == 0:
+                val before = v.status
+                val revision = v.session.revision()
+                v.told(v.reload())
+                dirty = v.status != before or v.session.revision() != revision
+    gui.close()
+    code

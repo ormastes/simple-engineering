@@ -118,6 +118,16 @@ jobs:
           ./build/workbench partdown build $pd/linkage/plate_and_lever.partdown.sdn --out build/ci-linkage.step --out build/ci-linkage.3mf --out build/ci-linkage.scene.sdn
           code=0; ./build/workbench partdown build $pd/gauge.part --set width=90 --out build/ci-never.step > build/refused.txt || code=$?
           [ "$code" = 1 ] && grep -q PD-RANGE build/refused.txt && [ ! -e build/ci-never.step ] || { echo "::error::a width outside its range was not refused (exit $code)"; exit 1; }
+          ./build/workbench partdown view $pd/gauge.partdown.sdn --do "click:1350,500 set:width=72 undo" --out build/ci-view.ppm | tee build/view.txt
+          grep -qx "lines: 22,20" build/view.txt
+
+          # No display here: the window program has to build, start and say so.
+          build src/window/main.spl build/partdown-window
+          code=0; ./build/partdown-window $pd/gauge.partdown.sdn > build/window.txt 2>&1 || code=$?
+          [ "$code" = 1 ] && grep -q "no window could be opened" build/window.txt || { cat build/window.txt; echo "::error::the window program did not say that it has no window (exit $code)"; exit 1; }
+
+          # For information: a shared machine, so no limit is checked.
+          sh scripts/check_times.shs ./build/workbench 1000 40
 
           # A spec with one wrong expectation must fail and name its line.
           mkdir -p build/wrong
