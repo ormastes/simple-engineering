@@ -1,0 +1,34 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/mech/section.spl 0%
+# @cover src/engineering/drafting/hatch.spl 0%
+# @cover src/engineering/drafting/snap.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.app.replay.{replay_file, replay_script}
+
+describe "sectioned plate from part to exchange":
+    it "cuts, hatches, follows a parameter and comes back from DXF without loss":
+        dir_create_all("build")
+        val result = replay_file("test/fixtures/section.cmds")
+        if not result.ok: print result.output
+        expect(result.ok).to_equal(true)
+        # two pieces beside the hole, a hatch for each, and a title
+        expect(result.output).to_contain("section A part=P y=CUT at=0,-40 -> section A: 5 entities\n")
+        expect(result.output).to_contain("refused: part P: the plane at 20 does not cut it\n")
+        # the hole wall at y 10 is at x 3; the top of the section is at -32
+        expect(result.output).to_contain("snap at=3.2,-31.9 aperture=0.5 -> endpoint 3,-32 of ")
+        expect(result.output).to_contain("snap at=60,60 aperture=0.5 -> no snap\n")
+        expect(result.output).to_contain("stale -> stale: section:A\n")
+        # at y 15 the plane only touches the hole, so there is no wall at x 3
+        expect(result.output.split("snap at=3.2,-31.9 aperture=0.5 -> ")[2]).to_start_with("no snap\n")
+        expect(result.output).to_contain("simulate -> refused: bore move 2: collision: tool D10 with fixture table\n")
+        expect(result.output).to_contain("from build/section.dxf, nothing lost\n")
+        val source = file_read_text("build/section.dxf")
+        expect(source.split("AcDbHatch\n").len()).to_equal(2)
+
+    it "lists what is there and what is not":
+        val out = replay_script("capabilities").output
+        expect(out).to_contain("drafting-snap: available")
+        expect(out).to_contain("part-section: available")
+        expect(out).to_contain("drafting-grip: unavailable")

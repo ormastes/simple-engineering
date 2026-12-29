@@ -29,6 +29,7 @@ struct BundleFile:
 # Parts whose present geometry the artifact is made from.
 fn parts_of_artifact(doc: Document, artifact: Record) -> [text]:
     if artifact.kind == "drawing": return [field_or(artifact, "name", "")]
+    if artifact.kind == "section": return [field_or(artifact, "part", "")]
     var kind = "stock"
     var key = "name"
     if artifact.kind == "bom":

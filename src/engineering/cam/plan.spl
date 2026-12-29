@@ -16,6 +16,8 @@ struct Step:
     operation: text
     tool: Tool
     moves: [Move]
+    # Depth below the stock that the job permits, in nanometres.
+    through: i64 = 0
 
 class Path:
     moves: [Move]
@@ -101,7 +103,7 @@ fn mill_profile(setup: Setup, op: Operation, path: Path) -> Result<Nil, text>:
     for p in plate.outline:
         if (p.x.nm != b.low_x and p.x.nm != b.high_x) or (p.y.nm != b.low_y and p.y.nm != b.high_y): return Err("operation {op.name}: profile needs a rectangular outline")
     val r = op.tool.diameter / 2
-    for z in levels(plate.thickness.nm, 0, op.stepdown):
+    for z in levels(plate.thickness.nm, 0 - op.through, op.stepdown):
         path.over(b.low_x - r, b.low_y - r)
         path.ring(b.low_x - r, b.low_y - r, b.high_x + r, b.high_y + r, z)
         path.lift()
@@ -114,7 +116,7 @@ fn drill(setup: Setup, op: Operation, path: Path) -> Result<Nil, text>:
             if h.name != name: continue
             if h.diameter.nm != op.tool.diameter: return Err("operation {op.name}: hole {name} needs a drill of its own diameter")
             path.over(h.center.x.nm, h.center.y.nm)
-            path.cut(h.center.x.nm, h.center.y.nm, 0)
+            path.cut(h.center.x.nm, h.center.y.nm, 0 - op.through)
             path.lift()
             count = count + 1
     if count != op.feature.split(",").len(): return Err("operation {op.name}: unknown hole in {op.feature}")
@@ -129,5 +131,5 @@ pub fn plan_toolpath(setup: Setup, operations: [Operation]) -> Result<[Step], te
         elif op.kind == "profile": mill_profile(setup, op, path)?
         elif op.kind == "drill": drill(setup, op, path)?
         else: return Err("operation {op.name}: {op.kind} is not supported")
-        out.push(Step(operation: op.name, tool: op.tool, moves: path.moves))
+        out.push(Step(operation: op.name, tool: op.tool, moves: path.moves, through: op.through))
     Ok(out)

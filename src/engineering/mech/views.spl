@@ -3,7 +3,7 @@
 # Third-angle layout: the top view stands above the front view and the right
 # view stands to the right of the front view. Only rectangular outlines are
 # drawn, because edge visibility of other outlines is not worked out here.
-# There are no section views.
+# Sections are in section.spl.
 
 use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length}
 use engineering.core.geom.{Point2, point_nm}

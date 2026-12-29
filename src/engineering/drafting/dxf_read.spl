@@ -1,18 +1,21 @@
 # DXF AC1015 ASCII reader for the declared entity subset.
 #
 # Everything the drafting model cannot hold is listed as a loss with its line
-# number, with two exceptions that are not listed: the own position, height and
-# rotation of an ATTRIB, and the text position of a DIMENSION. Layer lineweight
-# and BLOCK header groups are not checked either.
-# Header variables, text styles, views and plot settings are outside the
-# declared profile and are not listed one by one.
+# number. A value that follows from the rest of the file is a loss only when it
+# differs from what this program would derive: the placement of an attribute
+# comes from its definition and its insert, and the text of a dimension stands
+# in the middle of its line. One nanometre of difference is rounding.
+# Not listed one by one: header variables, block records, text styles, views,
+# plot settings, plot style handles, and the measured value and drawn picture
+# of a dimension, which follow from its points.
 
 use engineering.core.slices.{part}
-use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, unit_nm, scale_decimal, parse_whole, MICRODEG}
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, unit_nm, scale_decimal, parse_whole, MICRODEG, format_length, format_angle}
 use engineering.core.geom.{Point2, point_nm, normalize_angle}
 use engineering.core.model.{Document, DocumentId, FeatureId, Revision, Record, new_document}
-use engineering.drafting.entities.{Entity, Shape, AttributeValue, Block, Layer, Layout, entity_record, entity_error, layer_record, block_record, layout_record, layout_error}
-use engineering.drafting.dxf_write.{DXF_VERSION, unit_of_dxf_code}
+use engineering.drafting.entities.{Entity, Shape, AttributeValue, Block, Layer, Layout, entity_record, entity_error, layer_record, block_record, layout_record, layout_error, entities_in, find_block, place_point, dimension_middle}
+use engineering.drafting.dxf_write.{DXF_VERSION, HATCH_PATTERN, unit_of_dxf_code, attribute_layer}
+use engineering.drafting.dxf_hatch.{HatchGroup, read_hatch}
 
 struct Pair:
     code: i64
@@ -71,6 +74,14 @@ fn first(item: Item, code: i64) -> text?:
 
 fn first_or(item: Item, code: i64, fallback: text) -> text:
     first(item, code) ?? fallback
+
+fn line_of(item: Item, code: i64) -> i64:
+    for p in item.pairs:
+        if p.code == code: return p.line
+    item.line
+
+fn is_near(a: Point2, b: Point2) -> bool:
+    (a.x.nm - b.x.nm).abs() <= 1 and (a.y.nm - b.y.nm).abs() <= 1
 
 fn from_dxf_text(raw: text) -> text:
     val parts = raw.split("\\U+")
@@ -182,12 +193,15 @@ class Reader:
                 self.keep(item, block, Shape.AttributeSlot(from_dxf_text(first_or(item, 2, "")), self.point(item, 10)?, self.len(item, 40)?, from_dxf_text(first_or(item, 1, ""))))
             elif kind == "DIMENSION":
                 self.read_dimension(item, block)?
+            elif kind == "HATCH":
+                self.read_hatch_item(item, block)
             elif kind == "INSERT":
                 self.check(item, [2, 10, 20, 50, 66])
                 var attributes: [AttributeValue] = []
                 if first_or(item, 66, "0").trim() == "1":
                     while i < items.len() and items[i].kind == "ATTRIB":
                         self.check(items[i], [10, 20, 40, 1, 2, 50])
+                        self.check_attribute(item, items[i])?
                         attributes.push(AttributeValue(tag: from_dxf_text(first_or(items[i], 2, "")), value: from_dxf_text(first_or(items[i], 1, ""))))
                         i = i + 1
                     if i < items.len() and items[i].kind == "SEQEND": i = i + 1
@@ -223,8 +237,57 @@ class Reader:
         val shown = first_or(item, 1, "").trim()
         if shown != "" and shown != "<>": self.lose(item.line, "DIMENSION text override {shown}")
         self.check(item, [2, 10, 20, 11, 21, 70, 1, 13, 23, 14, 24, 50, 42])
-        self.keep(item, block, Shape.Dimension(self.point(item, 13)?, self.point(item, 14)?, self.point(item, 10)?, angle.udeg % (2 * quarter) == quarter))
+        val a = self.point(item, 13)?
+        val b = self.point(item, 14)?
+        val at = self.point(item, 10)?
+        val vertical = angle.udeg % (2 * quarter) == quarter
+        if first(item, 11).is_some():
+            val stated = self.point(item, 11)?
+            val middle = dimension_middle(a, b, at, vertical)
+            if not is_near(stated, middle): self.lose(line_of(item, 11), "DIMENSION text position {self.shown(stated)} instead of {self.shown(middle)}")
+        self.keep(item, block, Shape.Dimension(a, b, at, vertical))
         Ok(nil)
+
+    fn shown(p: Point2) -> text:
+        "{format_length(p.x, self.unit)},{format_length(p.y, self.unit)}"
+
+    # An attribute stands where its definition and the insert put it.
+    me check_attribute(insert: Item, item: Item) -> Result<Nil, text>:
+        val name = from_dxf_text(first_or(insert, 2, ""))
+        val found = find_block(self.doc, name)
+        # The insert itself is reported when its block is missing.
+        if found.is_err(): return Ok(nil)
+        val block = found.unwrap()
+        val tag = from_dxf_text(first_or(item, 2, ""))
+        val turn = self.angle(insert, 50)?
+        for e in entities_in(self.doc, name)?:
+            match e.shape:
+                case Shape.AttributeSlot(slot, slot_at, height, _):
+                    if slot != tag: continue
+                    val want = place_point(slot_at, block.base, self.point(insert, 10)?, turn)
+                    val at = self.point(item, 10)?
+                    if not is_near(at, want): self.lose(line_of(item, 10), "ATTRIB {tag} position {self.shown(at)} instead of {self.shown(want)}")
+                    val size = self.len(item, 40)?
+                    if (size.nm - height.nm).abs() > 1: self.lose(line_of(item, 40), "ATTRIB {tag} height {format_length(size, self.unit)} instead of {format_length(height, self.unit)}")
+                    val own_turn = self.angle(item, 50)?
+                    if own_turn.udeg != turn.udeg: self.lose(line_of(item, 50), "ATTRIB {tag} rotation {format_angle(own_turn)} instead of {format_angle(turn)}")
+                    val layer = from_dxf_text(first_or(item, 8, "0"))
+                    val usual = attribute_layer(e, from_dxf_text(first_or(insert, 8, "0")))
+                    if layer != usual: self.lose(line_of(item, 8), "ATTRIB {tag} layer {layer} instead of {usual}")
+                case _: pass_do_nothing
+        Ok(nil)
+
+    me read_hatch_item(item: Item, block: text):
+        match read_hatch(item.pairs.map(\p: HatchGroup(code: p.code, value: p.value)), self.unit):
+            case Err(why): self.lose(item.line, "HATCH entity on layer {first_or(item, 8, "0").trim()}: {why}")
+            case Ok(found):
+                val name = first_or(item, 2, "").trim()
+                if name != HATCH_PATTERN: self.lose(item.line, "HATCH pattern name {name}")
+                if found.linked: self.lose(item.line, "HATCH link to its boundary objects")
+                self.check(Item(kind: item.kind, line: item.line, pairs: item.pairs.slice(0, found.path_from)), [2, 91])
+                # Groups 10 and 20 after the paths are points picked inside.
+                self.check(Item(kind: item.kind, line: item.line, pairs: item.pairs.slice(found.path_to, item.pairs.len())), [75, 76, 52, 41, 78, 53, 43, 44, 45, 46, 79, 47, 98, 10, 20])
+                self.keep(item, block, Shape.Hatch(found.fill))
 
     me read_layers(items: [Item]):
         for item in items:
@@ -237,6 +300,9 @@ class Reader:
             if color < 0: self.lose(item.line, "layer {name} is switched off")
             if linetype != "CONTINUOUS" and linetype != "HIDDEN": self.lose(item.line, "layer {name} linetype {linetype}")
             if first_or(item, 290, "1").trim() != "1": self.lose(item.line, "layer {name} does not plot")
+            val weight = first_or(item, 370, "-3").trim()
+            if weight != "-3": self.lose(line_of(item, 370), "layer {name} lineweight {weight}")
+            self.check(item, [2, 6, 62, 70, 290, 370, 390])
             if name == "0" and color == 7 and linetype == "CONTINUOUS": continue
             self.layer_names.push(name)
             self.add(layer_record(self.next_id(), Layer(name: name, color: if color < 0: 0 - color else: color, linetype: if linetype == "HIDDEN": "HIDDEN" else: "CONTINUOUS")))
@@ -262,9 +328,22 @@ class Reader:
             if upper.starts_with("*") or flags % 4 > 2 or flags >= 4:
                 self.lose(head.line, "block {name} (anonymous or external)")
                 continue
+            self.check_block_header(head, name, flags)
             self.add(block_record(self.next_id(), Block(name: name, base: self.point(head, 10)?)))
             self.read_entities(body, name)?
         Ok(nil)
+
+    me check_block_header(head: Item, name: text, flags: i64):
+        self.check(head, [1, 2, 3, 4, 10, 20, 70])
+        if flags == 1: self.lose(line_of(head, 70), "block {name} flags 1")
+        val layer = from_dxf_text(first_or(head, 8, "0"))
+        if layer != "0": self.lose(line_of(head, 8), "block {name} on layer {layer}")
+        val second = from_dxf_text(first_or(head, 3, name))
+        if second != name: self.lose(line_of(head, 3), "block {name} second name {second}")
+        val path = first_or(head, 1, "").trim()
+        if path != "": self.lose(line_of(head, 1), "block {name} path {path}")
+        val description = from_dxf_text(first_or(head, 4, "")).trim()
+        if description != "": self.lose(line_of(head, 4), "block {name} description {description}")
 
     # The one paper layout: size from its LAYOUT object, scale from viewport 2.
     me read_layout(objects: [Item], entities: [Item]) -> Result<Nil, text>:
@@ -325,6 +404,7 @@ fn default_group(kind: text, p: Pair) -> bool:
     if c == 40 or c == 41 or c == 42 or c == 43:
         return if kind == "LWPOLYLINE": is_zero(v) else: is_one(v)
     if c == 48 or c == 230: return is_one(v)
+    if kind == "HATCH" and (c == 10 or c == 20 or c == 77): return is_zero(v)
     if kind == "INSERT" and (c == 70 or c == 71): return v == "1"
     if kind == "DIMENSION" and c == 71: return v == "5"
     if kind == "DIMENSION" and c == 72: return v == "1"

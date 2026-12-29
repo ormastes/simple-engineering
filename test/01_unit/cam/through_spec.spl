@@ -1,0 +1,80 @@
+use std.spec
+use engineering.core.units.{LengthUnit}
+use engineering.core.session.{Session}
+use engineering.app.replay.{run_command}
+use engineering.cam.job.{Tool, load_setup, load_operations}
+use engineering.cam.plan.{Step, Move, plan_toolpath}
+use engineering.cam.simulate.{Stock, replay_steps}
+
+# A 12 x 12 x 4 plate with one 4 mm hole, in a blank of its own size.
+fn plate() -> Session:
+    val s = Session.start("p", LengthUnit.Millimetre)
+    for line in ["material M density=1000", "part P material=M", "point P a at=0,0", "point P b at=12,0", "point P c at=12,12", "point P d at=0,12", "constrain P coincident a=a b=origin", "constrain P horizontal a=a b=b", "constrain P vertical a=b b=c", "constrain P horizontal a=d b=c", "constrain P vertical a=a b=d", "constrain P distance a=a b=b value=12", "constrain P distance a=b b=c value=12", "plate P outline=a,b,c,d thickness=4", "hole P h x=6 y=6 diameter=4", "machine VM travel=100,100,100", "stock P low=0,0,0 high=12,12,4 origin=30,30,20 clearance=10 cell=2", "tool D4 kind=drill diameter=4 flute=20 stickout=30 holder=10", "operation holes kind=drill tool=D4 feed=100 feature=h"]:
+        val done = run_command(s, line)
+        if done.is_err(): print "{line}: {done.unwrap_err()}"
+    s
+
+fn said(s: Session, command: text) -> text:
+    match run_command(s, command):
+        case Ok(m): m
+        case Err(e): "REFUSED {e}"
+
+fn move(rapid: bool, x: i64, y: i64, z_um: i64) -> Move:
+    Move(rapid: rapid, x: x * 1000000, y: y * 1000000, z: z_um * 1000, feed: if rapid: 0 else: 1000000)
+
+fn replayed(s: Session, through_um: i64, moves: [Move]) -> text:
+    val tool = load_operations(s.doc).unwrap()[0].tool
+    val step = Step(operation: "op", tool: tool, moves: moves, through: through_um * 1000)
+    match replay_steps(Stock.fresh(load_setup(s.doc).unwrap()), [step]):
+        case Ok(r): "ok {r.moves} removed {(r.removed_mm3 + 0.5) as i64} gouged {r.gouged}"
+        case Err(e): e
+
+describe "a cut below the stock":
+    val s = plate()
+
+    it "is refused unless the step allows it, and reaching the bottom is not below it":
+        val plunge = [move(true, 6, 6, 10000), move(false, 6, 6, -1), move(true, 6, 6, 10000)]
+        expect(replayed(s, 0, plunge)).to_equal("op move 2: move at Z -0.001 is below the stock, which ends at 0; the operation does not allow through-cutting")
+        # Cell centres at 5 and 7 are sqrt 2 from the hole centre: 4 cells of
+        # 2 x 2 x 4 mm, however deep the drill goes.
+        expect(replayed(s, 1, plunge)).to_equal("ok 3 removed 64 gouged 0")
+        expect(replayed(s, 0, [move(true, 6, 6, 10000), move(false, 6, 6, 0), move(true, 6, 6, 10000)])).to_equal("ok 3 removed 64 gouged 0")
+
+    it "is refused deeper than the step allows":
+        expect(replayed(s, 1000, [move(true, 6, 6, 10000), move(false, 6, 6, -1001)])).to_contain("move at Z -1.001 is below the stock, which ends at 0; the operation allows through-cutting to -1")
+
+    it "is refused beside the stock, on the way up, and as a rapid into an open hole":
+        val plunge = [move(true, 20, 6, 10000), move(true, 20, 6, -500)]
+        expect(replayed(s, 0, plunge)).to_contain("op move 2: move at Z -0.5 is below the stock")
+        expect(replayed(s, 500, plunge + [move(false, 25, 6, -500), move(false, 25, 6, 10000)])).to_equal("ok 4 removed 0 gouged 0")
+        val drilled = [move(true, 6, 6, 10000), move(false, 6, 6, 0), move(true, 6, 6, 10000), move(true, 6, 6, -5000)]
+        expect(replayed(s, 0, drilled)).to_contain("op move 4: move at Z -5 is below the stock")
+
+    it "still meets a fixture under the stock":
+        val t = plate()
+        said(t, "fixture table low=0,0,-5 high=12,12,-1")
+        expect(replayed(t, 2000, [move(true, 6, 6, 10000), move(false, 6, 6, -2000)])).to_contain("collision: tool D4 with fixture table")
+
+describe "a through-cutting operation":
+    it "drills to its stated depth, and only then":
+        val s = plate()
+        val before = plan_toolpath(load_setup(s.doc).unwrap(), load_operations(s.doc).unwrap()).unwrap()
+        expect(before[0].moves[1].z).to_equal(0)
+        said(s, "write-simulation job build/through.simulation.txt")
+        expect(said(s, "operation holes kind=drill tool=D4 feed=100 feature=h through=1.5")).to_contain("operation ")
+        val after = plan_toolpath(load_setup(s.doc).unwrap(), load_operations(s.doc).unwrap()).unwrap()
+        expect(after[0].moves[1].z).to_equal(-1500000)
+        expect(said(s, "simulate")).to_contain("3 moves, removed about 64 mm3")
+        # the permission is part of the job, so a program made without it is stale
+        expect(said(s, "check-simulation build/through.simulation.txt")).to_contain("REFUSED stale program")
+
+    it "is stated only where it has a meaning":
+        val s = plate()
+        run_command(s, "tool E4 kind=endmill diameter=4 flute=12 stickout=20 holder=10")
+        expect(said(s, "operation top kind=face tool=E4 feed=100 stepdown=1 stepover=2 through=1")).to_contain("REFUSED through= is for drill and profile operations")
+        expect(said(s, "operation holes kind=drill tool=D4 feed=100 feature=h through=0")).to_contain("REFUSED through= must be positive")
+        said(s, "operation round kind=profile tool=E4 feed=100 stepdown=4 through=1")
+        val steps = plan_toolpath(load_setup(s.doc).unwrap(), load_operations(s.doc).unwrap()).unwrap()
+        # 4 mm of plate and 1 below it in two equal passes: 4 - 2.5 and -1
+        expect(steps[1].moves[1].z).to_equal(1500000)
+        expect(steps[1].moves[8].z).to_equal(-1000000)

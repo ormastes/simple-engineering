@@ -6,7 +6,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.math.special.{sqrt_f64}
 use engineering.core.slices.{part}
 use engineering.core.units.{ExactLength, LengthUnit, length_mm, length_from_mm, parse_length, parse_whole, is_digits}
-use engineering.core.geom.{Point2, point_nm, scale_nearest}
+use engineering.core.geom.{Point2, point_nm, scale_nearest, doubled_area, segments_touch, squared_distance_to_segment, inside_outline, outline_error}
 use engineering.core.model.{Document, Record, BodyId, field_or, field_whole, field_length, find_named, records_of}
 use engineering.mech.sketch.{SketchPoint, Constraint, ConstraintKind, SketchResult, solve_sketch}
 
@@ -149,73 +149,19 @@ pub fn evaluate_part(doc: Document, name: text) -> Result<Plate, text>:
     if val why = problem: return Err("part {name}: {why}")
     Ok(plate)
 
-# Twice the signed area in mm^2.
-fn doubled_area(outline: [Point2]) -> f64:
-    var sum = 0.0
-    for i in 0..outline.len():
-        val a = outline[i]
-        val b = outline[(i + 1) % outline.len()]
-        sum = sum + length_mm(a.x) * length_mm(b.y) - length_mm(b.x) * length_mm(a.y)
-    sum
-
 fn counterclockwise(outline: [Point2]) -> [Point2]:
     if doubled_area(outline) >= 0.0: return outline
     outline.reverse()
 
-fn side(a: Point2, b: Point2, p: Point2) -> f64:
-    length_mm(ExactLength(nm: b.x.nm - a.x.nm)) * length_mm(ExactLength(nm: p.y.nm - a.y.nm)) - length_mm(ExactLength(nm: b.y.nm - a.y.nm)) * length_mm(ExactLength(nm: p.x.nm - a.x.nm))
-
-fn on_box(a: Point2, b: Point2, p: Point2) -> bool:
-    p.x.nm >= low(a.x.nm, b.x.nm) and p.x.nm <= high(a.x.nm, b.x.nm) and p.y.nm >= low(a.y.nm, b.y.nm) and p.y.nm <= high(a.y.nm, b.y.nm)
-
 fn low(a: i64, b: i64) -> i64: if a < b: a else: b
 fn high(a: i64, b: i64) -> i64: if a > b: a else: b
-
-fn segments_touch(a: Point2, b: Point2, c: Point2, d: Point2) -> bool:
-    val s1 = side(a, b, c)
-    val s2 = side(a, b, d)
-    val s3 = side(c, d, a)
-    val s4 = side(c, d, b)
-    if ((s1 > 0.0 and s2 < 0.0) or (s1 < 0.0 and s2 > 0.0)) and ((s3 > 0.0 and s4 < 0.0) or (s3 < 0.0 and s4 > 0.0)): return true
-    (s1 == 0.0 and on_box(a, b, c)) or (s2 == 0.0 and on_box(a, b, d)) or (s3 == 0.0 and on_box(c, d, a)) or (s4 == 0.0 and on_box(c, d, b))
-
-fn squared_distance_to_segment(p: Point2, a: Point2, b: Point2) -> f64:
-    val dx = length_mm(b.x) - length_mm(a.x)
-    val dy = length_mm(b.y) - length_mm(a.y)
-    val px = length_mm(p.x) - length_mm(a.x)
-    val py = length_mm(p.y) - length_mm(a.y)
-    var t = (px * dx + py * dy) / (dx * dx + dy * dy)
-    if t < 0.0: t = 0.0
-    if t > 1.0: t = 1.0
-    val ex = px - t * dx
-    val ey = py - t * dy
-    ex * ex + ey * ey
-
-pub fn inside_outline(outline: [Point2], p: Point2) -> bool:
-    var inside = false
-    val x = length_mm(p.x)
-    val y = length_mm(p.y)
-    for i in 0..outline.len():
-        val a = outline[i]
-        val b = outline[(i + 1) % outline.len()]
-        val ay = length_mm(a.y)
-        val by = length_mm(b.y)
-        if (ay > y) != (by > y):
-            val at = length_mm(a.x) + (y - ay) / (by - ay) * (length_mm(b.x) - length_mm(a.x))
-            if x < at: inside = not inside
-    inside
 
 # The closed-form volume holds only for a simple outline with separate holes
 # and pockets that lie wholly inside it, so anything else is refused.
 fn plate_error(plate: Plate) -> text?:
     val n = plate.outline.len()
-    if n < 3: return Some("an outline needs three points")
-    if doubled_area(plate.outline) <= 0.0: return Some("the outline has no area")
-    for i in 0..n:
-        if plate.outline[i].x.nm == plate.outline[(i + 1) % n].x.nm and plate.outline[i].y.nm == plate.outline[(i + 1) % n].y.nm: return Some("two outline points coincide")
-        for j in (i + 2)..n:
-            if i == 0 and j == n - 1: continue
-            if segments_touch(plate.outline[i], plate.outline[i + 1], plate.outline[j], plate.outline[(j + 1) % n]): return Some("the outline crosses itself")
+    val fault = outline_error(plate.outline)
+    if val why = fault: return Some(why)
     for i in 0..plate.holes.len():
         val h = plate.holes[i]
         val radius = length_mm(h.diameter) / 2.0

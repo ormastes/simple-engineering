@@ -45,6 +45,8 @@ struct Operation:
     stepdown: i64
     stepover: i64
     feature: text
+    # How far below the stock the operation may cut; 0 forbids it.
+    through: i64
 
 val OPERATION_KINDS = ["face", "pocket", "profile", "drill"]
 
@@ -73,10 +75,15 @@ pub fn load_tool(doc: Document, name: text) -> Result<Tool, text>:
     val r = found.unwrap()
     Ok(Tool(name: name, kind: field_or(r, "tool_kind", ""), diameter: (field_length(r, "diameter")?).nm, flute: (field_length(r, "flute")?).nm, stickout: (field_length(r, "stickout")?).nm, holder: (field_length(r, "holder")?).nm))
 
+# Absent in jobs stored before through-cutting could be stated.
+fn through_of(r: Record) -> Result<i64, text>:
+    if field_or(r, "through", "") == "": return Ok(0)
+    Ok((field_length(r, "through")?).nm)
+
 pub fn load_operations(doc: Document) -> Result<[Operation], text>:
     var out: [Operation] = []
     for r in records_of(doc, "operation"):
-        out.push(Operation(name: field_or(r, "name", ""), kind: field_or(r, "operation_kind", ""), tool: load_tool(doc, field_or(r, "tool", ""))?, feed: (field_length(r, "feed")?).nm, stepdown: (field_length(r, "stepdown")?).nm, stepover: (field_length(r, "stepover")?).nm, feature: field_or(r, "feature", "")))
+        out.push(Operation(name: field_or(r, "name", ""), kind: field_or(r, "operation_kind", ""), tool: load_tool(doc, field_or(r, "tool", ""))?, feed: (field_length(r, "feed")?).nm, stepdown: (field_length(r, "stepdown")?).nm, stepover: (field_length(r, "stepover")?).nm, feature: field_or(r, "feature", ""), through: through_of(r)?))
     if out.len() == 0: return Err("the job has no operation")
     Ok(out)
 

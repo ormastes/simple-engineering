@@ -3,6 +3,7 @@
 use engineering.core.units.{ExactLength, ExactAngle, parse_whole}
 use engineering.core.geom.{Point2, point_nm, same_point, add_points, sub_points, rotate_point, normalize_angle}
 use engineering.core.model.{Document, Record, FeatureId, Field, field, length_field, field_or, field_length, field_angle, field_whole, record_field, records_of, find_named, escape_value, unescape_value}
+use engineering.drafting.hatch.{HatchLoop, HatchFill, hatch_error, move_hatch, reshape_hatch}
 
 struct AttributeValue:
     tag: text
@@ -17,6 +18,7 @@ enum Shape:
     Dimension(a: Point2, b: Point2, at: Point2, vertical: bool)
     Insert(block: text, at: Point2, rotation: ExactAngle, attributes: [AttributeValue])
     AttributeSlot(tag: text, at: Point2, height: ExactLength, fallback: text)
+    Hatch(fill: HatchFill)
 
 # Layer 0 always exists. `block` is "" for model space, otherwise the block the entity defines.
 # `origin` is "" for authored entities, otherwise the view that generated it.
@@ -47,7 +49,7 @@ struct Layout:
     view_h: ExactLength
     center: Point2
 
-val ENTITY_KINDS = ["line", "polyline", "circle", "arc", "label", "dimension", "insert", "attribute-slot"]
+val ENTITY_KINDS = ["line", "polyline", "circle", "arc", "label", "dimension", "insert", "attribute-slot", "hatch"]
 val LINETYPES = ["CONTINUOUS", "HIDDEN"]
 # Paper height of dimension text.
 val DIMENSION_TEXT_NM = 2500000
@@ -74,6 +76,28 @@ pub fn points_from_text(raw: text) -> Result<[Point2], text>:
         out.push(point_nm(x.unwrap(), y.unwrap()))
     Ok(out)
 
+# A ring is its points, a circle is "x:y:radius".
+fn loops_text(loops: [HatchLoop]) -> text:
+    var out: [text] = []
+    for l in loops:
+        match l:
+            case HatchLoop.Ring(points): out.push(points_text(points))
+            case HatchLoop.Disc(center, radius): out.push("{center.x.nm}:{center.y.nm}:{radius.nm}")
+    out.join("+")
+
+fn loops_from_text(raw: text) -> Result<[HatchLoop], text>:
+    var out: [HatchLoop] = []
+    for item in raw.split("+"):
+        val cells = item.split(":")
+        if not item.contains("/") and cells.len() == 3:
+            val x = parse_whole(cells[0])
+            val y = parse_whole(cells[1])
+            val r = parse_whole(cells[2])
+            if x.is_none() or y.is_none() or r.is_none(): return Err("damaged circle {item}")
+            out.push(HatchLoop.Disc(point_nm(x.unwrap(), y.unwrap()), ExactLength(nm: r.unwrap())))
+        else: out.push(HatchLoop.Ring(points_from_text(item)?))
+    Ok(out)
+
 fn attributes_text(attributes: [AttributeValue]) -> text:
     var out: [text] = []
     for a in attributes: out.push(escape_value(a.tag) + "=" + escape_value(a.value))
@@ -98,6 +122,7 @@ fn shape_kind(shape: Shape) -> text:
         case Shape.Dimension(_, _, _, _): "dimension"
         case Shape.Insert(_, _, _, _): "insert"
         case Shape.AttributeSlot(_, _, _, _): "attribute-slot"
+        case Shape.Hatch(_): "hatch"
 
 fn shape_fields(shape: Shape) -> [Field]:
     match shape:
@@ -109,6 +134,7 @@ fn shape_fields(shape: Shape) -> [Field]:
         case Shape.Dimension(a, b, at, vertical): point_fields("a", a) + point_fields("b", b) + point_fields("at", on_dimension_line(b, at, vertical)) + [field("vertical", if vertical: "yes" else: "no")]
         case Shape.Insert(block, at, rotation, attributes): [field("name", block)] + point_fields("at", at) + [field("rotation", "{rotation.udeg}"), field("attributes", attributes_text(attributes))]
         case Shape.AttributeSlot(tag, at, height, fallback): [field("tag", tag)] + point_fields("at", at) + [length_field("height", height), field("fallback", fallback)]
+        case Shape.Hatch(fill): [field("loops", loops_text(fill.loops)), field("angle", "{fill.angle.udeg}"), length_field("spacing", fill.spacing)] + point_fields("origin", fill.origin)
 
 # Only the offset of the dimension line matters; the other coordinate follows
 # the second measured point, as it does in DXF.
@@ -128,6 +154,11 @@ fn record_shape(r: Record) -> Result<Shape, text>:
     if r.kind == "dimension": return Ok(Shape.Dimension(point_of(r, "a")?, point_of(r, "b")?, point_of(r, "at")?, field_or(r, "vertical", "no") == "yes"))
     if r.kind == "insert": return Ok(Shape.Insert(field_or(r, "name", ""), point_of(r, "at")?, field_angle(r, "rotation")?, attributes_from_text(field_or(r, "attributes", ""))?))
     if r.kind == "attribute-slot": return Ok(Shape.AttributeSlot(field_or(r, "tag", ""), point_of(r, "at")?, field_length(r, "height")?, field_or(r, "fallback", "")))
+    if r.kind == "hatch":
+        val fill = HatchFill(loops: loops_from_text(field_or(r, "loops", ""))?, angle: field_angle(r, "angle")?, spacing: field_length(r, "spacing")?, origin: point_of(r, "origin")?)
+        val problem = hatch_error(fill)
+        if val why = problem: return Err("record {r.id.n}: {why}")
+        return Ok(Shape.Hatch(fill))
     Err("record {r.id.n} is a {r.kind}, not a drawing entity")
 
 pub fn record_entity(r: Record) -> Result<Entity, text>:
@@ -206,6 +237,7 @@ pub fn entity_error(doc: Document, e: Entity) -> text?:
             if e.block == "": return Some("an attribute slot belongs in a block")
             if tag == "" or tag.contains(" ") or height.nm <= 0: return Some("an attribute slot needs a tag without spaces and a height")
             if slot_tags(doc, e.block).contains(tag): return Some("block {e.block} already has attribute {tag}")
+        case Shape.Hatch(fill): return hatch_error(fill)
     None
 
 fn slot_tags(doc: Document, block: text) -> [text]:
@@ -218,6 +250,10 @@ pub fn dimension_value(a: Point2, b: Point2, vertical: bool) -> ExactLength:
     val span = if vertical: b.y.nm - a.y.nm else: b.x.nm - a.x.nm
     ExactLength(nm: if span < 0: 0 - span else: span)
 
+# Where DXF puts the text of a dimension that nobody has moved.
+pub fn dimension_middle(a: Point2, b: Point2, at: Point2, vertical: bool) -> Point2:
+    if vertical: point_nm(at.x.nm, (a.y.nm + b.y.nm) / 2) else: point_nm((a.x.nm + b.x.nm) / 2, at.y.nm)
+
 # Moves a whole entity.
 pub fn move_shape(shape: Shape, by: Point2) -> Shape:
     match shape:
@@ -229,12 +265,14 @@ pub fn move_shape(shape: Shape, by: Point2) -> Shape:
         case Shape.Dimension(a, b, at, vertical): Shape.Dimension(add_points(a, by), add_points(b, by), add_points(at, by), vertical)
         case Shape.Insert(block, at, rotation, attributes): Shape.Insert(block, add_points(at, by), rotation, attributes)
         case Shape.AttributeSlot(tag, at, height, fallback): Shape.AttributeSlot(tag, add_points(at, by), height, fallback)
+        case Shape.Hatch(fill): Shape.Hatch(move_hatch(fill, by))
 
 fn inside(p: Point2, low: Point2, high: Point2) -> bool:
     p.x.nm >= low.x.nm and p.x.nm <= high.x.nm and p.y.nm >= low.y.nm and p.y.nm <= high.y.nm
 
 # Moves only the defining points inside the window. Shapes without separate
-# end points move as a whole when their anchor is inside.
+# end points move as a whole when their anchor is inside. The boundary of a
+# hatch is stretched and its pattern lines stay where they were.
 pub fn stretch_shape(shape: Shape, low: Point2, high: Point2, by: Point2) -> Shape:
     val pull = \p: if inside(p, low, high): add_points(p, by) else: p
     match shape:
@@ -246,6 +284,7 @@ pub fn stretch_shape(shape: Shape, low: Point2, high: Point2, by: Point2) -> Sha
         case Shape.Dimension(a, b, at, vertical): Shape.Dimension(pull(a), pull(b), pull(at), vertical)
         case Shape.Insert(block, at, rotation, attributes): Shape.Insert(block, pull(at), rotation, attributes)
         case Shape.AttributeSlot(tag, at, height, fallback): Shape.AttributeSlot(tag, pull(at), height, fallback)
+        case Shape.Hatch(fill): Shape.Hatch(reshape_hatch(fill, pull))
 
 # A block-local point placed by an insert.
 pub fn place_point(p: Point2, base: Point2, at: Point2, rotation: ExactAngle) -> Point2:

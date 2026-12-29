@@ -9,11 +9,13 @@ use engineering.core.session.{Session}
 use engineering.core.storage.{read_text, replace_file}
 use engineering.app.args.{Args, word, option, option_or, need, need_length, need_point, need_points, need_angle, need_whole, need_id, only_options}
 use engineering.drafting.entities.{Entity, Shape, AttributeValue, Layer, Block, Layout, ENTITY_KINDS, LINETYPES, entity_record, record_entity, entity_error, layer_record, block_record, layout_record, layout_error, move_shape, stretch_shape, dimension_value}
+use engineering.drafting.hatch.{HatchLoop, HatchFill}
+use engineering.drafting.snap.{find_snap, snap_name}
 use engineering.drafting.dxf_write.{write_dxf}
 use engineering.drafting.dxf_read.{read_dxf, losses_text}
 use engineering.drafting.pdf.{plot_layout}
 
-val DRAFTING_VERBS = ["layer", "line", "polyline", "circle", "arc", "text", "dim", "block", "attdef", "insert", "move", "stretch", "delete", "layout", "export-dxf", "import-dxf", "plot"]
+val DRAFTING_VERBS = ["layer", "line", "polyline", "circle", "arc", "text", "dim", "block", "attdef", "insert", "hatch", "snap", "move", "stretch", "delete", "layout", "export-dxf", "import-dxf", "plot"]
 
 fn commit_one(s: Session, label: text, record: Record) -> Result<text, text>:
     s.commit(s.doc.revision, ChangeSet(label: "{label} {record.id.n}", puts: [record], removes: []))?
@@ -48,6 +50,31 @@ fn add_insert(s: Session, args: Args) -> Result<text, text>:
         elif not ["layer", "at", "rotation"].contains(o.key): return Err("unknown option {o.key}=")
     val rotation = parse_angle(option_or(args, "rotation", "0"))?
     add_shape(s, args, "insert", Shape.Insert(word(args, 1), need_point(args, "at")?, rotation, attributes))
+
+# The boundary is copied from closed polylines and circles of the same block;
+# later changes of those entities do not change the hatch.
+fn add_hatch(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["layer", "block", "boundary", "angle", "spacing", "origin"])?
+    var loops: [HatchLoop] = []
+    for raw in (need(args, "boundary")?).split(","):
+        val n = parse_whole(raw)
+        if n.is_none(): return Err("boundary= lists record IDs")
+        val e = load_entity(s, FeatureId(n: n.unwrap()))?
+        if e.block != option_or(args, "block", ""): return Err("entity {raw} is in another block")
+        match e.shape:
+            case Shape.Polyline(points, true): loops.push(HatchLoop.Ring(points))
+            case Shape.Circle(center, radius): loops.push(HatchLoop.Disc(center, radius))
+            case _: return Err("entity {raw} is not a closed polyline or a circle")
+    val origin = if option(args, "origin").is_some(): need_point(args, "origin")? else: point_nm(0, 0)
+    add_shape(s, args, "hatch", Shape.Hatch(HatchFill(loops: loops, angle: need_angle(args, "angle")?, spacing: need_length(args, "spacing")?, origin: origin)))
+
+fn show_snap(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["at", "aperture"])?
+    match find_snap(s.doc, need_point(args, "at")?, need_length(args, "aperture")?)?:
+        case None: Ok("no snap")
+        case Some(hit):
+            val ids = hit.entities.map(\e: "{e.n}").join(" and ")
+            Ok("{snap_name(hit.kind)} {format_length(hit.at.x, s.doc.unit)},{format_length(hit.at.y, s.doc.unit)} of {ids}")
 
 fn parse_scale(raw: text) -> Result<[i64], text>:
     val parts = raw.split(":")
@@ -173,6 +200,8 @@ pub fn run_drafting(s: Session, args: Args) -> Result<text, text>:
         only_options(args, ["layer", "block", "tag", "at", "height", "default"])?
         return add_shape(s, args, verb, Shape.AttributeSlot(need(args, "tag")?, need_point(args, "at")?, need_length(args, "height")?, option_or(args, "default", "")))
     if verb == "insert": return add_insert(s, args)
+    if verb == "hatch": return add_hatch(s, args)
+    if verb == "snap": return show_snap(s, args)
     if verb == "move":
         only_options(args, ["by"])?
         val e = load_entity(s, need_id(args, 1)?)?

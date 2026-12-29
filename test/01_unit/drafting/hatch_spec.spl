@@ -1,0 +1,230 @@
+use std.spec
+use engineering.core.units.{LengthUnit, ExactLength, ExactAngle}
+use engineering.core.geom.{Point2, point_nm}
+use engineering.core.session.{Session}
+use engineering.core.model.{records_of, record_text, with_field, field_or, document_digest}
+use engineering.app.replay.{run_command}
+use engineering.drafting.entities.{record_entity}
+use engineering.drafting.hatch.{HatchLoop, HatchFill, Segment, hatch_lines, hatch_error}
+use engineering.drafting.dxf_write.{write_dxf}
+use engineering.drafting.dxf_read.{read_dxf, losses_text}
+use engineering.drafting.pdf.{plot_layout}
+
+fn at(x: i64, y: i64) -> Point2: point_nm(x * 1000000, y * 1000000)
+
+fn ring(points: [Point2]) -> HatchLoop: HatchLoop.Ring(points)
+
+fn square(low: i64, high: i64) -> HatchLoop:
+    ring([at(low, low), at(high, low), at(high, high), at(low, high)])
+
+fn disc(x: i64, y: i64, radius_nm: i64) -> HatchLoop:
+    HatchLoop.Disc(at(x, y), ExactLength(nm: radius_nm))
+
+fn fill(loops: [HatchLoop], degrees: i64, spacing: i64, origin: Point2) -> HatchFill:
+    HatchFill(loops: loops, angle: ExactAngle(udeg: degrees * 1000000), spacing: ExactLength(nm: spacing * 1000000), origin: origin)
+
+fn shown(lines: [Segment]) -> text:
+    lines.map(\s: "{s.a.x.nm},{s.a.y.nm}>{s.b.x.nm},{s.b.y.nm}").join(" ")
+
+fn within_nm(a: i64, b: i64) -> bool: (a - b).abs() <= 1
+
+describe "hatch lines":
+    it "stop at the outer boundary and at a round hole":
+        # Rows y 1, 3, 5, 7, 9 of a 10 mm square around a hole of radius 2.5 at
+        # (5,5). Rows 3 and 7 are 2 off centre: half chord sqrt(6.25-4) = 1.5.
+        val got = shown(hatch_lines(fill([square(0, 10), disc(5, 5, 2500000)], 0, 2, at(0, 1))))
+        expect(got).to_equal("0,1000000>10000000,1000000 0,3000000>3500000,3000000 6500000,3000000>10000000,3000000 0,5000000>2500000,5000000 7500000,5000000>10000000,5000000 0,7000000>3500000,7000000 6500000,7000000>10000000,7000000 0,9000000>10000000,9000000")
+
+    it "pass through a corner once and are not cut by a hole they only touch":
+        val diamond = ring([at(5, 0), at(10, 5), at(5, 10), at(0, 5)])
+        expect(shown(hatch_lines(fill([diamond], 0, 5, at(0, 0))))).to_equal("0,5000000>10000000,5000000")
+        # row 3 touches the circle of radius 2 at (5,5); row 6 would cut it
+        val rows = hatch_lines(fill([square(0, 10), disc(5, 5, 2000000)], 0, 10, at(0, 3)))
+        expect(shown(rows)).to_equal("0,3000000>10000000,3000000")
+
+    it "fill both arms of a notched outline and an island in a hole":
+        val notched = ring([at(0, 0), at(9, 0), at(9, 6), at(6, 6), at(6, 3), at(3, 3), at(3, 6), at(0, 6)])
+        expect(shown(hatch_lines(fill([notched], 0, 9, at(0, 4))))).to_equal("0,4000000>3000000,4000000 6000000,4000000>9000000,4000000")
+        val nested = hatch_lines(fill([square(0, 10), square(2, 8), square(4, 6)], 90, 20, at(5, 0)))
+        expect(shown(nested)).to_equal("5000000,0>5000000,2000000 5000000,4000000>5000000,6000000 5000000,8000000>5000000,10000000")
+
+    it "end on the boundary at 45 degrees":
+        # y - x = 3k * sqrt 2; k from -2 to 2 crosses the 10 mm square
+        val lines = hatch_lines(fill([square(0, 10)], 45, 3, at(0, 0)))
+        expect(lines.len()).to_equal(5)
+        # k = 1: from (0, 4.242641) to (5.757359, 10)
+        val one = lines[3]
+        assert_true(within_nm(one.a.x.nm, 0) and within_nm(one.a.y.nm, 4242641))
+        assert_true(within_nm(one.b.x.nm, 5757359) and within_nm(one.b.y.nm, 10000000))
+
+    it "are refused for a boundary or pattern without a clear meaning":
+        val o = at(0, 0)
+        expect(hatch_error(fill([], 0, 1, o)) ?? "").to_contain("needs a boundary")
+        expect(hatch_error(fill([square(0, 10)], 0, 0, o)) ?? "").to_contain("positive spacing")
+        expect(hatch_error(fill([ring([at(0, 0), at(9, 9), at(9, 0), at(0, 8)])], 0, 1, o)) ?? "").to_contain("crosses itself")
+        expect(hatch_error(fill([square(0, 10), disc(9, 5, 2000000)], 0, 1, o)) ?? "").to_contain("1 and 2 touch or cross")
+        expect(hatch_error(fill([square(0, 10), square(5, 15)], 0, 1, o)) ?? "").to_contain("1 and 2 touch or cross")
+        expect(hatch_error(fill([disc(0, 0, 3000000), disc(5, 0, 2000000)], 0, 1, o)) ?? "").to_contain("1 and 2 touch or cross")
+        expect(hatch_error(HatchFill(loops: [square(0, 11)], angle: ExactAngle(udeg: 0), spacing: ExactLength(nm: 1000), origin: o)) ?? "").to_contain("more than 10000 lines")
+        expect(hatch_error(fill([square(0, 10), disc(5, 5, 2000000), square(20, 30)], 0, 1, o)) ?? "fine").to_equal("fine")
+
+fn plate() -> Session:
+    val s = Session.start("h", LengthUnit.Millimetre)
+    for line in ["layer FILL color=1", "polyline points=0,0;10,0;10,10;0,10 closed=yes", "circle center=5,5 radius=2.5", "layout A4 paper=297,210 scale=1:1 view=10,20;277,180 center=5,5", "hatch layer=FILL boundary=2,3 angle=90 spacing=2 origin=1,0"]:
+        val done = run_command(s, line)
+        if done.is_err(): print "{line}: {done.unwrap_err()}"
+    s
+
+# The groups after a subclass marker up to the next object, as "code=value".
+fn groups_after(source: text, marker: text) -> [text]:
+    val lines = source.split("\n")
+    var out: [text] = []
+    var inside = false
+    var i = 0
+    while i + 1 < lines.len():
+        if lines[i] == "0": inside = false
+        if inside: out.push("{lines[i]}={lines[i + 1]}")
+        if lines[i] == "100" and lines[i + 1] == marker: inside = true
+        i = i + 2
+    out
+
+describe "hatch in a drawing":
+    it "is stored, moved, undone and redone":
+        val s = plate()
+        expect(records_of(s.doc, "hatch").len()).to_equal(1)
+        val before = document_digest(s.doc)
+        assert_true(run_command(s, "move 5 by=3,4").is_ok())
+        val moved = records_of(s.doc, "hatch")[0]
+        expect(field_or(moved, "loops", "")).to_equal("3000000:4000000/13000000:4000000/13000000:14000000/3000000:14000000+8000000:9000000:2500000")
+        expect(field_or(moved, "origin_x", "")).to_equal("4000000")
+        run_command(s, "undo")
+        expect(document_digest(s.doc)).to_equal(before)
+        run_command(s, "undo")
+        expect(records_of(s.doc, "hatch").len()).to_equal(0)
+        run_command(s, "redo")
+        expect(document_digest(s.doc)).to_equal(before)
+        run_command(s, "save build/hatch.sdn")
+        val t = Session.start("x", LengthUnit.Millimetre)
+        run_command(t, "open build/hatch.sdn")
+        expect(document_digest(t.doc)).to_equal(before)
+
+    it "refuses a stored hatch that the hatch command would refuse":
+        val s = plate()
+        run_command(s, "hatch boundary=2 angle=0 spacing=1")
+        val stored = records_of(s.doc, "hatch")[0]
+        assert_true(record_entity(stored).is_ok())
+        expect(record_entity(with_field(stored, "spacing", "0")).unwrap_err()).to_contain("positive spacing")
+        expect(record_entity(with_field(stored, "spacing", "1")).unwrap_err()).to_contain("more than 10000 lines")
+
+    it "refuses a boundary that is open, missing or crossing":
+        val s = plate()
+        run_command(s, "line from=0,0 to=5,5")
+        expect(run_command(s, "hatch boundary=6 angle=0 spacing=1").unwrap_err()).to_contain("closed polyline or a circle")
+        run_command(s, "polyline points=0,0;5,0;5,5")
+        expect(run_command(s, "hatch boundary=7 angle=0 spacing=1").unwrap_err()).to_contain("closed polyline or a circle")
+        expect(run_command(s, "hatch boundary=99 angle=0 spacing=1").unwrap_err()).to_contain("no record 99")
+        expect(run_command(s, "hatch boundary=2,2 angle=0 spacing=1").unwrap_err()).to_contain("touch or cross")
+
+    it "keeps its pattern in place when its boundary is stretched":
+        val s = plate()
+        run_command(s, "stretch window=9,9;11,11 by=2,3")
+        val h = records_of(s.doc, "hatch")[0]
+        expect(field_or(h, "loops", "")).to_equal("0:0/10000000:0/12000000:13000000/0:10000000+5000000:5000000:2500000")
+        expect(field_or(h, "origin_x", "")).to_equal("1000000")
+
+    it "plots as clipped lines at the paper scale":
+        # Columns x 1, 3, 5, 7, 9; column 3 stops at 3.5 mm and starts at 6.5.
+        # Page x of model x is 10 + 277/2 + x - 5 mm; model y 0 is at 105 mm.
+        val pdf = plot_layout(plate().doc).unwrap().content
+        val body = pdf.split("% layer FILL\n")[1]
+        var lengths: [i64] = []
+        val lines = body.split("\n")
+        for i in 1..lines.len():
+            val a = lines[i - 1].split(" ")
+            val b = lines[i].split(" ")
+            if a.len() == 3 and b.len() == 3 and a[2] == "m" and b[2] == "l" and a[0] == b[0]:
+                lengths.push(((b[1].to_float() - a[1].to_float()) / 72.0 * 254.0 + 0.5) as i64)
+        # tenths of a millimetre
+        expect(lengths).to_equal([100, 35, 35, 25, 25, 35, 35, 100])
+        # (143.5 + 1) mm and 105 mm in points
+        assert_true(body.contains("409.6063 297.6378 m\n"))
+
+    it "turns with the block that holds it":
+        val s = plate()
+        for line in ["block B base=0,0", "polyline block=B points=0,0;4,0;4,2;0,2 closed=yes", "hatch block=B boundary=7 angle=0 spacing=5 origin=0,1", "delete 5", "insert B layer=FILL at=20,20 rotation=90"]:
+            val done = run_command(s, line)
+            if done.is_err(): print "{line}: {done.unwrap_err()}"
+        # local (0,1)-(4,1) becomes (19,20)-(19,24): 19 + 143.5 and 20 + 105 mm
+        assert_true(plot_layout(s.doc).unwrap().content.contains("460.6299 354.3307 m\n460.6299 365.6693 l\n"))
+
+describe "hatch in DXF":
+    it "is written as an AC1015 HATCH with exact boundaries":
+        val rows = groups_after(write_dxf(plate().doc).unwrap(), "AcDbHatch")
+        expect(rows).to_equal(["10=0", "20=0", "30=0", "210=0", "220=0", "230=1", "2=_USER", "70=0", "71=0", "91=2",
+            "92=3", "72=0", "73=1", "93=4", "10=0", "20=0", "10=10", "20=0", "10=10", "20=10", "10=0", "20=10", "97=0",
+            "92=0", "93=1", "72=2", "10=5", "20=5", "40=2.5", "50=0", "51=360", "73=1", "97=0",
+            "75=0", "76=0", "52=90", "41=2", "77=0", "78=1", "53=90", "43=1", "44=0", "45=-2", "46=0", "79=0", "98=0"])
+
+    it "comes back without loss, also at an odd angle in inches":
+        val s = plate()
+        val back = read_dxf(write_dxf(s.doc).unwrap(), None).unwrap()
+        expect(losses_text(back.losses)).to_equal("")
+        val hatch = back.records.filter(\r: r.kind == "hatch")
+        expect(hatch.len()).to_equal(1)
+        expect(record_text(hatch[0]).split("|hatch|")[1]).to_equal(record_text(records_of(s.doc, "hatch")[0]).split("|hatch|")[1])
+        val t = Session.start("i", LengthUnit.Inch)
+        for line in ["circle center=0.1,0.2 radius=0.3", "layout A paper=297,210 scale=1:1 view=10,20;277,180 center=0,0", "hatch boundary=1 angle=33.3 spacing=0.0123 origin=0.7,-0.1"]: run_command(t, line)
+        val inch = read_dxf(write_dxf(t.doc).unwrap(), None).unwrap()
+        expect(losses_text(inch.losses)).to_equal("")
+        val again = inch.records.filter(\r: r.kind == "hatch")[0]
+        expect(field_or(again, "spacing", "")).to_equal("312420")
+        expect(field_or(again, "angle", "")).to_equal("33300000")
+        expect(field_or(again, "origin_x", "")).to_equal("17780000")
+
+val HEAD = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+val TAIL = "0\nENDSEC\n0\nEOF\n"
+val PATH = "92\n1\n93\n3\n72\n1\n10\n0\n20\n0\n11\n6\n21\n0\n72\n1\n10\n6\n20\n0\n11\n0\n21\n6\n72\n1\n10\n0\n20\n6\n11\n0\n21\n0\n97\n0\n"
+
+# A triangle hatched at 45 degrees every sqrt(1.5^2 + 1.5^2) mm.
+fn foreign(name: text, paths: text, style: i64, pattern: text) -> text:
+    val count = paths.split("92\n").len() - 1
+    HEAD + "0\nHATCH\n8\n0\n100\nAcDbHatch\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\n{name}\n70\n0\n71\n0\n91\n{count}\n{paths}75\n{style}\n76\n1\n52\n0\n41\n1\n77\n0\n{pattern}98\n1\n10\n1\n20\n1\n" + TAIL
+
+val LINE45 = "78\n1\n53\n45\n43\n0\n44\n0\n45\n-1.5\n46\n1.5\n79\n0\n"
+
+fn result(source: text) -> text:
+    val r = read_dxf(source, None).unwrap()
+    val kept = r.records.filter(\x: x.kind == "hatch").len()
+    "{kept} kept; {losses_text(r.losses)}"
+
+fn box_path(low: i64, high: i64) -> text:
+    "92\n3\n72\n0\n73\n1\n93\n4\n10\n{low}\n20\n{low}\n10\n{high}\n20\n{low}\n10\n{high}\n20\n{high}\n10\n{low}\n20\n{high}\n97\n0\n"
+
+describe "hatch from another program":
+    it "is kept when it is one set of parallel lines":
+        val r = read_dxf(foreign("_USER", PATH, 1, LINE45), None).unwrap()
+        expect(losses_text(r.losses)).to_equal("")
+        val h = r.records.filter(\x: x.kind == "hatch")[0]
+        expect(field_or(h, "loops", "")).to_equal("0:0/6000000:0/0:6000000")
+        expect(field_or(h, "spacing", "")).to_equal("2121320")
+        expect(field_or(h, "angle", "")).to_equal("45000000")
+
+    it "reports a pattern name and a link to its boundary, and keeps the lines":
+        expect(result(foreign("ANSI31", PATH, 0, LINE45))).to_equal("1 kept; line 19: HATCH pattern name ANSI31")
+        expect(result(foreign("_USER", PATH, 0, LINE45).replace("71\n0\n91", "71\n1\n91"))).to_contain("HATCH group 71 = 1")
+        expect(result(foreign("_USER", PATH.replace("97\n0", "97\n1\n330\n2F"), 0, LINE45))).to_equal("1 kept; line 19: HATCH link to its boundary objects")
+
+    it "reports the whole hatch when its area or pattern cannot be held":
+        expect(result(foreign("SOLID", PATH, 0, LINE45).replace("70\n0\n71", "70\n1\n71"))).to_equal("0 kept; line 19: HATCH entity on layer 0: solid fill")
+        expect(result(foreign("_USER", PATH, 0, LINE45.replace("79\n0", "79\n2\n49\n1\n49\n-1")))).to_contain("0 kept; line 19: HATCH entity on layer 0: dashed")
+        expect(result(foreign("_USER", PATH, 0, "78\n2\n" + LINE45.replace("78\n1\n", "") + LINE45.replace("78\n1\n", "")))).to_contain("0 kept; line 19: HATCH entity on layer 0: 2 sets")
+        expect(result(foreign("_USER", box_path(0, 9).replace("72\n0\n73", "72\n1\n73").replace("20\n9\n", "20\n9\n42\n0.5\n"), 0, LINE45))).to_contain("0 kept; line 19: HATCH entity on layer 0: a boundary with arcs")
+        expect(result(foreign("_USER", PATH.replace("11\n0\n21\n6", "11\n0\n21\n5"), 0, LINE45))).to_contain("0 kept; line 19: HATCH entity on layer 0: a boundary that is not closed")
+        expect(result(foreign("_USER", "92\n1\n93\n1\n72\n4\n94\n3\n", 0, LINE45))).to_contain("0 kept; line 19: HATCH entity on layer 0: a boundary with ellipses or splines")
+
+    it "is judged by its island style":
+        val nested = box_path(0, 9) + box_path(1, 8) + box_path(3, 6)
+        expect(result(foreign("_USER", nested, 0, LINE45))).to_equal("1 kept; ")
+        expect(result(foreign("_USER", nested, 1, LINE45))).to_contain("0 kept; line 19: HATCH entity on layer 0: island style 1")
+        expect(result(foreign("_USER", box_path(0, 9) + box_path(1, 8), 1, LINE45))).to_equal("1 kept; ")
+        expect(result(foreign("_USER", box_path(0, 9) + box_path(1, 8), 2, LINE45))).to_contain("0 kept; line 19: HATCH entity on layer 0: island style 2")
