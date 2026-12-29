@@ -5,7 +5,7 @@
 # good file untouched.
 
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{file_write, file_read_text, file_exists, file_rename}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read_text, file_read_regular_no_follow_bounded, file_exists, file_rename}
 use engineering.core.slices.{part}
 use engineering.core.units.{unit_name, unit_from_name, parse_whole}
 use engineering.core.model.{Document, DocumentId, FeatureId, Revision, Record, Field, escape_value, unescape_value}
@@ -107,3 +107,12 @@ pub fn publish_staged(path: text) -> Result<Nil, text>:
 pub fn replace_file(path: text, content: text) -> Result<Nil, text>:
     stage_file(path, content)?
     publish_staged(path)
+
+val REPLACE_LIMIT = 1048576
+
+# Another program may have saved the file since `expected` was read.
+pub fn replace_unchanged(path: text, expected: text, content: text) -> Result<Nil, text>:
+    match file_read_regular_no_follow_bounded(path, REPLACE_LIMIT):
+        case Err(_): return Err("{path} is gone")
+        case Ok(now): if now != expected: return Err("{path} changed while it was edited; nothing was written")
+    replace_file(path, content)

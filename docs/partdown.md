@@ -16,6 +16,7 @@ partdown preview <file> --out x.svg   --view sketch[:name] | views | section-x |
 partdown build <file> --out x.step    .step .stl .3mf .glb .scene.sdn, several --out at once
 partdown convert <file> --out x.part  .partdown.sdn, .part or .asm
 partdown edit <file> set <name> <value> | rename <old> <new>   [--expect <revision>]
+partdown view <file>                  source, sketch and part linked; see below
 ```
 
 `--set name=value` changes a parameter for one run and never the file. `--pose joint=degrees` turns a revolute joint. `--json` makes `check` and `inspect` answer in JSON. Exit code 0 is done, 1 is a refused design or request, 2 is a wrong command line.
@@ -56,11 +57,38 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 
 The text is the only editable copy. `edit` replaces the characters of one value and leaves every other byte, comment and line end. It reads the result back and refuses it if any other step changed. `rename` follows references and refuses when the name has a second meaning. A caller that states `--expect <revision>` is refused if the file has changed since.
 
+## Source, sketch and part in one window
+
+![The plate with its right side selected](images/partdown_linked_view.png)
+
+`src/window/main.spl` is a program of its own for one part file. It shows the text, the sketch with its dimensions and the body, all of the same revision.
+
+| Do | What happens |
+|---|---|
+| click a face, an edge, a hole, a line or a value | the face, the edge that makes it and the lines behind both are marked |
+| drag an edge or a circle | the one length parameter that moves it follows, in steps of 0.5 mm or 1/16 inch and inside its range; letting go is one change in the text |
+| Enter, a value, Enter | changes the selected parameter, the diameter of a hole or the height of the body; `at=[pitch, 4]` names another value of the same step |
+| Ctrl+Z, Ctrl+Y, Ctrl+S (or Cmd) | undo, redo, save |
+| drag, wheel, 1-7, F, X Y Z, [ ], C, H, I, A, W on the part | turn, zoom, standard views, fit, section, move it, no section, hide, isolate, show all, wider selection |
+
+An edge that no parameter moves, or that several move, is not dragged; the window says which. A change that cannot be built is refused and changes nothing. A file saved by another editor shows up within a second. If that text cannot be built, the last good picture stays, marked in red with its revision and the reason. A save is refused when another program saved the file in between, and closing with unsaved changes asks once.
+
+```
+simple compile src/window/main.spl --format=native -o build/partdown-window
+SIMPLE_SPL_WINIT_PATH=<libspl_winit of the SDK> build/partdown-window part.partdown.sdn
+```
+
+`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload` and the words of `simple model3d view`.
+
+Not there yet: assemblies in this window, drawing new shapes, adding constraints, and distances measured between two picks.
+
 ## How it was checked
 
 CI builds the program natively on Linux and runs the specs in `test/01_unit/partdown` and `test/03_system/partdown_spec.spl`.
 
 By hand on macOS arm64, 2026-12-29, not part of CI: Open CASCADE 8.0.1 read the STEP files of four fixtures (a plate at width 72, an inch block on XZ, a disc on YZ, a two-part assembly) as valid solids in millimetres. Volumes agreed with the closed form to a millionth of a mm³, and boxes and placements were as expected. trimesh 5.2.6 found the STL, 3MF and GLB meshes watertight with outward normals. ezdxf 1.4.5 found no errors in the three drawings.
+
+The window opened on the plate on macOS arm64, 2026-12-30, and followed a change that another program saved. Its clicks, drags and keys are tested without a window; nobody has used it by hand yet, and it was not opened on Linux.
 
 Not checked: other CAD programs, printers and slicers, Windows, and an installed package.
 
@@ -74,6 +102,8 @@ A new process for each command, on an Apple M5 Max with macOS, 2026-12-30, from 
 | `check`, 1,000 steps | 66 ms | 75 ms | 18 MiB | 40 |
 | `check`, 10,000 steps | 0.73 s | - | 163 MiB | 3 |
 | `build` of the plate with a new width, STEP and scene | 6 ms | 6 ms | 4 MiB | 40 |
+
+In the linked view, one step of a drag recomputes sketch and body in about 1 ms, and drawing 1440x860 points takes about 90 ms (mean of ten, on the same machine under load). That is inside the 120 ms for an edit, but not within one frame of a 60 Hz screen. CI prints the times of `check` on its shared Linux x86-64 machine for comparison.
 
 Labels and comments in other scripts take the same time. The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on Linux x86-64; that was not measured.
 

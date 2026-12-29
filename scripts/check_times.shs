@@ -1,0 +1,20 @@
+#!/bin/sh
+# Times `partdown check` on a generated part, a new process for each run.
+#
+# usage: sh scripts/check_times.shs <workbench> <steps> <runs>   (GNU date)
+set -eu
+bench=$1; steps=$2; runs=$3
+dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+awk -v n="$steps" 'BEGIN {
+    print "format: \"partdown\"\nversion: 1\nunits: {length: \"mm\", angle: \"deg\"}\npart:\n  name: \"Generated\"\n  material: \"PLA\"\n  steps:"
+    print "    - id: v0\n      param: {type: \"length\", value: 64, in: [50, 80], label: \"Width\"}"
+    for (i = 1; i < n - 2; i++) printf "    - id: v%d\n      let: \"v%d / 2 + v0 / 4\"\n", i, int(i / 2)
+    print "    - id: outline\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: boundary\n            rect: {width: \"v0\", height: 36, center: [0, 0]}"
+    print "    - id: blank\n      extrude: {profile: \"outline\", height: 5}"
+}' > "$dir/part.partdown.sdn"
+"$bench" partdown check "$dir/part.partdown.sdn" > "$dir/out" || { cat "$dir/out"; exit 1; }
+i=0
+while [ "$i" -lt "$runs" ]; do
+    a=$(date +%s%N); "$bench" partdown check "$dir/part.partdown.sdn" > /dev/null; b=$(date +%s%N)
+    echo $(((b - a) / 100000)); i=$((i + 1))
+done | sort -n | awk -v s="$steps" '{ t[NR] = $1 / 10 } END { printf "TIMES: check, %d steps, %d runs: median %.1f ms, 95th percentile %.1f ms\n", s, NR, t[int((NR + 1) / 2)], t[int(NR * 0.95 + 0.999)] }'

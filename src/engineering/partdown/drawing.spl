@@ -69,7 +69,7 @@ fn smaller_of(a: i64, b: i64) -> i64: if a < b: a else: b
 fn larger_of(a: i64, b: i64) -> i64: if a > b: a else: b
 
 # The named sketch, or the one the body stands on, or the last one.
-fn pick_sketch(m: PartModel, id: text) -> Result<SketchModel, text>:
+pub fn pick_sketch(m: PartModel, id: text) -> Result<SketchModel, text>:
     if m.sketches.len() == 0: return Err("there is no sketch to draw")
     val wanted = if id == "" and m.solids.len() > 0: m.solids[0].sketch else: id
     for s in m.sketches:
@@ -88,7 +88,7 @@ fn view_entities(m: PartModel, view: View, height: ExactLength) -> Result<[Entit
             plate_section(solid_plate(m.solids[0], m.material)?, "A", plane, point_nm(0, 0), m.solids[0].feature, height, m.unit)
 
 # Dimensions as the lines and text they are drawn with, hatches as lines.
-fn plain_shapes(e: Entity, height: ExactLength, unit: LengthUnit) -> [Shape]:
+pub fn plain_shapes(e: Entity, height: ExactLength, unit: LengthUnit) -> [Shape]:
     match e.shape:
         case Shape.Dimension(a, b, at, vertical): dimension_shapes(a, b, at, vertical, height, unit)
         case Shape.Hatch(fill): hatch_lines(fill).map(\s: Shape.Line(s.a, s.b))

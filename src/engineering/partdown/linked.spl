@@ -1,0 +1,694 @@
+# One part shown three ways: its text, its sketch and its body.
+#
+# The text is the only editable copy (see EditSession). A change is taken
+# only when the part can still be built from it, so the three views always
+# show the same revision. A file that another program broke is shown with the
+# last good picture, marked with the revision that picture belongs to.
+#
+# Everything here works in window points and needs no window.
+
+use std.common.math.special.{sqrt_f64, sin_f64, cos_f64}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.gpu.scene_view.view3d.{Part3, ViewState, Camera3, vec3, bounds_of, named_orbit, orbit_camera, shown_parts, pick_part, part_matches, drag_view, zoom_view, apply_view_action, view_key_action}
+use engineering.core.slices.{part}
+use engineering.core.storage.{replace_unchanged}
+use engineering.core.units.{LengthUnit, unit_nm, unit_name, format_decimal}
+use engineering.core.geom.{Point2, round_nm}
+use engineering.drafting.entities.{Shape}
+use engineering.drafting.hatch.{HatchLoop}
+use engineering.mech.views.{VISIBLE}
+use engineering.partdown.quantity.{Quantity, quantity_text}
+use engineering.partdown.graph.{Design, Step, is_error}
+use engineering.partdown.model.{Override, ParamValue, PartModel, bind_part, geometry_digest}
+use engineering.partdown.assembly.{read_design}
+use engineering.partdown.mesh.{solid_mesh}
+use engineering.partdown.export_mesh.{scene_point}
+use engineering.partdown.drawing.{View, Drawing, make_drawing, pick_sketch, plain_shapes}
+use engineering.partdown.edit.{EditSession, edited_value}
+use engineering.partdown.canvas.{Canvas, Area, inside, draw_body}
+
+val PAPER: u32 = 0xFF182028
+val PANEL: u32 = 0xFF203040
+val INK: u32 = 0xFFE6ECF2
+val FAINT: u32 = 0xFF8296A8
+val MARK: u32 = 0xFFFFA030
+val ALARM: u32 = 0xFFFF6050
+val BODY: u32 = 0xFF8FA9C4
+val FIELD: u32 = 0xFF34495C
+val VIEW_FOV = 40.0
+val LINKED_LIMIT = 1048576
+
+# A curve of the sketch. `name` is the face the curve makes, or a name of its
+# own when there is no body. A radius of 0 is a straight edge from a to b.
+struct Edge:
+    name: text
+    line: i64
+    a: Point2
+    b: Point2
+    radius: i64
+
+# All that is computed from one text.
+struct Picture:
+    revision: text
+    design: Design
+    model: PartModel
+    edges: [Edge]
+    drawing: Drawing?
+    digest: text
+    parts: [Part3]
+
+struct Row:
+    line: i64
+    first: bool
+    content: text
+
+# What the pointer is doing since the button went down.
+struct Hand:
+    area: text
+    x: i64
+    y: i64
+    moved: bool
+    edge: text
+    param: text
+    from_nm: i64
+    ratio: f64
+    wanted: i64
+
+fn idle_hand() -> Hand: Hand(area: "", x: 0, y: 0, moved: false, edge: "", param: "", from_nm: 0, ratio: 0.0, wanted: 0)
+
+# Where the sketch lies in its panel: points for one nanometre, and the
+# window point of the sketch origin.
+struct Fit:
+    scale: f64
+    x: f64
+    y: f64
+
+fn sketch_edges(design: Design, m: PartModel) -> [Edge]:
+    var out: [Edge] = []
+    val got = pick_sketch(m, "")
+    if got.is_err(): return out
+    val sketch = got.unwrap()
+    val made = m.solids.len() > 0 and m.solids[0].sketch == sketch.id
+    for o in sketch.outlines:
+        var line = 0
+        for s in design.steps:
+            if s.id != sketch.id: continue
+            for shape in s.shapes:
+                if shape.id == o.id:
+                    line = shape.line
+        val own = "{sketch.id}.{o.id}"
+        match o.edge:
+            case HatchLoop.Ring(points):
+                for k in 0..points.len():
+                    out.push(Edge(name: if made: "{m.solids[0].feature}.side{k}" else: "{own}.{k}", line: line, a: points[k], b: points[(k + 1) % points.len()], radius: 0))
+            case HatchLoop.Disc(c, r):
+                out.push(Edge(name: if made: "{m.solids[0].feature}.side" else: own, line: line, a: c, b: c, radius: r.nm))
+    if made:
+        for h in m.solids[0].holes:
+            out.push(Edge(name: "{h.name}.wall", line: line_of(design, h.name), a: h.center, b: h.center, radius: h.diameter.nm / 2))
+    out
+
+fn line_of(design: Design, id: text) -> i64:
+    for s in design.steps:
+        if s.id == id: return s.line
+    0
+
+# The number a drag of this edge changes: where a straight edge lies, or the
+# radius of a round one.
+fn edge_measure(e: Edge) -> i64?:
+    if e.radius > 0: return Some(e.radius)
+    if e.a.x.nm == e.b.x.nm: return Some(e.a.x.nm)
+    if e.a.y.nm == e.b.y.nm: return Some(e.a.y.nm)
+    None
+
+fn find_edge(edges: [Edge], name: text) -> Edge?:
+    for e in edges:
+        if e.name == name: return Some(e)
+    None
+
+fn first_error(m: PartModel) -> text:
+    for d in m.diagnostics:
+        if is_error(d): return "line {d.line}: {d.message}"
+    ""
+
+# `before` lends its body when the shape is the same.
+fn make_picture(source: text, revision: text, sets: [Override], before: Picture?) -> Result<Picture, text>:
+    val got = read_design(source)
+    if got.is_err():
+        val d = got.unwrap_err()
+        return Err("line {d.line}: {d.message}")
+    val design = got.unwrap()
+    if design.kind != "part": return Err("this view shows one part; build an assembly with --out <file.scene.sdn> and open that")
+    val m = bind_part(design, sets, false)
+    val wrong = first_error(m)
+    if wrong != "": return Err(wrong)
+    var digest = ""
+    var parts: [Part3] = []
+    if m.solids.len() > 0:
+        digest = geometry_digest(m.solids[0]) + m.solids[0].feature + m.solids[0].holes.map(\h: h.name).join(",")
+        if val old = before:
+            if old.digest == digest:
+                parts = old.parts
+        if parts.len() == 0:
+            val mesh = solid_mesh(m.solids[0], 0.05)?
+            val points = mesh.points.map(\p: scene_point(p)).map(\p: vec3(p[0], p[1], p[2]))
+            for f in mesh.faces: parts.push(Part3(name: f.name, color: BODY, corners: f.corners.map(\c: points[c])))
+    Ok(Picture(revision: revision, design: design, model: m, edges: sketch_edges(design, m), drawing: make_drawing(m, View.Sketch("")).ok(), digest: digest, parts: parts))
+
+class LinkedView:
+    path: text
+    # The file as last read or written.
+    disk: text
+    session: EditSession
+    picture: Picture
+    # During a drag: the picture of the value under the pointer.
+    trial: Picture?
+    view: ViewState
+    selected: text
+    # Why the text cannot be shown, "" when it can.
+    problem: text
+    status: text
+    typing: bool
+    typed: text
+    hand: Hand
+    w: i64
+    h: i64
+
+    static fn open(path: text, w: i64, h: i64) -> Result<LinkedView, text>:
+        if w < 320 or h < 240 or w > 8192 or h > 8192: return Err("the picture must be from 320x240 to 8192x8192")
+        val got = file_read_regular_no_follow_bounded(path, LINKED_LIMIT)
+        if got.is_err(): return Err("cannot read {path}, or it is larger than 1 MiB")
+        val session = EditSession.open(got.unwrap())
+        val made = make_picture(session.source, session.revision(), [], None)
+        if made.is_err(): return Err("{path}: {made.unwrap_err()}")
+        val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
+        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", problem: "", status: "click a face, an edge, a line or a value", typing: false, typed: "", hand: idle_hand(), w: w, h: h))
+
+    fn unsaved() -> bool: self.session.source != self.disk
+    fn seen() -> Picture: self.trial ?? self.picture
+
+    # ---- changes ----
+
+    # Shows the text as it is now, or keeps the earlier picture and says so.
+    me refresh(done: text) -> Result<text, text>:
+        match make_picture(self.session.source, self.session.revision(), [], Some(self.picture)):
+            case Ok(p):
+                self.picture = p
+                self.problem = ""
+                self.status = done
+                Ok(done)
+            case Err(why):
+                self.problem = why
+                Err(why)
+
+    # One change of one value, taken only if the part still builds.
+    me change(target: text, value: text) -> Result<text, text>:
+        val next = edited_value(self.session.source, target, value)?
+        make_picture(next, "", [], Some(self.picture))?
+        self.session.commit(self.session.revision(), Ok(next))?
+        self.refresh("{target} = {value}")
+
+    me undo() -> Result<text, text>:
+        self.session.undo()?
+        self.refresh("undone")
+
+    me redo() -> Result<text, text>:
+        self.session.redo()?
+        self.refresh("done again")
+
+    me save() -> Result<text, text>:
+        if not self.unsaved(): return Ok("nothing to save")
+        replace_unchanged(self.path, self.disk, self.session.source)?
+        self.disk = self.session.source
+        Ok("saved {self.path}")
+
+    # Takes what another program saved. An edit that is not saved stays.
+    me reload() -> Result<text, text>:
+        val got = file_read_regular_no_follow_bounded(self.path, LINKED_LIMIT)
+        if got.is_err(): return Err("cannot read {self.path}; this is the earlier text")
+        val now = got.unwrap()
+        if now == self.disk: return Ok("")
+        if self.unsaved(): return Err("the file changed outside, and here is an edit that is not saved; undo it to take the file")
+        self.disk = now
+        self.session.commit(self.session.revision(), Ok(now))?
+        self.refresh("read again")
+
+    # ---- the link between the views ----
+
+    # The lines behind the selection, the step that made it first.
+    fn lines() -> [i64]:
+        if self.selected == "": return []
+        var out = [line_of(self.picture.design, self.selected.split(".")[0])]
+        for e in self.picture.edges:
+            if e.name == self.selected and not out.contains(e.line): out.push(e.line)
+        out
+
+    me select(name: text):
+        self.selected = name
+        self.typing = false
+        self.status = if name == "": "nothing there" else: "{name}, line {self.lines().map(\n: "{n}").join(" and ")}"
+
+    # The step that this line belongs to. A hole is shown by its wall.
+    me select_line(n: i64):
+        var found = ""
+        for s in self.picture.design.steps:
+            if s.line <= n:
+                found = if s.op == "hole": "{s.id}.wall" else: s.id
+        self.select(found)
+
+    fn param(id: text) -> ParamValue?:
+        val all: [ParamValue] = self.picture.model.params
+        for one in all:
+            if one.id == id: return Some(one)
+        None
+
+    # The one length parameter that moves this edge, and how far it moves for
+    # each unit of the parameter.
+    fn drag_of(e: Edge) -> Result<Hand, text>:
+        val start = edge_measure(e)
+        if start.is_none(): return Err("a slanted edge cannot be dragged")
+        var found: [Hand] = []
+        for p in self.picture.model.params:
+            if p.type_name != "length": continue
+            val now = p.value.num / p.value.den
+            for delta in [1000000, -1000000]:
+                val m = bind_part(self.picture.design, [exact_override(p.id, now + delta)], false)
+                if first_error(m) != "": continue
+                val moved = find_edge(sketch_edges(self.picture.design, m), e.name)
+                if moved.is_none(): continue
+                val there = edge_measure(moved.unwrap()) ?? start.unwrap()
+                if there != start.unwrap():
+                    found.push(Hand(area: "sketch", x: self.hand.x, y: self.hand.y, moved: true, edge: e.name, param: p.id, from_nm: now, ratio: ((there - start.unwrap()) as f64) / (delta as f64), wanted: now))
+                break
+        if found.len() == 0: return Err("no parameter moves this edge; change it in the text, line {e.line}")
+        if found.len() > 1: return Err("{found.map(\h: h.param).join(" and ")} move this edge; choose one in the list")
+        Ok(found[0])
+
+    # ---- panels ----
+
+    fn dots() -> i64: if self.w >= 1100: 2 else: 1
+    fn row() -> i64: 9 * self.dots() + 2
+    fn bar() -> Area: Area(x: 0, y: self.h - 2 * self.row() - 8, w: self.w, h: 2 * self.row() + 8)
+    fn values() -> Area:
+        val tall = (self.picture.model.params.len() + 1) * self.row() + 8
+        val most = self.bar().y / 2
+        val h = if tall > most: most else: tall
+        Area(x: 0, y: self.bar().y - h, w: self.w * 36 / 100, h: h)
+    fn source() -> Area: Area(x: 0, y: 0, w: self.w * 36 / 100, h: self.values().y - 2)
+    fn sketch() -> Area: Area(x: self.w * 36 / 100 + 2, y: 0, w: self.w * 32 / 100 - 2, h: self.bar().y - 2)
+    fn body() -> Area: Area(x: self.w * 68 / 100 + 2, y: 0, w: self.w - self.w * 68 / 100 - 2, h: self.bar().y - 2)
+
+    # The text cut into rows that fit; `line` counts from one.
+    fn rows() -> [Row]:
+        val room = (self.source().w - 28 * self.dots()) / (6 * self.dots())
+        var out: [Row] = []
+        val all = self.session.source.split("\n")
+        for i in 0..all.len():
+            var rest = all[i].replace("\r", "")
+            var first = true
+            while first or rest != "":
+                val n = if rest.len() > room: room else: rest.len()
+                out.push(Row(line: i + 1, first: first, content: part(rest, 0, n)))
+                rest = part(rest, n, rest.len())
+                first = false
+        out
+
+    # The rows in sight, the selected line among them.
+    fn rows_shown() -> [Row]:
+        val all = self.rows()
+        val room = self.source().h / self.row()
+        val marked = self.lines()
+        var top = 0
+        if marked.len() > 0:
+            for i in 0..all.len():
+                if all[i].line == marked[0] and all[i].first and i >= room - 1:
+                    top = i - room / 2
+        all.slice(top, if top + room > all.len(): all.len() else: top + room)
+
+    # Held during a drag: it follows the picture from before it.
+    fn fit() -> Fit?:
+        val d = self.picture.drawing
+        if d.is_none(): return None
+        val low = d.unwrap().low
+        val high = d.unwrap().high
+        val a = self.sketch()
+        val wide = (high.x.nm - low.x.nm) as f64
+        val tall = (high.y.nm - low.y.nm) as f64
+        val sx = (a.w as f64) * 0.86 / (if wide > 0.0: wide else: 1.0)
+        val sy = (a.h as f64) * 0.8 / (if tall > 0.0: tall else: 1.0)
+        val s = if sx < sy: sx else: sy
+        Some(Fit(scale: s, x: (a.x as f64) + (a.w as f64) / 2.0 - (low.x.nm as f64 + wide / 2.0) * s, y: (a.y as f64) + (a.h as f64) / 2.0 + (low.y.nm as f64 + tall / 2.0) * s))
+
+    fn camera() -> Camera3?:
+        # Fits what is shown before the cut, so that a moving cut keeps the view.
+        val uncut = ViewState(orbit: self.view.orbit, orbiting: true, shaded: true, cuts: [], hidden: self.view.hidden, only: self.view.only, selected: "")
+        val box = bounds_of(shown_parts(uncut, self.seen().parts))
+        if box.is_none(): return None
+        val a = self.body()
+        Some(orbit_camera(box.unwrap(), self.view.orbit, VIEW_FOV, (a.w as f64) / (a.h as f64)))
+
+    # ---- the pointer ----
+
+    fn edge_at(x: i64, y: i64) -> Edge?:
+        val f = self.fit()
+        if f.is_none(): return None
+        var best: Edge? = None
+        var nearest = 7.0
+        for e in self.picture.edges:
+            val away = edge_distance(e, f.unwrap(), x as f64, y as f64)
+            if away < nearest:
+                nearest = away
+                best = Some(e)
+        best
+
+    me press(x: i64, y: i64):
+        self.hand = idle_hand()
+        self.hand.x = x
+        self.hand.y = y
+        self.hand.area = if inside(self.sketch(), x, y): "sketch" elif inside(self.body(), x, y): "body" elif inside(self.values(), x, y): "values" elif inside(self.source(), x, y): "source" else: ""
+        if self.hand.area == "sketch":
+            val e = self.edge_at(x, y)
+            self.select(if e.is_some(): e.unwrap().name else: "")
+            self.hand.edge = self.selected
+
+    # True when the picture has to be drawn again.
+    me move(x: i64, y: i64) -> bool:
+        if self.hand.area == "": return false
+        val dx = x - self.hand.x
+        val dy = y - self.hand.y
+        if not self.hand.moved and dx * dx + dy * dy < 9: return false
+        if self.hand.area == "body":
+            self.view = drag_view(self.view, dx as f64, dy as f64)
+            self.hand.x = x
+            self.hand.y = y
+            self.hand.moved = true
+            return true
+        if self.hand.area != "sketch" or self.hand.edge == "": return false
+        if not self.hand.moved:
+            self.hand.moved = true
+            match self.drag_of(find_edge(self.picture.edges, self.hand.edge).unwrap()):
+                case Err(why):
+                    self.status = why
+                    self.hand.edge = ""
+                    return true
+                case Ok(h):
+                    self.hand = h
+        self.hand.wanted = self.value_at(x, y)
+        val p = make_picture(self.session.source, self.picture.revision, [exact_override(self.hand.param, self.hand.wanted)], Some(self.seen()))
+        if p.is_err():
+            # Released here, the value stays as it was.
+            self.trial = None
+            self.hand.wanted = self.hand.from_nm
+            self.status = p.unwrap_err()
+            return true
+        self.trial = Some(p.unwrap())
+        self.status = "{self.hand.param} = {self.length(self.hand.wanted)} {unit_name(self.picture.model.unit)}"
+        true
+
+    fn length(nm: i64) -> text: format_decimal(nm, unit_nm(self.picture.model.unit), 12)
+
+    # What edge_measure gives for an edge under this window point.
+    fn measure_at(e: Edge, x: i64, y: i64) -> f64:
+        val f = self.fit().unwrap()
+        val u = ((x as f64) - f.x) / f.scale
+        val v = (f.y - (y as f64)) / f.scale
+        if e.radius > 0: sqrt_f64(square(u - (e.a.x.nm as f64)) + square(v - (e.a.y.nm as f64))) elif e.a.x.nm == e.b.x.nm: u else: v
+
+    # The parameter value that moves the edge as far as the pointer went, on a
+    # step of half a millimetre or a sixteenth of an inch, inside its range.
+    fn value_at(x: i64, y: i64) -> i64:
+        val e = find_edge(self.picture.edges, self.hand.edge).unwrap()
+        val raw = (self.hand.from_nm as f64) + (self.measure_at(e, x, y) - self.measure_at(e, self.hand.x, self.hand.y)) / self.hand.ratio
+        val step = match self.picture.model.unit:
+            case LengthUnit.Inch: 1587500
+            case LengthUnit.Foot: 1587500
+            case _: 500000
+        var nm = round_nm(raw / (step as f64)) * step
+        val p = self.param(self.hand.param).unwrap()
+        if val low = p.low:
+            if nm * low.den < low.num:
+                nm = low.num / low.den
+        if val high = p.high:
+            if nm * high.den > high.num:
+                nm = high.num / high.den
+        nm
+
+    me release(x: i64, y: i64):
+        val h = self.hand
+        self.hand = idle_hand()
+        self.trial = None
+        if h.moved:
+            if h.param != "" and h.wanted != h.from_nm: self.told(self.change(h.param, self.length(h.wanted)))
+            return
+        # The button came up outside the window.
+        if x < 0 or y < 0: return
+        if h.area == "body": self.select(self.face_at(x, y))
+        elif h.area == "source":
+            val shown = self.rows_shown()
+            val at = (y - 2) / self.row()
+            if at < shown.len(): self.select_line(shown[at].line)
+        elif h.area == "values":
+            val at = (y - self.values().y - 4) / self.row() - 1
+            if at >= 0 and at < self.picture.model.params.len(): self.select(self.picture.model.params[at].id)
+
+    fn face_at(x: i64, y: i64) -> text:
+        val cam = self.camera()
+        if cam.is_none(): return ""
+        val a = self.body()
+        val parts = shown_parts(self.view, self.picture.parts)
+        val hit = pick_part(parts, cam.unwrap(), a.w, a.h, x - a.x, y - a.y)
+        if hit.is_none(): "" else: parts[hit.unwrap().part].name
+
+    me wheel(steps: f64):
+        self.view = zoom_view(self.view, steps)
+
+    me told(r: Result<text, text>):
+        match r:
+            case Ok(done):
+                if done != "":
+                    self.status = done
+            case Err(why):
+                self.status = why
+
+    # ---- the keyboard ----
+
+    # What Enter changes: a parameter, the diameter of a hole or the height
+    # of the body. "key=value" names another value of the same step.
+    fn typed_target() -> (text, text):
+        val step = self.selected.split(".")[0]
+        val at = self.typed.index_of("=") ?? -1
+        if at > 0: return ("{step}.{part(self.typed, 0, at).trim()}", part(self.typed, at + 1, self.typed.len()).trim())
+        for s in self.picture.design.steps:
+            if s.id != step: continue
+            if s.op == "hole": return ("{step}.d", self.typed.trim())
+            if s.op == "extrude": return ("{step}.height", self.typed.trim())
+        (step, self.typed.trim())
+
+    me enter(content: text):
+        if not self.typing: return
+        for i in 0..content.len():
+            val letter = part(content, i, i + 1)
+            if letter >= " " and letter <= "~" and self.typed.len() < 200:
+                self.typed = self.typed + letter
+
+    # Web key codes. False when the window should close.
+    me key(code: i64, command: bool, shift: bool) -> bool:
+        if self.typing:
+            if code == 27:
+                self.typing = false
+            elif code == 8:
+                self.typed = part(self.typed, 0, if self.typed.len() > 0: self.typed.len() - 1 else: 0)
+            elif code == 13:
+                self.typing = false
+                val t = self.typed_target()
+                self.told(self.change(t.0, t.1))
+            return true
+        if command:
+            if code == 90 and shift: self.told(self.redo())
+            elif code == 90: self.told(self.undo())
+            elif code == 89: self.told(self.redo())
+            elif code == 83: self.told(self.save())
+            return true
+        if code == 27: return false
+        if code == 13:
+            if self.selected == "":
+                self.status = "select what to change first"
+            else:
+                self.typing = true
+                self.typed = ""
+            return true
+        if code == 82: self.told(self.reload())
+        else: self.told(self.look(view_key_action(code)))
+        true
+
+    # One word of the 3D viewer. Its Y is up, which is Z of the part.
+    me look(word: text) -> Result<text, text>:
+        val box = bounds_of(self.picture.parts)
+        if word == "" or box.is_none(): return Ok("")
+        val own = match word:
+            case "cut-y": "cut-z"
+            case "cut-z": "cut-y"
+            case _: word
+        self.view.selected = self.selected
+        self.view = apply_view_action(self.view, own, box.unwrap())?
+        self.selected = self.view.selected
+        Ok("")
+
+    # ---- the picture ----
+
+    me draw() -> Canvas:
+        val c = Canvas.blank(self.w, self.h, PAPER)
+        self.draw_source(c)
+        self.draw_values(c)
+        self.draw_sketch(c)
+        val a = self.body()
+        c.clip_to(a)
+        c.fill(a, PANEL)
+        val cam = self.camera()
+        if val eye = cam: draw_body(c, a, shown_parts(self.view, self.seen().parts), eye, self.selected, MARK)
+        else: c.write(a.x + 8, a.y + 8, "no body to show", FAINT, self.dots())
+        c.clip_to(self.bar())
+        val top = self.bar().y + 5
+        if self.problem == "":
+            c.write(6, top, "revision {self.picture.revision}" + (if self.unsaved(): ", not saved" else: ", saved") + "   {self.path}", FAINT, self.dots())
+        else: c.write(6, top, "EARLIER PICTURE {self.picture.revision}: {self.problem}", ALARM, self.dots())
+        val target = self.typed_target()
+        c.write(6, top + self.row(), if self.typing: "{target.0} = {target.1}_   Enter: take, Esc: leave" else: self.status, INK, self.dots())
+        c
+
+    me draw_source(c: Canvas):
+        val a = self.source()
+        c.clip_to(a)
+        val marked = self.lines()
+        var y = 4
+        for r in self.rows_shown():
+            val on = marked.contains(r.line)
+            if on: c.fill(Area(x: 0, y: y - 2, w: a.w, h: self.row()), FIELD)
+            if r.first: c.write(4, y, "{r.line}", FAINT, self.dots())
+            c.write(4 + 24 * self.dots(), y, r.content, if on: MARK else: INK, self.dots())
+            y = y + self.row()
+
+    me draw_values(c: Canvas):
+        val a = self.values()
+        c.clip_to(a)
+        c.fill(Area(x: a.x, y: a.y, w: a.w, h: 1), FAINT)
+        c.write(4, a.y + 4, "values", FAINT, self.dots())
+        val params = self.seen().model.params
+        for i in 0..params.len():
+            val p = params[i]
+            val y = a.y + 4 + (i + 1) * self.row()
+            val unit = self.picture.model.unit
+            var line = "{p.id} = {quantity_text(p.value, unit)}"
+            if p.low.is_some() and p.high.is_some():
+                line = line + "  [{quantity_text(p.low.unwrap(), unit)} to {quantity_text(p.high.unwrap(), unit)}]"
+            c.write(4 + 6 * self.dots(), y, line, if self.selected == p.id: MARK else: INK, self.dots())
+
+    me draw_sketch(c: Canvas):
+        val a = self.sketch()
+        c.clip_to(a)
+        c.fill(a, PANEL)
+        val place = self.fit()
+        val now = self.seen()
+        if place.is_none() or now.drawing.is_none():
+            c.write(a.x + 8, a.y + 8, "no sketch to show", FAINT, self.dots())
+            return
+        val f = place.unwrap()
+        val d = now.drawing.unwrap()
+        for e in d.entities:
+            if e.layer == VISIBLE: continue
+            for s in plain_shapes(e, d.height, now.model.unit):
+                match s:
+                    case Shape.Line(p, q): put_line(c, f, p, q, FAINT, 1)
+                    case Shape.Label(at, _, value): c.write(across(f, at), down(f, at) - 7 * self.dots(), value, FAINT, self.dots())
+                    case _: pass_do_nothing
+        for e in now.edges:
+            val on = self.selected != "" and part_matches(e.name, self.selected)
+            val color = if on: MARK else: INK
+            if e.radius == 0: put_line(c, f, e.a, e.b, color, if on: 3 else: 2)
+            else: put_circle(c, f, e, color, if on: 3 else: 2)
+
+fn exact_override(id: text, nm: i64) -> Override: Override(name: id, value: "", exact: Some(Quantity(num: nm, den: 1, length: 1, angle: 0, bare: false)))
+
+# ---- sketch to window ----
+
+fn square(v: f64) -> f64: v * v
+fn across(f: Fit, p: Point2) -> i64: (f.x + (p.x.nm as f64) * f.scale) as i64
+fn down(f: Fit, p: Point2) -> i64: (f.y - (p.y.nm as f64) * f.scale) as i64
+
+fn put_line(c: Canvas, f: Fit, a: Point2, b: Point2, color: u32, thick: i64):
+    c.line(f.x + (a.x.nm as f64) * f.scale, f.y - (a.y.nm as f64) * f.scale, f.x + (b.x.nm as f64) * f.scale, f.y - (b.y.nm as f64) * f.scale, color, thick)
+
+fn put_circle(c: Canvas, f: Fit, e: Edge, color: u32, thick: i64):
+    val x = f.x + (e.a.x.nm as f64) * f.scale
+    val y = f.y - (e.a.y.nm as f64) * f.scale
+    val r = (e.radius as f64) * f.scale
+    for i in 0..64:
+        val a = (i as f64) * 0.09817477042468103
+        val b = a + 0.09817477042468103
+        c.line(x + r * cos_f64(a), y + r * sin_f64(a), x + r * cos_f64(b), y + r * sin_f64(b), color, thick)
+
+# Window points between a point and a curve.
+fn edge_distance(e: Edge, f: Fit, x: f64, y: f64) -> f64:
+    val ax = f.x + (e.a.x.nm as f64) * f.scale
+    val ay = f.y - (e.a.y.nm as f64) * f.scale
+    if e.radius > 0:
+        val off = sqrt_f64(square(x - ax) + square(y - ay)) - (e.radius as f64) * f.scale
+        return if off < 0.0: 0.0 - off else: off
+    val dx = ((e.b.x.nm - e.a.x.nm) as f64) * f.scale
+    val dy = 0.0 - ((e.b.y.nm - e.a.y.nm) as f64) * f.scale
+    val long = dx * dx + dy * dy
+    var t = if long == 0.0: 0.0 else: ((x - ax) * dx + (y - ay) * dy) / long
+    if t < 0.0:
+        t = 0.0
+    if t > 1.0:
+        t = 1.0
+    sqrt_f64(square(x - ax - dx * t) + square(y - ay - dy * t))
+
+# ---- one step without a window ----
+
+pub fn whole_numbers(raw: text, count: i64) -> Result<[i64], text>:
+    var out: [i64] = []
+    for piece in raw.split(","):
+        if piece == "" or piece.len() > 5: return Err("{raw} needs {count} whole numbers with commas between them")
+        var n = 0
+        for i in 0..piece.len():
+            val digit = "0123456789".index_of(part(piece, i, i + 1)) ?? -1
+            if digit < 0: return Err("{raw} needs {count} whole numbers with commas between them")
+            n = n * 10 + digit
+        out.push(n)
+    if out.len() != count: return Err("{raw} needs {count} whole numbers with commas between them")
+    Ok(out)
+
+# click:x,y  drag:x,y,x,y  in window points; select:name,
+# line:n, set:name=value, undo, redo, save, reload, or a word of the viewer.
+pub fn linked_step(v: LinkedView, word: text) -> Result<text, text>:
+    val at = word.index_of(":") ?? -1
+    val name = if at < 0: word else: part(word, 0, at)
+    val rest = if at < 0: "" else: part(word, at + 1, word.len())
+    match name:
+        case "click":
+            val p = whole_numbers(rest, 2)?
+            v.press(p[0], p[1])
+            v.release(p[0], p[1])
+            Ok(v.status)
+        case "drag":
+            val p = whole_numbers(rest, 4)?
+            v.press(p[0], p[1])
+            v.move(p[2], p[3])
+            v.release(p[2], p[3])
+            Ok(v.status)
+        case "select":
+            v.select(rest)
+            Ok(v.status)
+        case "line":
+            v.select_line(whole_numbers(rest, 1)?[0])
+            Ok(v.status)
+        case "set":
+            val eq = rest.index_of("=") ?? -1
+            if eq < 1: return Err("set needs name=value, got {rest}")
+            v.change(part(rest, 0, eq), part(rest, eq + 1, rest.len()))
+        case "undo": v.undo()
+        case "redo": v.redo()
+        case "save": v.save()
+        case "reload": v.reload()
+        case _: v.look(word)

@@ -153,7 +153,7 @@ fn json_numbers(values: [f64]) -> text:
 val COLORS = ["8FA9C4", "C9A36A", "8DB58A", "B58AA5", "A9A9B5", "C48F8F"]
 
 # CAD Z up to scene Y up.
-fn scene_point(p: [f64]) -> [f64]: [p[0], p[2], 0.0 - p[1]]
+pub fn scene_point(p: [f64]) -> [f64]: [p[0], p[2], 0.0 - p[1]]
 
 fn scene_triple(p: [f64]) -> text: "[{number(p[0])}, {number(p[1])}, {number(p[2])}]"
 

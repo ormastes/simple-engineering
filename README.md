@@ -91,6 +91,7 @@ It loads the input, applies one change, rebuilds the drawings and the parts list
 ```sh
 simple run src/main.spl partdown check test/fixtures/partdown/gauge.part
 simple run src/main.spl partdown preview test/fixtures/partdown/gauge.part --out build/sketch.svg
+simple run src/main.spl partdown view test/fixtures/partdown/gauge.partdown.sdn --do "select:blank.side1" --out build/view.ppm
 simple run src/main.spl partdown build test/fixtures/partdown/gauge.part --set width=72 --out build/gauge.step --out build/gauge.scene.sdn
 simple model3d render build/gauge.scene.sdn --out build/gauge.ppm   # needs an SDK whose model3d reads meshes
 ```

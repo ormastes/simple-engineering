@@ -1,0 +1,162 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/linked.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.partdown.linked.{LinkedView, linked_step}
+use engineering.partdown.commands.{run_partdown}
+
+val PLATE = "test/fixtures/partdown/gauge.partdown.sdn"
+val OUT = "build/linked_spec"
+
+# A copy of the plate in a window of 1440 by 860. Its sketch is drawn with
+# 5.75 points for a millimetre and its middle at (747, 406).
+fn opened(name: text) -> LinkedView:
+    dir_create_all(OUT)
+    file_write("{OUT}/{name}", file_read_text(PLATE))
+    LinkedView.open("{OUT}/{name}", 1440, 860).unwrap()
+
+fn told(v: LinkedView, word: text) -> text:
+    val got = linked_step(v, word)
+    if got.is_err(): "refused: {got.unwrap_err()}" else: got.unwrap()
+
+fn listed(lines: [i64]) -> text: lines.map(\n: "{n}").join(",")
+
+describe "source, sketch and part of one text":
+    it "leads from a face to its edge and its lines":
+        val v = opened("link.partdown.sdn")
+        expect(told(v, "click:1350,500")).to_equal("blank.side1, line 22 and 20")
+        expect(listed(v.lines())).to_equal("22,20")
+        expect(told(v, "click:1150,400")).to_equal("blank.top, line 22")
+        expect(told(v, "click:1252,458")).to_equal("bore.wall, line 24")
+        expect(told(v, "click:1000,20")).to_equal("nothing there")
+
+    it "leads from an edge and from a line to the face":
+        val v = opened("back.partdown.sdn")
+        expect(told(v, "click:931,350")).to_equal("blank.side1, line 22 and 20")
+        expect(told(v, "click:747,303")).to_equal("blank.side2, line 22 and 20")
+        expect(told(v, "click:821,447")).to_equal("bore.wall, line 24")
+        expect(told(v, "line:25")).to_equal("bore.wall, line 24")
+        expect(told(v, "line:23")).to_equal("blank, line 22")
+        expect(told(v, "click:60,795")).to_equal("width, line 8")
+
+    it "turns a drag into one change and takes it back with one undo":
+        val v = opened("drag.partdown.sdn")
+        val before = v.session.source
+        val box = v.picture.model.solids.len()
+        expect(box).to_equal(1)
+        v.press(931, 350)
+        v.move(945, 350)
+        v.move(960, 350)
+        # Only the picture follows the pointer.
+        expect(v.session.source).to_equal(before)
+        expect(v.seen().digest == v.picture.digest).to_equal(false)
+        v.release(960, 350)
+        expect(v.session.source).to_equal(before.replace("value: 64", "value: 74"))
+        expect(v.session.undo_stack.len()).to_equal(1)
+        expect(v.picture.revision).to_equal(v.session.revision())
+        expect(told(v, "undo")).to_equal("undone")
+        expect(v.session.source).to_equal(before)
+        expect(v.picture.revision).to_equal(v.session.revision())
+        expect(told(v, "redo")).to_equal("done again")
+        expect(v.session.source).to_contain("value: 74")
+
+    it "stops a drag at the end of the range and says why others do not move":
+        val v = opened("range.partdown.sdn")
+        expect(told(v, "drag:747,303,747,250")).to_start_with("no parameter moves this edge; change it in the text, line 20")
+        expect(told(v, "drag:931,350,560,350")).to_equal("width = 50")
+        # Held five points beside the edge: it moves as far, not to the pointer.
+        expect(told(opened("range.partdown.sdn"), "drag:926,350,955,350")).to_equal("width = 74")
+        expect(told(opened("range.partdown.sdn"), "drag:931,350,977,350")).to_equal("width = 80")
+
+    it "takes a typed value for a parameter, a hole and a named value":
+        val v = opened("typed.partdown.sdn")
+        v.select("width")
+        v.key(13, false, false)
+        v.enter("7")
+        v.enter("23")
+        v.key(8, false, false)
+        v.key(13, false, false)
+        expect(v.session.source).to_contain("value: 72")
+        v.select("bore.wall")
+        v.key(13, false, false)
+        v.enter("8")
+        v.key(13, false, false)
+        expect(v.session.source).to_contain("d: 8")
+        v.key(13, false, false)
+        v.enter("at=[pitch, 4]")
+        v.key(13, false, false)
+        expect(v.session.source).to_contain("at: [\"pitch\", 4]")
+        v.key(90, true, false)
+        expect(v.session.source).to_contain("at: [\"pitch\", -7]")
+
+    it "takes nothing that does not build":
+        val v = opened("refused.partdown.sdn")
+        val before = v.session.source
+        expect(told(v, "set:width=90")).to_start_with("refused: line 8:")
+        expect(told(v, "set:bore.d=60")).to_start_with("refused: line 24:")
+        expect(v.session.source).to_equal(before)
+        expect(v.session.undo_stack.len()).to_equal(0)
+        expect(v.problem).to_equal("")
+
+    it "keeps the last good picture of a file that was broken outside":
+        val v = opened("outside.partdown.sdn")
+        val good = v.picture.revision
+        file_write(v.path, file_read_text(PLATE).replace("value: 64", "value: 640"))
+        expect(told(v, "reload")).to_start_with("refused: line 8:")
+        expect(v.picture.revision).to_equal(good)
+        expect(v.session.revision() == good).to_equal(false)
+        expect(v.problem).to_start_with("line 8:")
+        file_write(v.path, file_read_text(PLATE).replace("value: 64", "value: 70"))
+        expect(told(v, "reload")).to_equal("read again")
+        expect(v.problem).to_equal("")
+        expect(v.picture.revision).to_equal(v.session.revision())
+
+    it "never writes over a file that another program saved":
+        val v = opened("save.partdown.sdn")
+        told(v, "set:width=70")
+        expect(v.unsaved()).to_equal(true)
+        val theirs = file_read_text(PLATE).replace("d: 6", "d: 5")
+        file_write(v.path, theirs)
+        expect(told(v, "save")).to_contain("changed while it was edited; nothing was written")
+        expect(told(v, "reload")).to_start_with("refused: the file changed outside")
+        expect(file_read_text(v.path)).to_equal(theirs)
+        told(v, "undo")
+        expect(told(v, "reload")).to_equal("read again")
+        told(v, "set:width=70")
+        expect(told(v, "save")).to_start_with("saved ")
+        expect(file_read_text(v.path)).to_equal(theirs.replace("value: 64", "value: 70"))
+
+    it "builds no new body for a comment, a view or an unused value":
+        val v = opened("same.partdown.sdn")
+        val digest = v.picture.digest
+        file_write(v.path, "# a comment\n" + file_read_text(PLATE))
+        told(v, "reload")
+        expect(v.picture.digest).to_equal(digest)
+        told(v, "top")
+        told(v, "cut-x")
+        expect(v.picture.digest).to_equal(digest)
+        told(v, "set:width=70")
+        expect(v.picture.digest == digest).to_equal(false)
+
+    it "draws the marked edge and the marked face":
+        val v = opened("draw.partdown.sdn")
+        told(v, "select:blank.side1")
+        val c = v.draw()
+        expect(c.px.len()).to_equal(1440 * 860)
+        expect(c.px[350 * 1440 + 931]).to_equal(0xFFFFA030)
+        val face = c.px[500 * 1440 + 1350].to_i64()
+        # Orange, darker with the light: far more red than blue.
+        expect(face / 65536 % 256 - face % 256).to_be_greater_than(80)
+        val top = c.px[400 * 1440 + 1150].to_i64()
+        expect(top % 256 - top / 65536 % 256).to_be_greater_than(20)
+
+    it "is one command without a window":
+        dir_create_all(OUT)
+        val got = run_partdown(["view", PLATE, "--size", "480x320", "--do", "select:bore.wall top", "--out", "{OUT}/v.ppm"])
+        expect(got.code).to_equal(0)
+        expect(got.output).to_contain("lines: 24\n")
+        expect(run_partdown(["view", PLATE, "--size", "9x9"]).code).to_equal(1)
+        expect(run_partdown(["view", PLATE, "--size", "wide"]).code).to_equal(2)
+        expect(run_partdown(["view", PLATE, "--do", "melt"]).output).to_contain("melt: refused: unknown view action")
+        expect(run_partdown(["view", "test/fixtures/partdown/linkage/plate_and_lever.partdown.sdn"]).output).to_contain("this view shows one part")
