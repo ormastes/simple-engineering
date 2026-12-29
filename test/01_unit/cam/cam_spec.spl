@@ -53,7 +53,8 @@ describe "toolpath":
         expect(job.report.checked).to_be_greater_than(1050)
         # The 3 mm margin is half the tool, so the profile clears all of it:
         # blank 46*36*9 = 14904 less part 8750.1 leaves 6153.9 to remove.
-        assert_true((job.report.removed_mm3 - 6153.9).abs() < 60.0)
+        val removed: f64 = job.report.removed_mm3
+        assert_true((removed - 6153.9).abs() < 60.0)
 
 describe "simulation-only program":
     it "states what it is and holds no machine words":
