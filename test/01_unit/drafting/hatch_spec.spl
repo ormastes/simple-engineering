@@ -134,7 +134,7 @@ describe "hatch in a drawing":
             val a = lines[i - 1].split(" ")
             val b = lines[i].split(" ")
             if a.len() == 3 and b.len() == 3 and a[2] == "m" and b[2] == "l" and a[0] == b[0]:
-                lengths.push(((b[1].to_f64() - a[1].to_f64()) / 72.0 * 254.0 + 0.5) as i64)
+                lengths.push(((b[1].to_float() - a[1].to_float()) / 72.0 * 254.0 + 0.5) as i64)
         # tenths of a millimetre
         expect(lengths).to_equal([100, 35, 35, 25, 25, 35, 35, 100])
         # (143.5 + 1) mm and 105 mm in points
