@@ -192,6 +192,21 @@ describe "distances between faces":
         told(v, "set:pivot.at=35")
         expect(told(v, "select:lever/arm.side1")).to_equal("base/blank.side1 to lever/arm.side1: planes at 35 degrees")
 
+describe "a chamfer in the linked view":
+    it "leads to its line and takes a typed size":
+        file_write("{OUT}/cut.partdown.sdn", file_read_text("test/fixtures/partdown/cut_corners.partdown.sdn"))
+        val v = LinkedView.open("{OUT}/cut.partdown.sdn", 1440, 860).unwrap()
+        v.select("trim.side1")
+        expect(listed(v.lines())).to_equal("26")
+        told(v, "measure")
+        expect(told(v, "select:blank.side1")).to_equal("trim.side1 to blank.side1: planes at 45 degrees")
+        v.select("trim.side1")
+        v.key(13, false, false)
+        v.enter("5")
+        v.key(13, false, false)
+        expect(v.session.source).to_contain("size: 5\}")
+        expect(told(v, "set:trim.size=18")).to_contain("leaves nothing of a side")
+
 describe "an assembly in the linked view":
     it "leads from a face to the part and its joint":
         val v = linkage()

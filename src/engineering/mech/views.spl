@@ -1,11 +1,11 @@
 # Orthographic views of a plate, drawn with ordinary drafting entities.
 #
 # Third-angle layout: the top view stands above the front view and the right
-# view stands to the right of the front view. Only rectangular outlines are
-# drawn, because edge visibility of other outlines is not worked out here.
+# view stands to the right of the front view. Rectangles are
+# drawn, and convex outlines whose upright edges all face the viewer.
 # Sections are in section.spl.
 
-use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length}
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length, length_mm}
 use engineering.core.geom.{Point2, point_nm}
 use engineering.core.model.{FeatureId}
 use engineering.drafting.entities.{Entity, Shape, Layer}
@@ -65,6 +65,25 @@ fn is_rectangle(plate: Plate) -> bool:
         if p.y.nm != b.low_y and p.y.nm != b.high_y: return false
     true
 
+# Convex, and every upright edge between the ends of the front view stands on
+# the front side, and of the right view on the right side. So none is hidden,
+# except behind one that is drawn.
+fn all_edges_face(plate: Plate) -> bool:
+    val n = plate.outline.len()
+    for i in 0..n:
+        val a = plate.outline[i]
+        val b = plate.outline[(i + 1) % n]
+        val c = plate.outline[(i + 2) % n]
+        val turn = length_mm(ExactLength(nm: b.x.nm - a.x.nm)) * length_mm(ExactLength(nm: c.y.nm - b.y.nm)) - length_mm(ExactLength(nm: b.y.nm - a.y.nm)) * length_mm(ExactLength(nm: c.x.nm - b.x.nm))
+        if turn <= 0.0: return false
+    val box = plate_box(plate)
+    val front = plate.outline.filter(\p: p.y.nm == box.low_y).map(\p: p.x.nm)
+    val right = plate.outline.filter(\p: p.x.nm == box.high_x).map(\p: p.y.nm)
+    for p in plate.outline:
+        if p.x.nm > box.low_x and p.x.nm < box.high_x and not front.contains(p.x.nm): return false
+        if p.y.nm > box.low_y and p.y.nm < box.high_y and not right.contains(p.y.nm): return false
+    true
+
 fn distinct(values: [i64]) -> [i64]:
     var out: [i64] = []
     for v in values:
@@ -82,7 +101,8 @@ fn feature_labels(plate: Plate, unit: LengthUnit) -> [text]:
 
 # The lower left corner of the front view is at `at`. IDs are left at zero.
 pub fn plate_views(plate: Plate, at: Point2, origin: text, text_height: ExactLength, unit: LengthUnit) -> Result<[Entity], text>:
-    if not is_rectangle(plate): return Err("part {plate.name}: views are drawn only for rectangular outlines")
+    val plain = is_rectangle(plate)
+    if not plain and not all_edges_face(plate): return Err("part {plate.name}: views are drawn only for rectangles and for convex outlines whose edges all face the viewer")
     val b = plate_box(plate)
     val w = b.high_x - b.low_x
     val d = b.high_y - b.low_y
@@ -97,8 +117,18 @@ pub fn plate_views(plate: Plate, at: Point2, origin: text, text_height: ExactLen
     val rx = fx + w + gap
     val sheet = Sheet(shapes: [], origin: origin)
     sheet.add(VISIBLE, rectangle(fx, fy, w, t))
-    sheet.add(VISIBLE, rectangle(fx, ty, w, d))
+    if plain: sheet.add(VISIBLE, rectangle(fx, ty, w, d))
+    else: sheet.add(VISIBLE, Shape.Polyline(plate.outline.map(\p: point_nm(fx + p.x.nm - b.low_x, ty + p.y.nm - b.low_y)), true))
     sheet.add(VISIBLE, rectangle(rx, fy, d, t))
+    # Upright edges between the ends, each measured from the left.
+    val across = distinct(plate.outline.map(\p: p.x.nm - b.low_x)).filter(\x: x > 0 and x < w)
+    val deep = distinct(plate.outline.map(\p: p.y.nm - b.low_y)).filter(\y: y > 0 and y < d)
+    for i in 0..across.len():
+        sheet.line(VISIBLE, fx + across[i], fy, fx + across[i], fy + t)
+        sheet.size(fx, fy, fx + across[i], fy, point_nm(fx, fy - step * (i + 2)), false)
+    for i in 0..deep.len():
+        sheet.line(VISIBLE, rx + deep[i], fy, rx + deep[i], fy + t)
+        sheet.size(rx, fy, rx + deep[i], fy, point_nm(rx, fy - step * (i + 2)), false)
     for h in plate.holes:
         val x = h.center.x.nm - b.low_x
         val y = h.center.y.nm - b.low_y

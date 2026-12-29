@@ -32,10 +32,10 @@ fn local_surface(s: Solid, face: text) -> Surface?:
         if face == "{h.name}.wall": return Some(Surface(round: true, point: world_mm(s.basis, length_mm(h.center.x), length_mm(h.center.y), 0.0), way: up, radius: length_mm(h.diameter) / 2.0))
     match s.outline.edge:
         case HatchLoop.Disc(c, r):
-            if face == "{s.feature}.side": return Some(Surface(round: true, point: world_mm(s.basis, length_mm(c.x), length_mm(c.y), 0.0), way: up, radius: length_mm(r)))
+            if face == s.sides[0]: return Some(Surface(round: true, point: world_mm(s.basis, length_mm(c.x), length_mm(c.y), 0.0), way: up, radius: length_mm(r)))
         case HatchLoop.Ring(points):
             for k in 0..points.len():
-                if face != "{s.feature}.side{k}": continue
+                if face != s.sides[k]: continue
                 val a = points[k]
                 val b = points[(k + 1) % points.len()]
                 val du = length_mm(b.x) - length_mm(a.x)

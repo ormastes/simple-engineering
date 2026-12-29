@@ -115,6 +115,13 @@ fn sketch_edges(design: Design, m: PartModel) -> [Edge]:
             case HatchLoop.Disc(c, r):
                 out.push(Edge(name: if made: "{m.solids[0].feature}.side" else: own, line: line, a: c, b: c, radius: r.nm))
     if made:
+        # The edges that a chamfer made; the sketch has the others.
+        val body = m.solids[0]
+        match body.outline.edge:
+            case HatchLoop.Ring(points):
+                for k in 0..points.len():
+                    if step_of(body.sides[k]) != body.feature: out.push(Edge(name: body.sides[k], line: line_of(design, step_of(body.sides[k])), a: points[k], b: points[(k + 1) % points.len()], radius: 0))
+            case HatchLoop.Disc(_, _): pass_do_nothing
         for h in m.solids[0].holes:
             out.push(Edge(name: "{h.name}.wall", line: line_of(design, h.name), a: h.center, b: h.center, radius: h.diameter.nm / 2))
     out
@@ -174,7 +181,7 @@ fn make_picture(path: text, source: text, revision: text, sets: [Override], befo
 
 fn shape_key(s: Solid) -> text:
     val holes = s.holes.map(\h: h.name).join(",")
-    "{geometry_digest(s)},{s.feature},{holes}"
+    "{geometry_digest(s)},{s.feature},{s.sides.join(",")},{holes}"
 
 fn pose_key(p: Pose) -> text: (p.x + p.y + p.z + p.at).map(\v: "{v}").join(",")
 
@@ -589,7 +596,7 @@ class LinkedView:
     # ---- the keyboard ----
 
     # What Enter changes: a parameter, the diameter of a hole or the height
-    # of the body, the angle of a joint. "key=value" names another value of the same step.
+    # of the body, the size of a chamfer, the angle of a joint. "key=value" names another value of the same step.
     fn typed_target() -> (text, text):
         val step = step_of(self.selected)
         val at = self.typed.index_of("=") ?? -1
@@ -598,6 +605,7 @@ class LinkedView:
             if s.id != step: continue
             if s.op == "hole": return ("{step}.d", self.typed.trim())
             if s.op == "extrude": return ("{step}.height", self.typed.trim())
+            if s.op == "chamfer": return ("{step}.size", self.typed.trim())
             if s.op == "revolute": return ("{step}.at", self.typed.trim())
         (step, self.typed.trim())
 

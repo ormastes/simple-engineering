@@ -1,0 +1,27 @@
+format: "partdown"
+version: 1
+units: {length: "mm", angle: "deg"}
+part:
+  name: "Gauge plate"
+  material: "PLA"
+  steps:
+    - id: width
+      param:
+        type: "length"
+        value: 64
+        in: [50, 80]
+        label: "Width"
+    - id: pitch
+      let: "width / 4"
+    - id: outline
+      sketch:
+        on: "xy"
+        shapes:
+          - id: boundary
+            rect: {width: "width", height: 36, center: [0, 0]}
+    - id: blank
+      extrude: {profile: "outline", height: 5}
+    - id: bore
+      hole: {face: "blank.top", at: ["pitch", -7], d: 6}
+    - id: trim
+      chamfer: {corners: "blank", size: 3}
