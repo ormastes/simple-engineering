@@ -17,7 +17,7 @@ use engineering.mech.section.{SectionPlane}
 use engineering.partdown.quantity.{quantity_text}
 use engineering.partdown.graph.{Design, Diagnostic, Step, Arg, is_error, has_errors, graph_digest, source_revision, arg_word, failure}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, finished_solid, solid_volume, solid_box, geometry_digest}
-use engineering.partdown.assembly.{AssemblyModel, bind_assembly, read_design, read_inside, exploded}
+use engineering.partdown.assembly.{AssemblyModel, bind_assembly, read_design, read_inside, exploded, folder_of, file_of}
 use engineering.partdown.mesh.{Mesh, solid_mesh, triangle_count}
 use engineering.partdown.export_mesh.{MeshSet, Placed3, single_mesh, write_stl, write_3mf, write_glb, write_scene}
 use engineering.partdown.step_file.{part_step, assembly_step}
@@ -62,7 +62,7 @@ val USAGE_LINES = [
     "  build <file> --out <file.step|file.stl|file.3mf|file.glb|file.scene.sdn> [--out ...] [--tolerance <mm>] [--explode <mm>]",
     "  convert <file> --out <file.partdown.sdn|file.part|file.asm> [--replace]",
     "  edit <file> set <name> <value> | edit <file> rename <old> <new>   [--expect <revision>]",
-    "  view <file> [--do \"<steps>\"] [--out <file.ppm>] [--size <w>x<h>]   source, sketch and part, without a window",
+    "  view <file> [--do \"<steps>\"] [--out <file.ppm>] [--size <w>x<h>]   the linked view without a window",
     "options: --set name=value, --pose joint=degrees, --quantize nearest-nm, --json"
 ]
 
@@ -121,14 +121,6 @@ fn read_options(args: [text]) -> Result<Options, text>:
             o.nearest = true
         else: return Err("--quantize knows only nearest-nm")
     Ok(o)
-
-fn folder_of(path: text) -> text:
-    val at = path.replace("\\", "/").last_index_of("/") ?? -1
-    if at < 0: "." elif at == 0: "/" else: part(path, 0, at)
-
-fn file_of(path: text) -> text:
-    val at = path.replace("\\", "/").last_index_of("/") ?? -1
-    part(path, at + 1, path.len())
 
 # ---- a bound design ----
 

@@ -1,4 +1,4 @@
-# The window of the linked view: source, sketch and part of one file.
+# The window of the linked view of one part or assembly.
 #
 #   partdown-window <file.partdown.sdn | file.part>
 #
@@ -29,7 +29,7 @@ fn main() -> i64:
         return 1
     val gui = made.unwrap()
     print "drag an edge: change its value; click: select; Enter: type a value; Ctrl+Z, Ctrl+Y, Ctrl+S: undo, redo, save"
-    print "part: drag, wheel, 1-7 views, F fit, X Y Z section, [ ] move it, C none, H hide, I isolate, A all, W wider; R read the file, Esc close"
+    print "part: drag, wheel, 1-7 views, F fit, X Y Z section, [ ] move it, C none, H hide, I isolate, A all, W wider; M measure; R read the file, Esc close"
     var dirty = true
     var open = true
     var leaving = false
@@ -87,7 +87,8 @@ fn main() -> i64:
             if idle % 40 == 0:
                 val before = v.status
                 val revision = v.session.revision()
+                val shape = v.picture.digest
                 v.told(v.reload())
-                dirty = v.status != before or v.session.revision() != revision
+                dirty = v.status != before or v.session.revision() != revision or v.picture.digest != shape
     gui.close()
     code
