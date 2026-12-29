@@ -24,7 +24,7 @@ fn read_number(raw: text) -> i64?:
     var digits = 0
     var first = true
     for c in raw.chars():
-        val code = c.ord()
+        val code = c.char_code_at(0)
         if first and code == 45: sign = -1
         elif code == 46 and decimals < 0: decimals = 0
         elif code >= 48 and code <= 57:

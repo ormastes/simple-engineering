@@ -118,6 +118,7 @@ jobs:
           cp -R "$PWD/_simple_stdlib/src/app" src/app
           find src/app src/compiler -xtype l -delete
           failed=0
+          logs="$RUNNER_TEMP/failed-specs"; mkdir -p "$logs"
           for spec in $(find test -name '*_spec.spl' | sort); do
             log="$RUNNER_TEMP/spec.log"
             rc=0
@@ -127,8 +128,17 @@ jobs:
               grep '^SPEC FILE VERDICT:' "$log" | tail -n 1
             else
               echo "::error::$spec failed (rc=$rc)"
-              tail -n 40 "$log"
+              cp "$log" "$logs/$(basename "$spec" .spl).log"
+              grep -vE '^\[(WARN|build|hir-|bootstrap-|tldr-|W-)|^HIR lowering warning|: \[W-[A-Z-]+\]|^$' "$log" | tail -n 80 | cut -c1-1500
               failed=1
             fi
           done
           exit "$failed"
+
+      - name: Keep the full logs of failed specs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-specs
+          path: ${{ runner.temp }}/failed-specs
+          if-no-files-found: ignore
