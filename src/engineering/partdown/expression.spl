@@ -18,10 +18,6 @@ struct ExprOp:
 struct Expr:
     ops: [ExprOp]
 
-struct Binding:
-    name: text
-    value: Quantity
-
 val OP_LIMIT = 256
 val DEPTH_LIMIT = 32
 val NONE = Quantity(num: 0, den: 1, length: 0, angle: 0, bare: true)
@@ -186,21 +182,23 @@ pub fn renamed_expression(e: Expr, old: text, new_name: text) -> Expr:
 
 pub fn is_constant(e: Expr) -> bool: expression_names(e).len() == 0
 
-fn lookup(scope: [Binding], name: text) -> Quantity?:
-    for b in scope:
-        if b.name == name: return Some(b.value)
-    None
+# The values that have a name so far. `at` holds positions because the compiler
+# refused unrelated code (drawing.spl) when this was a Dict<text, Quantity>.
+struct Scope:
+    at: Dict<text, i64>
+    values: [Quantity]
 
-pub fn evaluate(e: Expr, scope: [Binding], unit: LengthUnit) -> Result<Quantity, text>:
+pub fn empty_scope() -> Scope: Scope(at: {}, values: [])
+
+pub fn evaluate(e: Expr, scope: Scope, unit: LengthUnit) -> Result<Quantity, text>:
     var stack: [Quantity] = []
     for op in e.ops:
         if op.kind == "num":
             stack.push(op.number)
             continue
         if op.kind == "name":
-            val found = lookup(scope, op.value)
-            if found.is_none(): return Err("no value named {op.value} before this step")
-            stack.push(found.unwrap())
+            if not scope.at.contains_key(op.value): return Err("no value named {op.value} before this step")
+            stack.push(scope.values[scope.at[op.value]])
             continue
         val last = stack.pop().unwrap()
         if op.kind == "neg": stack.push(negated(last))

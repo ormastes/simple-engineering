@@ -13,7 +13,7 @@ use engineering.core.model.{BodyId, FeatureId}
 use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.part.{Plate, Hole, Box3, PI, plate_error}
 use engineering.partdown.quantity.{Quantity, Grid, as_length, as_declared, compare, quantity_text}
-use engineering.partdown.expression.{Expr, Binding, NATIVE_UNITS, read_expression, evaluate, expression_names, is_constant}
+use engineering.partdown.expression.{Expr, Scope, empty_scope, NATIVE_UNITS, read_expression, evaluate, expression_names, is_constant}
 use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors}
 
 # One `--set name=value` for a single run.
@@ -122,8 +122,8 @@ fn make_frame(origin: [f64], z_given: [f64], x_given: [f64]) -> Result<Frame3, t
 class Binder:
     design: Design
     grid: Grid
-    scope: [Binding]
-    seen: [text]
+    scope: Scope
+    seen: Dict<text, bool>
     diagnostics: [Diagnostic]
 
     me report(id: text, message: text, step: Step):
@@ -133,11 +133,7 @@ class Binder:
         val got = evaluate(e, self.scope, self.grid.unit)
         if got.is_ok(): return Some(got.unwrap())
         for name in expression_names(e):
-            var known = false
-            for b in self.scope:
-                if b.name == name:
-                    known = true
-            if known: continue
+            if self.scope.at.contains_key(name): continue
             var later = false
             for s in self.design.steps:
                 if s.id == name:
@@ -176,11 +172,15 @@ class Binder:
         if x.is_none() or y.is_none(): return None
         Some(Point2(x: x.unwrap(), y: y.unwrap()))
 
+    me define(name: text, value: Quantity):
+        self.scope.at[name] = self.scope.values.len()
+        self.scope.values.push(value)
+
     me declare(name: text, step: Step) -> bool:
-        if self.seen.contains(name) or name == "world":
+        if self.seen.contains_key(name) or name == "world":
             self.report("PD-DUPLICATE", "the name {name} is already used", step)
             return false
-        self.seen.push(name)
+        self.seen[name] = true
         true
 
     me param(step: Step, overrides: [Override]) -> ParamValue?:
@@ -197,7 +197,7 @@ class Binder:
             if o.name != step.id: continue
             value = self.overriding(o, type_name, step)
             if value.is_none() or not self.within(value.unwrap(), low, high, step): return None
-        self.scope.push(Binding(name: step.id, value: value.unwrap()))
+        self.define(step.id, value.unwrap())
         Some(ParamValue(id: step.id, type_name: type_name, label: arg_word(step.args, "label"), value: value.unwrap(), low: low, high: high))
 
     # Text from the command line, or the exact value an assembly computed.
@@ -265,7 +265,7 @@ class Binder:
         out
 
 fn start_binder(design: Design, nearest: bool) -> Binder:
-    Binder(design: design, grid: Grid(unit: design.unit, nearest: nearest), scope: [], seen: [], diagnostics: design.notes)
+    Binder(design: design, grid: Grid(unit: design.unit, nearest: nearest), scope: empty_scope(), seen: {}, diagnostics: design.notes)
 
 # Shared by parts and assemblies: every override must name a parameter.
 pub fn begin(design: Design, overrides: [Override], nearest: bool) -> Binder:
@@ -280,7 +280,7 @@ pub fn begin(design: Design, overrides: [Override], nearest: bool) -> Binder:
 
 pub fn bind_value(b: Binder, step: Step):
     val got = b.value(arg_exprs(step.args, "value")[0], step)
-    if val q = got: b.scope.push(Binding(name: step.id, value: q))
+    if val q = got: b.define(step.id, q)
 
 fn bind_shape(b: Binder, step: Step, shape: ShapeStep) -> Outline?:
     val center = b.point(shape.args, "center", step)
@@ -337,7 +337,7 @@ fn missing(b: Binder, name: text, wanted: text, step: Step):
     var later = false
     for s in b.design.steps:
         if s.id == name: later = true
-    if b.seen.contains(name): b.report("PD-REFERENCE", "{name} is not {wanted} that could be built", step)
+    if b.seen.contains_key(name): b.report("PD-REFERENCE", "{name} is not {wanted} that could be built", step)
     elif later: b.report("PD-ORDER", "{name} is defined after this step", step)
     else: b.report("PD-REFERENCE", "there is no {name}", step)
 
