@@ -67,16 +67,34 @@ simple compile src/native_specs/main.spl --format=native -o build/specs && ./bui
 rm -r src/native_specs
 ```
 
+## From an input file to a drawing
+
+```sh
+simple run src/main.spl workflow <input> <output folder> <change command>
+
+simple run src/main.spl workflow test/fixtures/bracket.cmds build/bracket set W 150
+simple run src/main.spl workflow build/bracket/document.sdn build/bracket set W 160
+simple run src/main.spl workflow test/fixtures/gusset_inch.dxf build/gusset "stretch window=5,-1;7,5 by=2,0"
+```
+
+It loads the input, applies one change, rebuilds the drawings and the parts list, writes the revision to a staged `document.sdn`, opens that file, and writes `drawing.dxf`, `drawing.pdf` and `parts.txt` from what it opened. `parts.txt` starts with the revision and the first 12 digits of the design hash; the PDF title shows the same digits.
+
+- The input is a command script, a `document.sdn` or a DXF file. A script or document needs a layout. A DXF file must state its unit and hold a paper layout with one view; what an import loses is printed. Commands in the script run as written, so a script that saves files still does.
+- The change is one `set`, `constrain` or `stretch` command. A DXF file has no parameters or constraints, so there `stretch` is the way to change a size, and it writes no parts list.
+- A conflicting constraint or an impossible size ends with exit code 1, names the reason and the revision that is kept, and writes nothing.
+- Only files of an earlier run for a document of the same name are replaced; running the original script again therefore replaces later revisions in that folder. The files are replaced one after another, `document.sdn` first: after a crash in between, the others may show an older design hash.
+- The scale and the unit of the DXF example are checked by a second reader inside the spec, not by another CAD program. The DXF fixture was written by hand for this repository.
+
 ## Layout
 
 | Path | Holds |
 |---|---|
 | `src/main.spl` | The one CLI entry |
 | `src/engineering/core` | Units, document model, session, storage; shared by all workspaces |
-| `src/engineering/app` | Command parsing, replay, capability list |
+| `src/engineering/app` | Command parsing, replay, workflow, capability list |
 | `src/engineering/drafting`, `mech`, `surface`, `cam` | The workspaces |
 | `src/engineering/release` | Derived artifacts, review and bundle |
-| `test/fixtures` | Original scripts written for this repository |
+| `test/fixtures` | Original scripts and one DXF file written for this repository |
 
 ## Boundaries
 

@@ -1,0 +1,259 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/app/workflow.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use engineering.app.workflow.{run_workflow}
+
+# --- Readers written for this spec only. They share no code with the program
+# and know nothing of its page layout: a construct they do not know is a fault. ---
+
+# A straight line as its two components in mm.
+struct Reach:
+    dx: f64
+    dy: f64
+
+struct PageRead:
+    width: f64
+    height: f64
+    lines: [Reach]
+    texts: [text]
+    fault: text
+
+struct ModelRead:
+    unit_mm: f64
+    lines: [Reach]
+
+# Words of a content stream. A string keeps its opening parenthesis.
+fn stream_words(stream: text) -> [text]:
+    var out: [text] = []
+    for row in stream.split("\n"):
+        if row.starts_with("%"): continue
+        var current = ""
+        var depth = 0
+        var escaped = false
+        for c in row.chars():
+            val ch = c.to_text()
+            if depth > 0:
+                if escaped:
+                    current = current + ch
+                    escaped = false
+                elif ch == "\\": escaped = true
+                elif ch == ")": depth = 0
+                else: current = current + ch
+            elif ch == "(":
+                current = "("
+                depth = 1
+            elif ch == " " or ch == "[" or ch == "]":
+                if current != "": out.push(current)
+                current = ""
+            else: current = current + ch
+        if current != "": out.push(current)
+    out
+
+fn is_number(word: text) -> bool:
+    val c = word[0].char_code_at(0)
+    c == 45 or c == 46 or (c >= 48 and c <= 57)
+
+fn no_numbers() -> [f64]: []
+
+fn points_mm(points: f64) -> f64: points / 72.0 * 25.4
+
+fn read_page(pdf: text) -> PageRead:
+    var fault = ""
+    if pdf.split("/Type /Page ").len() != 2: fault = "not one page"
+    for changing in ["/UserUnit", "/Rotate", "/Filter", "/XObject"]:
+        if pdf.contains(changing): fault = "page uses {changing}"
+    val box = pdf.split("/MediaBox [")[1].split("]")[0].split(" ")
+    val stream = pdf.split("endstream")[0].split("\nstream\n")[1]
+    if not pdf.contains("/Length {stream.len()} "): fault = "the stream has another length than it states"
+    var lines: [Reach] = []
+    var texts: [text] = []
+    var numbers: [f64] = []
+    var x: f64 = 0.0
+    var y: f64 = 0.0
+    for word in stream_words(stream):
+        if word.starts_with("("):
+            texts.push(word[1..word.len()])
+            continue
+        if is_number(word):
+            numbers.push(word.to_float())
+            continue
+        val n = numbers.len()
+        if word == "m" or word == "l" or word == "c":
+            val to_x: f64 = numbers[n - 2]
+            val to_y: f64 = numbers[n - 1]
+            if word == "l": lines.push(Reach(dx: points_mm(to_x - x), dy: points_mm(to_y - y)))
+            x = to_x
+            y = to_y
+        elif not ["re", "S", "s", "W", "n", "q", "Q", "w", "d", "RG", "rg", "BT", "ET", "Tf", "Tm", "Tj", "/F1"].contains(word): fault = "operator {word}"
+        # the font name stands before its size
+        if word != "/F1": numbers = no_numbers()
+    PageRead(width: points_mm(box[2].to_float()), height: points_mm(box[3].to_float()), lines: lines, texts: texts, fault: fault)
+
+# Millimetres per $INSUNITS code, from the DXF reference.
+fn code_mm(code: text) -> f64:
+    if code == "1": return 25.4
+    if code == "2": return 304.8
+    if code == "4": return 1.0
+    if code == "5": return 10.0
+    if code == "6": return 1000.0
+    0.0
+
+fn read_model(dxf: text) -> ModelRead:
+    val rows = dxf.replace("\r", "").split("\n")
+    var unit: f64 = 0.0
+    var lines: [Reach] = []
+    var inside = false
+    var kind = ""
+    var x: f64 = 0.0
+    var y: f64 = 0.0
+    var to_x: f64 = 0.0
+    var i = 0
+    while i + 1 < rows.len():
+        val code = rows[i].trim()
+        val value = rows[i + 1].trim()
+        if code == "9" and value == "$INSUNITS": unit = code_mm(rows[i + 3].trim())
+        if code == "2" and kind == "SECTION": inside = value == "ENTITIES"
+        if code == "0": kind = value
+        if inside and kind == "LINE":
+            if code == "10": x = value.to_float()
+            if code == "20": y = value.to_float()
+            if code == "11": to_x = value.to_float()
+            if code == "21": lines.push(Reach(dx: (to_x - x) * unit, dy: (value.to_float() - y) * unit))
+        i = i + 2
+    ModelRead(unit_mm: unit, lines: lines)
+
+fn close_to(a: f64, b: f64) -> bool:
+    val gap: f64 = a - b
+    gap < 0.0002 and gap > -0.0002
+
+fn has_line(lines: [Reach], dx: f64, dy: f64) -> bool:
+    for l in lines:
+        if close_to(l.dx, dx) and close_to(l.dy, dy): return true
+    false
+
+# Model lines that no line of the page shows at paper / model size.
+fn missing_at(model: ModelRead, page: PageRead, paper_per_model: f64) -> i64:
+    var count = 0
+    for l in model.lines:
+        val dx: f64 = l.dx * paper_per_model
+        val dy: f64 = l.dy * paper_per_model
+        if not has_line(page.lines, dx, dy): count = count + 1
+    count
+
+# The scale the page itself states, "SCALE 1:2" as 0.5; 0 when it states none.
+fn stated_scale(page: PageRead) -> f64:
+    for shown in page.texts:
+        if shown.contains("SCALE "):
+            val terms = shown.split("SCALE ")[1].split(" ")[0].split(":")
+            return terms[0].to_float() / terms[1].to_float()
+    0.0
+
+fn outcome(input: text, folder: text, change: text) -> text:
+    match run_workflow(input, folder, change):
+        case Ok(report): "OK {report}"
+        case Err(why): "ERROR {why}"
+
+fn stored(folder: text) -> text:
+    var out = ""
+    for name in ["document.sdn", "drawing.dxf", "drawing.pdf", "parts.txt"]: out = out + file_read_text("{folder}/{name}")
+    out
+
+val GUSSET = "test/fixtures/gusset_inch.dxf"
+val WIDER = "stretch window=5,-1;7,5 by=2,0"
+
+describe "DXF in, one dimension changed, PDF out":
+    dir_remove_all("build/workflow-dxf")
+    val done = outcome(GUSSET, "build/workflow-dxf", WIDER)
+    val before = read_model(file_read_text(GUSSET))
+    val after = read_model(file_read_text("build/workflow-dxf/drawing.dxf"))
+    val page = read_page(file_read_text("build/workflow-dxf/drawing.pdf"))
+
+    it "keeps the inch of the DXF file and changes only the width":
+        expect(done).to_start_with("OK ")
+        expect(done).to_contain("nothing lost")
+        assert_true(close_to(before.unit_mm, 25.4))
+        assert_true(close_to(after.unit_mm, 25.4))
+        expect(before.lines.len()).to_equal(4)
+        expect(after.lines.len()).to_equal(4)
+        # 6 in = 152.4 mm, 8 in = 203.2 mm, 4 in = 101.6 mm
+        assert_true(has_line(before.lines, 152.4, 0.0))
+        assert_true(has_line(after.lines, 203.2, 0.0))
+        assert_true(has_line(after.lines, 0.0, 101.6))
+        assert_false(has_line(after.lines, 152.4, 0.0))
+
+    it "plots every line at the scale the page states, on A4":
+        expect(page.fault).to_equal("")
+        assert_true(close_to(page.width, 297.0))
+        assert_true(close_to(page.height, 210.0))
+        val scale: f64 = stated_scale(page)
+        assert_true(close_to(scale, 0.5))
+        expect(missing_at(after, page, scale)).to_equal(0)
+        assert_true(has_line(page.lines, 101.6, 0.0))
+        assert_true(has_line(page.lines, 0.0, 50.8))
+        assert_false(has_line(page.lines, 76.2, 0.0))
+        assert_true(page.texts.contains("8"))
+        assert_false(page.texts.contains("6"))
+
+    it "would notice another scale, another unit and a transformed page":
+        expect(missing_at(after, page, 0.501)).to_equal(4)
+        val as_mm = read_model(file_read_text("build/workflow-dxf/drawing.dxf").replace("$INSUNITS\n70\n1\n", "$INSUNITS\n70\n4\n"))
+        assert_true(close_to(as_mm.unit_mm, 1.0))
+        expect(missing_at(as_mm, page, 0.5)).to_equal(4)
+        val pdf = file_read_text("build/workflow-dxf/drawing.pdf")
+        expect(read_page(pdf.replace("0.5 w\n", "2 0 0 2 0 0 cm\n")).fault).to_equal("operator cm")
+
+describe "part, one dimension changed, drawing and parts list":
+    dir_remove_all("build/workflow-part")
+    val done = outcome("test/fixtures/bracket.cmds", "build/workflow-part", "set W 150")
+    val first = stored("build/workflow-part")
+    val page = read_page(file_read_text("build/workflow-part/drawing.pdf"))
+    val parts = file_read_text("build/workflow-part/parts.txt")
+
+    it "takes the drawing and the parts list from the revision it stored":
+        expect(done).to_start_with("OK ")
+        val head = parts.split("\n")[0]
+        expect(head).to_start_with("document bracket revision ")
+        val revision = head.split(" ")[3]
+        val design = head.split(" ")[5]
+        expect(design.len()).to_equal(12)
+        expect(file_read_text("build/workflow-part/document.sdn")).to_contain("    revision: {revision}\n")
+        expect(page.texts.join("\n")).to_contain("DESIGN {design}")
+        # (150*80*10 - 4*pi*4.5^2*10) mm3 of steel, 7850 kg/m3
+        expect(parts).to_contain("BASE STEEL qty 1 unit 0.922024 kg")
+
+    it "draws the new width at 1:2":
+        expect(page.fault).to_equal("")
+        assert_true(has_line(page.lines, 75.0, 0.0))
+        assert_false(has_line(page.lines, 60.0, 0.0))
+        expect(missing_at(read_model(file_read_text("build/workflow-part/drawing.dxf")), page, stated_scale(page))).to_equal(0)
+
+    it "keeps the stored revision when a constraint or a size is invalid":
+        val stored_document = "build/workflow-part/document.sdn"
+        val conflict = outcome(stored_document, "build/workflow-part", "constrain BASE distance a=p4 b=p3 value=W+1")
+        expect(conflict).to_start_with("ERROR constrain BASE distance")
+        expect(conflict).to_contain("conflicts with the constraints before it")
+        expect(conflict).to_contain("nothing was written")
+        val overlap = outcome(stored_document, "build/workflow-part", "set W 38")
+        expect(overlap).to_contain("overlap")
+        assert_true(stored("build/workflow-part") == first)
+        assert_false(file_exists("build/workflow-part/document.sdn.staged"))
+
+    it "goes on from the stored revision":
+        val again = outcome("build/workflow-part/document.sdn", "build/workflow-part", "set W 160")
+        expect(again).to_start_with("OK ")
+        val old = parts.split(" ")[3].to_i64()
+        expect(file_read_text("build/workflow-part/parts.txt")).to_start_with("document bracket revision {old + 2} ")
+
+describe "workflow refusals":
+    it "names what is wrong with the input, the change or the folder":
+        expect(outcome("build/no-such-file", "build/workflow-none", "set W 1")).to_contain("no such file")
+        expect(outcome(GUSSET, "build/workflow-none", "save build/other.sdn")).to_contain("a change is one of set, constrain, stretch")
+        expect(outcome("test/fixtures/foundation.cmds", "build/workflow-none", "set W 1")).to_contain("no parameter W")
+        assert_false(file_exists("build/workflow-none/document.sdn"))
+        assert_true(dir_create_all("build/workflow-foreign"))
+        assert_true(file_write("build/workflow-foreign/drawing.pdf", "mine"))
+        expect(outcome(GUSSET, "build/workflow-foreign", WIDER)).to_contain("will not replace build/workflow-foreign/drawing.pdf")
+        expect(file_read_text("build/workflow-foreign/drawing.pdf")).to_equal("mine")
+        expect(outcome(GUSSET, "build/workflow-part", WIDER)).to_contain("holds the document bracket")

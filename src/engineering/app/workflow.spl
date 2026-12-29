@@ -1,0 +1,113 @@
+# One command from an input file to an output folder: load, change one
+# dimension, rebuild, store the revision, reopen it, and write the drawing and
+# the parts list from what was reopened.
+
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.core.slices.{part}
+use engineering.core.units.{LengthUnit, unit_name}
+use engineering.core.model.{Document, field_or, records_of, design_digest}
+use engineering.core.session.{Session}
+use engineering.core.storage.{encode_document, decode_document, read_text, stage_file, publish_staged}
+use engineering.app.replay.{replay_script, run_command}
+use engineering.drafting.commands.{overwrite_error}
+use engineering.drafting.dxf_read.{read_dxf}
+use engineering.drafting.dxf_write.{write_dxf}
+use engineering.drafting.entities.{find_layout}
+use engineering.drafting.pdf.{plot_layout}
+
+val CHANGE_VERBS = ["set", "constrain", "stretch"]
+val DOCUMENT_FILE = "document.sdn"
+val DXF_FILE = "drawing.dxf"
+val PDF_FILE = "drawing.pdf"
+val PARTS_FILE = "parts.txt"
+
+struct Loaded:
+    session: Session
+    note: text
+
+struct OutputFile:
+    name: text
+    content: text
+
+fn input_name(path: text) -> text:
+    val steps = path.replace("\\", "/").split("/")
+    steps[steps.len() - 1].split(".")[0]
+
+# A DXF file, a stored document or a command script, told apart by content.
+fn load_input(path: text) -> Result<Loaded, text>:
+    val source = read_text(path)?
+    if source.starts_with("engineering_document:"):
+        val s = Session.start("untitled", LengthUnit.Millimetre)
+        val revision = s.open(path)?
+        return Ok(Loaded(session: s, note: "opened {path} at revision {revision.n}"))
+    if path.to_lower().ends_with(".dxf"):
+        val no_unit: LengthUnit? = None
+        val unit = (read_dxf(source, no_unit)?).unit
+        val s = Session.start(input_name(path), unit)
+        return Ok(Loaded(session: s, note: run_command(s, "import-dxf \"{path}\"")?))
+    val result = replay_script(source)
+    if not result.ok: return Err("{path}: {result.output}")
+    Ok(Loaded(session: Session(doc: result.doc, undo_stack: [], redo_stack: []), note: "replayed {path}"))
+
+fn parts_list(doc: Document) -> text:
+    val boms = records_of(doc, "bom")
+    if boms.len() == 0: return ""
+    "document {doc.id.name} revision {doc.revision.n} design {part(design_digest(doc), 0, 12)}\n{field_or(boms[0], "content", "")}\n"
+
+# Files of an earlier run of the same document may be replaced, others not.
+fn folder_error(folder: text, doc: Document) -> text?:
+    val stored = "{folder}/{DOCUMENT_FILE}"
+    if not file_exists(stored):
+        for name in [DXF_FILE, PDF_FILE, PARTS_FILE]:
+            if file_exists("{folder}/{name}"): return Some("will not replace {folder}/{name}: no workflow wrote it")
+        return None
+    match read_text(stored):
+        case Err(e): return Some(e)
+        case Ok(source):
+            match decode_document(source):
+                case Err(e): return Some("will not replace {stored}: {e}")
+                case Ok(old):
+                    if old.id.name != doc.id.name: return Some("{folder} holds the document {old.id.name}; use another folder")
+    if records_of(doc, "bom").len() == 0 and file_exists("{folder}/{PARTS_FILE}"): return Some("{folder}/{PARTS_FILE} would not belong to this document, which has no BOM")
+    overwrite_error("{folder}/{DXF_FILE}")
+
+fn change_and_rebuild(s: Session, change: text) -> Result<text, text>:
+    if not CHANGE_VERBS.contains(change.split(" ")[0]):
+        val known = CHANGE_VERBS.join(", ")
+        return Err("a change is one of {known}")
+    val changed = run_command(s, change)?
+    val rebuilt = run_command(s, "rebuild")?
+    Ok("{change} -> {changed}\nrebuild -> {rebuilt}")
+
+# Every check of the input, the change and the folder comes before the first
+# write. The document is reopened from its staged file; if a later step fails,
+# only ".staged" files are left behind and the earlier revision stays.
+pub fn run_workflow(input: text, folder: text, change: text) -> Result<text, text>:
+    if folder == "": return Err("the workflow needs an output folder")
+    val loaded = load_input(input)?
+    val s = loaded.session
+    val before = s.doc.revision.n
+    val changed = change_and_rebuild(s, change)
+    if changed.is_err(): return Err("{change}: {changed.unwrap_err()}; revision {before} is kept, nothing was written")
+    find_layout(s.doc)?
+    val problem = folder_error(folder, s.doc)
+    if val why = problem: return Err(why)
+    if not dir_create_all(folder): return Err("cannot create {folder}")
+    val stored = "{folder}/{DOCUMENT_FILE}"
+    stage_file(stored, encode_document(s.doc))?
+    val reopened = Session.start("untitled", LengthUnit.Millimetre)
+    val revision = reopened.open("{stored}.staged")?
+    val doc = reopened.doc
+    val plotted = plot_layout(doc)?
+    var files = [OutputFile(name: DXF_FILE, content: write_dxf(doc)?), OutputFile(name: PDF_FILE, content: plotted.content)]
+    val parts = parts_list(doc)
+    if parts != "": files.push(OutputFile(name: PARTS_FILE, content: parts))
+    for f in files: stage_file("{folder}/{f.name}", f.content)?
+    publish_staged(stored)?
+    for f in files: publish_staged("{folder}/{f.name}")?
+    var out = "{loaded.note}\n{changed.unwrap()}\nreopened revision {revision.n} of {doc.id.name}, unit {unit_name(doc.unit)}, design {part(design_digest(doc), 0, 12)}\nwrote {stored}"
+    for f in files: out = out + "\nwrote {folder}/{f.name}"
+    if parts == "": out = out + "\nno parts list: the document has no BOM"
+    for note in plotted.notes: out = out + "\n{note}"
+    Ok(out)
