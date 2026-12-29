@@ -72,7 +72,7 @@ pub fn length_from_mm(value: f64) -> ExactLength:
 pub fn is_digits(s: text) -> bool:
     if s.len() == 0: return false
     for i in 0..s.len():
-        val c = s[i].ord()
+        val c = s[i].char_code_at(0)
         if c < 48 or c > 57: return false
     true
 

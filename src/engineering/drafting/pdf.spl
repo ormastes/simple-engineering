@@ -65,7 +65,7 @@ fn arc_ops(center: Point2, radius: i64, start: f64, sweep: f64, closed: bool) ->
 fn pdf_string(value: text) -> text:
     var out = ""
     for c in value.chars():
-        val code = c.ord()
+        val code = c.char_code_at(0)
         if code < 32 or code > 126: out = out + "?"
         elif code == 40 or code == 41 or code == 92: out = out + "\\" + c.to_text()
         else: out = out + c.to_text()
@@ -73,7 +73,7 @@ fn pdf_string(value: text) -> text:
 
 fn is_plain(value: text) -> bool:
     for c in value.chars():
-        if c.ord() < 32 or c.ord() > 126: return false
+        if c.char_code_at(0) < 32 or c.char_code_at(0) > 126: return false
     true
 
 fn label_ops(at: Point2, height: i64, value: text, rotation: ExactAngle) -> text:

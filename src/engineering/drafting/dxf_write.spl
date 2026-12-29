@@ -57,7 +57,7 @@ fn hex(n: i64) -> text:
 fn dxf_text(value: text) -> text:
     var out = ""
     for c in value.chars():
-        val code = c.ord()
+        val code = c.char_code_at(0)
         if code < 32 or (code > 126 and code < 65536):
             var h = hex(code)
             while h.len() < 4: h = "0" + h
