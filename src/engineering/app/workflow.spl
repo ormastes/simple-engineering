@@ -42,7 +42,8 @@ fn load_input(path: text) -> Result<Loaded, text>:
         val revision = s.open(path)?
         return Ok(Loaded(session: s, note: "opened {path} at revision {revision.n}"))
     if path.to_lower().ends_with(".dxf"):
-        val unit = (read_dxf(source, None)?).unit
+        val no_unit: LengthUnit? = None
+        val unit = (read_dxf(source, no_unit)?).unit
         val s = Session.start(input_name(path), unit)
         return Ok(Loaded(session: s, note: run_command(s, "import-dxf \"{path}\"")?))
     val result = replay_script(source)
@@ -79,7 +80,9 @@ fn change_and_rebuild(s: Session, change: text) -> Result<text, text>:
     val rebuilt = run_command(s, "rebuild")?
     Ok("{change} -> {changed}\nrebuild -> {rebuilt}")
 
-# Everything that can refuse comes before the first write.
+# Every check of the input, the change and the folder comes before the first
+# write. The document is reopened from its staged file; if a later step fails,
+# only ".staged" files are left behind and the earlier revision stays.
 pub fn run_workflow(input: text, folder: text, change: text) -> Result<text, text>:
     if folder == "": return Err("the workflow needs an output folder")
     val loaded = load_input(input)?

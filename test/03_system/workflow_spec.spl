@@ -55,6 +55,8 @@ fn is_number(word: text) -> bool:
     val c = word[0].char_code_at(0)
     c == 45 or c == 46 or (c >= 48 and c <= 57)
 
+fn no_numbers() -> [f64]: []
+
 fn points_mm(points: f64) -> f64: points / 72.0 * 25.4
 
 fn read_page(pdf: text) -> PageRead:
@@ -86,7 +88,7 @@ fn read_page(pdf: text) -> PageRead:
             y = to_y
         elif not ["re", "S", "s", "W", "n", "q", "Q", "w", "d", "RG", "rg", "BT", "ET", "Tf", "Tm", "Tj", "/F1"].contains(word): fault = "operator {word}"
         # the font name stands before its size
-        if word != "/F1": numbers = []
+        if word != "/F1": numbers = no_numbers()
     PageRead(width: points_mm(box[2].to_float()), height: points_mm(box[3].to_float()), lines: lines, texts: texts, fault: fault)
 
 # Millimetres per $INSUNITS code, from the DXF reference.

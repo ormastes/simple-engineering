@@ -77,7 +77,7 @@ simple run src/main.spl workflow build/bracket/document.sdn build/bracket set W 
 simple run src/main.spl workflow test/fixtures/gusset_inch.dxf build/gusset "stretch window=5,-1;7,5 by=2,0"
 ```
 
-It loads the input, applies one change, rebuilds the drawings and the parts list, stores the revision as `document.sdn`, opens that file again, and writes `drawing.dxf`, `drawing.pdf` and `parts.txt` from what it opened. `parts.txt` starts with the revision and the first 12 digits of the design hash; the PDF title shows the same digits.
+It loads the input, applies one change, rebuilds the drawings and the parts list, writes the revision to a staged `document.sdn`, opens that file, and writes `drawing.dxf`, `drawing.pdf` and `parts.txt` from what it opened. `parts.txt` starts with the revision and the first 12 digits of the design hash; the PDF title shows the same digits.
 
 - The input is a command script, a `document.sdn` or a DXF file. A script or document needs a layout. A DXF file must state its unit and hold a paper layout with one view; what an import loses is printed. Commands in the script run as written, so a script that saves files still does.
 - The change is one `set`, `constrain` or `stretch` command. A DXF file has no parameters or constraints, so there `stretch` is the way to change a size, and it writes no parts list.
