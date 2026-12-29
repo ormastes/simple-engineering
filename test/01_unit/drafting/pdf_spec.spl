@@ -19,7 +19,7 @@ fn horizontal_mm(pdf: text) -> [f64]:
         val a = lines[i - 1].split(" ")
         val b = lines[i].split(" ")
         if a.len() == 3 and b.len() == 3 and a[2] == "m" and b[2] == "l" and a[1] == b[1]:
-            out.push((b[0].to_f64() - a[0].to_f64()) / 72.0 * 25.4)
+            out.push((b[0].to_float() - a[0].to_float()) / 72.0 * 25.4)
     out
 
 fn has_length(lengths: [f64], want: f64) -> bool:

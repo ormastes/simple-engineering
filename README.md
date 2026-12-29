@@ -4,7 +4,7 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 
 **Status: early source, headless only.** Commands in a script create drawings, plate parts, assemblies, simulated machining and a hashed release bundle. There is no graphical editor and no installable package. No output can run a machine.
 
-**Evidence level: seed-interpreter diagnostic.** Every "works" below is backed by specs run with the bootstrap seed on Windows x86-64, against SDK commit `26cd118c5cb6a2027dde33586213d7d7dbb2924d`. Nothing has been proven as a native, installed or self-hosted build, and the CI workflow has not run yet.
+**Evidence level: unit and script tests only.** CI builds the program and every spec natively with the released Simple compiler on Linux x86-64 and runs them. During development the specs also run on the bootstrap seed on Windows x86-64. There is no installed package, and nothing has been measured for speed or checked on a real machine.
 
 ## What works
 
@@ -57,6 +57,14 @@ simple test test/01_unit/cam/cam_spec.spl    # one spec file at a time
 ```
 
 Several scripts run as one session. A line starting with `refuse` must fail. Output goes to `build/`. On Windows remove the link with `rmdir src\lib`, never with a recursive delete, which would empty the SDK.
+
+Interpreted, several specs need more than 16 GB with the released compiler. It builds them natively after a small conversion that keeps every assertion:
+
+```sh
+sh scripts/native_specs.shs native_specs $(find test -name '*_spec.spl')
+simple compile src/native_specs/main.spl --format=native -o build/specs && ./build/specs
+rm -r src/native_specs
+```
 
 ## Layout
 
