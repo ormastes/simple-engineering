@@ -9,7 +9,7 @@ use engineering.cam.job.{load_setup, load_operations}
 use engineering.cam.plan.{Step, Move, plan_toolpath, levels}
 use engineering.cam.simulate.{Stock, replay_steps}
 use engineering.cam.program_read.{read_program}
-use engineering.cam.commands.{check_job}
+use engineering.cam.commands.{CheckedJob, check_job}
 
 fn fixture() -> Session:
     val s = Session.start("fixture-plate", LengthUnit.Millimetre)
@@ -25,7 +25,7 @@ fn coarse() -> Session:
     run_command(s, "stock PLATE low=-3,-3,0 high=43,33,9 origin=60,50,20 clearance=15 cell=3")
     s
 
-val FINE = check_job(fixture().doc, "job")
+val FINE: Result<CheckedJob, text> = check_job(fixture().doc, "job")
 
 fn refusal(s: Session, command: text) -> text:
     match run_command(s, command):
