@@ -12,7 +12,7 @@ use std.common.text_bytes.{bytes_to_text}
 use engineering.core.units.{LengthUnit, ExactAngle}
 use engineering.core.geom.{radians, normalize_angle}
 use engineering.partdown.quantity.{Quantity, as_angle}
-use engineering.partdown.expression.{NATIVE_UNITS, read_expression, evaluate}
+use engineering.partdown.expression.{NATIVE_UNITS, read_expression, evaluate, empty_scope}
 use engineering.partdown.graph.{Design, Step, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors, is_error, source_revision}
 use engineering.partdown.read_sdn.{read_sdn}
 use engineering.partdown.read_source.{read_source}
@@ -231,7 +231,7 @@ fn read_joint(b: Binder, step: Step, poses: [Override]) -> JointState?:
 fn as_angle_text(raw: text, b: Binder) -> Result<ExactAngle, text>:
     val e = read_expression(raw, 0, NATIVE_UNITS)
     if e.is_err(): return Err(e.unwrap_err().message)
-    as_angle(evaluate(e.unwrap(), [], b.grid.unit)?, b.grid)
+    as_angle(evaluate(e.unwrap(), empty_scope(), b.grid.unit)?, b.grid)
 
 pub fn bind_assembly(design: Design, root: text, own_path: text, overrides: [Override], poses: [Override], nearest: bool) -> AssemblyModel:
     val b = begin(design, overrides, nearest)

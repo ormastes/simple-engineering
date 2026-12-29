@@ -5,18 +5,18 @@
 use std.spec
 use engineering.core.units.{LengthUnit}
 use engineering.partdown.quantity.{Grid, as_length, quantity_text}
-use engineering.partdown.expression.{Binding, NATIVE_UNITS, read_expression, evaluate}
+use engineering.partdown.expression.{Scope, empty_scope, NATIVE_UNITS, read_expression, evaluate}
 
 fn worked(source: text) -> text:
-    val width = evaluate(read_expression("64", 1, NATIVE_UNITS).unwrap(), [], LengthUnit.Millimetre).unwrap()
+    val width = evaluate(read_expression("64", 1, NATIVE_UNITS).unwrap(), empty_scope(), LengthUnit.Millimetre).unwrap()
     val e = read_expression(source, 1, NATIVE_UNITS)
     if e.is_err(): return "syntax: {e.unwrap_err().message}"
-    val q = evaluate(e.unwrap(), [Binding(name: "width", value: width)], LengthUnit.Millimetre)
+    val q = evaluate(e.unwrap(), Scope(at: {"width": 0}, values: [width]), LengthUnit.Millimetre)
     if q.is_err(): return "value: {q.unwrap_err()}"
     quantity_text(q.unwrap(), LengthUnit.Millimetre)
 
 fn length_of(source: text, unit: LengthUnit, nearest: bool) -> text:
-    val q = evaluate(read_expression(source, 1, NATIVE_UNITS).unwrap(), [], unit)
+    val q = evaluate(read_expression(source, 1, NATIVE_UNITS).unwrap(), empty_scope(), unit)
     if q.is_err(): return q.unwrap_err()
     val got = as_length(q.unwrap(), Grid(unit: unit, nearest: nearest))
     if got.is_err(): return got.unwrap_err()

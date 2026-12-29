@@ -62,7 +62,20 @@ CI builds the program natively on Linux and runs the specs in `test/01_unit/part
 
 By hand on macOS arm64, 2026-12-29, not part of CI: Open CASCADE 8.0.1 read the STEP files of four fixtures (a plate at width 72, an inch block on XZ, a disc on YZ, a two-part assembly) as valid solids in millimetres. Volumes agreed with the closed form to a millionth of a mm³, and boxes and placements were as expected. trimesh 5.2.6 found the STL, 3MF and GLB meshes watertight with outward normals. ezdxf 1.4.5 found no errors in the three drawings.
 
-Not checked: other CAD programs, printers and slicers, Windows, an installed package, and speed.
+Not checked: other CAD programs, printers and slicers, Windows, and an installed package.
+
+## Speed
+
+A new process for each command, on an Apple M5 Max with macOS, 2026-12-30, from a native build of this repository. The parts are generated: one parameter, `let` steps that use earlier names, one plate.
+
+| Command | Median | 95th percentile | Memory | Runs |
+|---|---|---|---|---|
+| `check`, 100 steps | 8 ms | 9 ms | 5 MiB | 40 |
+| `check`, 1,000 steps | 66 ms | 75 ms | 18 MiB | 40 |
+| `check`, 10,000 steps | 0.73 s | - | 163 MiB | 3 |
+| `build` of the plate with a new width, STEP and scene | 6 ms | 6 ms | 4 MiB | 40 |
+
+Labels and comments in other scripts take the same time. The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on Linux x86-64; that was not measured.
 
 ## Limits
 
