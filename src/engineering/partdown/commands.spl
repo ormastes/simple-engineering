@@ -230,8 +230,8 @@ fn facts(l: Loaded, full: bool) -> [Fact]:
                 for item in m.occurrences: out.push(word_fact("place {item.id}", "at {triple(item.pose.at)} x {triple(item.pose.x)} z {triple(item.pose.z)}"))
                 for j in m.joints:
                     var limit = ""
-                    if j.low.is_some() and j.high.is_some():
-                        limit = " in {format_decimal(j.low.unwrap().udeg, 1000000, 6)}..{format_decimal(j.high.unwrap().udeg, 1000000, 6)}"
+                    if j.has_limit:
+                        limit = " in {format_decimal(j.low.udeg, 1000000, 6)}..{format_decimal(j.high.udeg, 1000000, 6)}"
                     val turn = if j.kind == "revolute": " at {format_decimal(j.angle.udeg, 1000000, 6)}{limit} deg" else: ""
                     out.push(word_fact("joint {j.id}", "{j.kind} {j.parent} to {j.child}{turn}"))
     out

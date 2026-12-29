@@ -48,8 +48,9 @@ struct JointState:
     parent: text
     child: text
     angle: ExactAngle
-    low: ExactAngle?
-    high: ExactAngle?
+    has_limit: bool
+    low: ExactAngle
+    high: ExactAngle
 
 struct AssemblyModel:
     name: text
@@ -212,14 +213,20 @@ fn read_joint(b: Binder, step: Step, poses: [Override]) -> JointState?:
             return None
         angle = raw.unwrap()
     if b.diagnostics.len() > before: return None
+    var has_limit = false
+    var low_angle = ExactAngle(udeg: 0)
+    var high_angle = ExactAngle(udeg: 0)
     if low.is_some() and high.is_some():
-        if low.unwrap().udeg > high.unwrap().udeg:
+        low_angle = low.unwrap()
+        high_angle = high.unwrap()
+        if low_angle.udeg > high_angle.udeg:
             b.report("PD-RANGE", "the limit is empty", step)
             return None
-        if angle.udeg < low.unwrap().udeg or angle.udeg > high.unwrap().udeg:
+        if angle.udeg < low_angle.udeg or angle.udeg > high_angle.udeg:
             b.report("PD-POSE", "the angle of {step.id} is outside its limit", step)
             return None
-    Some(JointState(id: step.id, kind: step.op, parent: arg_word(step.args, "parent"), child: arg_word(step.args, "child"), angle: angle, low: low, high: high))
+        has_limit = true
+    Some(JointState(id: step.id, kind: step.op, parent: arg_word(step.args, "parent"), child: arg_word(step.args, "child"), angle: angle, has_limit: has_limit, low: low_angle, high: high_angle))
 
 fn as_angle_text(raw: text, b: Binder) -> Result<ExactAngle, text>:
     val e = read_expression(raw, 0, NATIVE_UNITS)
