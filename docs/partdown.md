@@ -61,26 +61,29 @@ The text is the only editable copy. `edit` replaces the characters of one value 
 
 ![The plate with its right side selected](images/partdown_linked_view.png)
 
-`src/window/main.spl` is a program of its own for one part file. It shows the text, the sketch with its dimensions and the body, all of the same revision.
+`src/window/main.spl` is a program of its own for one file. For a part it shows the text, the sketch with its dimensions and the body, all of the same revision. For an assembly it shows the text, the joints that turn and the placed parts.
 
 | Do | What happens |
 |---|---|
 | click a face, an edge, a hole, a line or a value | the face, the edge that makes it and the lines behind both are marked |
 | drag an edge or a circle | the one length parameter that moves it follows, in steps of 0.5 mm or 1/16 inch and inside its range; letting go is one change in the text |
-| Enter, a value, Enter | changes the selected parameter, the diameter of a hole or the height of the body; `at=[pitch, 4]` names another value of the same step |
+| Enter, a value, Enter | changes the selected parameter, the diameter of a hole, the height of the body or the angle of a joint; `at=[pitch, 4]` names another value of the same step |
+| M on a selected face, then click others | the distance or angle to each, or the diameter of a round face; M on the same face ends it |
 | Ctrl+Z, Ctrl+Y, Ctrl+S (or Cmd) | undo, redo, save |
 | drag, wheel, 1-7, F, X Y Z, [ ], C, H, I, A, W on the part | turn, zoom, standard views, fit, section, move it, no section, hide, isolate, show all, wider selection |
 
-An edge that no parameter moves, or that several move, is not dragged; the window says which. A change that cannot be built is refused and changes nothing. A file saved by another editor shows up within a second. If that text cannot be built, the last good picture stays, marked in red with its revision and the reason. A save is refused when another program saved the file in between, and closing with unsaved changes asks once.
+Measurements come from the exact planes and axes, not from the triangles.
+
+An edge that no parameter moves, or that several move, is not dragged; the window says which. A change that cannot be built is refused and changes nothing. A file saved by another editor shows up within a second, and so does the file of a part in an assembly. If that text cannot be built, the last good picture stays, marked in red with its revision and the reason. A save is refused when another program saved the file in between, and closing with unsaved changes asks once.
 
 ```
 simple compile src/window/main.spl --format=native -o build/partdown-window
 SIMPLE_SPL_WINIT_PATH=<libspl_winit of the SDK> build/partdown-window part.partdown.sdn
 ```
 
-`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload` and the words of `simple model3d view`.
+`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload`, `measure` and the words of `simple model3d view`.
 
-Not there yet: assemblies in this window, drawing new shapes, adding constraints, and distances measured between two picks.
+Not there yet: drawing new shapes and adding constraints.
 
 ## How it was checked
 

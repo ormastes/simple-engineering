@@ -7,6 +7,7 @@ use engineering.partdown.linked.{LinkedView, linked_step}
 use engineering.partdown.commands.{run_partdown}
 
 val PLATE = "test/fixtures/partdown/gauge.partdown.sdn"
+val LINKAGE = "test/fixtures/partdown/linkage"
 val OUT = "build/linked_spec"
 
 # A copy of the plate in a window of 1440 by 860. Its sketch is drawn with
@@ -159,4 +160,73 @@ describe "source, sketch and part of one text":
         expect(run_partdown(["view", PLATE, "--size", "9x9"]).code).to_equal(1)
         expect(run_partdown(["view", PLATE, "--size", "wide"]).code).to_equal(2)
         expect(run_partdown(["view", PLATE, "--do", "melt"]).output).to_contain("melt: refused: unknown view action")
-        expect(run_partdown(["view", "test/fixtures/partdown/linkage/plate_and_lever.partdown.sdn"]).output).to_contain("this view shows one part")
+
+fn linkage() -> LinkedView:
+    dir_create_all("{OUT}/linkage")
+    for n in ["plate_and_lever", "base", "lever"]: file_write("{OUT}/linkage/{n}.partdown.sdn", file_read_text("{LINKAGE}/{n}.partdown.sdn"))
+    LinkedView.open("{OUT}/linkage/plate_and_lever.partdown.sdn", 1440, 860).unwrap()
+
+describe "distances between faces":
+    it "measures the exact shape and not the triangles":
+        val v = opened("measure.partdown.sdn")
+        expect(told(v, "measure")).to_equal("refused: select a face or an edge to measure from")
+        v.select("bore.wall")
+        expect(told(v, "measure")).to_start_with("from bore.wall (diameter 6 mm)")
+        # The hole stands at (16, -7) in a plate from -32 to 32 and -18 to 18.
+        expect(told(v, "select:blank.side1")).to_equal("bore.wall to blank.side1: axis to plane 16 mm")
+        expect(told(v, "select:blank.side0")).to_equal("bore.wall to blank.side0: axis to plane 11 mm")
+        expect(told(v, "select:blank.top")).to_equal("bore.wall to blank.top: the axis stands square on the plane")
+        expect(told(v, "select:width")).to_equal("bore.wall to width: choose a face or an edge")
+        v.select("bore.wall")
+        expect(told(v, "measure")).to_equal("no more measuring")
+        v.select("blank.top")
+        told(v, "measure")
+        expect(told(v, "select:blank.bottom")).to_equal("blank.top to blank.bottom: plane to plane 5 mm")
+        expect(told(v, "select:blank.side2")).to_equal("blank.top to blank.side2: planes at 90 degrees")
+
+    it "measures between placed parts in the unit of the file":
+        val v = linkage()
+        v.select("base/blank.side1")
+        told(v, "measure")
+        expect(told(v, "select:lever/arm.side1")).to_equal("base/blank.side1 to lever/arm.side1: planes at 20 degrees")
+        told(v, "set:pivot.at=35")
+        expect(told(v, "select:lever/arm.side1")).to_equal("base/blank.side1 to lever/arm.side1: planes at 35 degrees")
+
+describe "an assembly in the linked view":
+    it "leads from a face to the part and its joint":
+        val v = linkage()
+        v.select("lever/arm.top")
+        expect(listed(v.lines())).to_equal("9,14")
+        expect(v.sketch().w).to_equal(0)
+        v.press(v.values().x + 30, v.values().y + 4 + v.row() + 2)
+        v.release(v.values().x + 30, v.values().y + 4 + v.row() + 2)
+        expect(v.selected).to_equal("pivot")
+
+    it "turns a joint by typing and refuses an angle past its limit":
+        val v = linkage()
+        val before = v.picture.digest
+        v.select("pivot")
+        v.key(13, false, false)
+        v.enter("60")
+        v.key(13, false, false)
+        expect(v.session.source).to_contain("at: 60\n")
+        expect(v.picture.digest == before).to_equal(false)
+        expect(told(v, "set:pivot.at=95")).to_contain("outside its limit")
+        expect(v.value_lines()[0]).to_equal("pivot = 60 deg  [0 to 90]")
+        told(v, "undo")
+        expect(v.picture.digest).to_equal(before)
+
+    it "follows a change in the file of a part":
+        val v = linkage()
+        expect(told(v, "reload")).to_equal("")
+        val lever = "{OUT}/linkage/lever.partdown.sdn"
+        val good = file_read_text(lever)
+        file_write(lever, good.replace("value: 40", "value: 44"))
+        expect(good == file_read_text(lever)).to_equal(false)
+        expect(told(v, "reload")).to_equal("a part was read again")
+        file_write(lever, "format: 1")
+        expect(told(v, "reload")).to_start_with("refused: line 9:")
+        expect(v.problem == "").to_equal(false)
+        file_write(lever, good)
+        expect(told(v, "reload")).to_equal("a part was read again")
+        expect(v.problem).to_equal("")

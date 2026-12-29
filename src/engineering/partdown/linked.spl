@@ -1,4 +1,5 @@
-# One part shown three ways: its text, its sketch and its body.
+# One part shown three ways: its text, its sketch and its body. An assembly
+# has no sketch: its text, its joints and its placed parts.
 #
 # The text is the only editable copy (see EditSession). A change is taken
 # only when the part can still be built from it, so the three views always
@@ -12,16 +13,17 @@ use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use std.gpu.scene_view.view3d.{Part3, ViewState, Camera3, vec3, bounds_of, named_orbit, orbit_camera, shown_parts, pick_part, part_matches, drag_view, zoom_view, apply_view_action, view_key_action}
 use engineering.core.slices.{part}
 use engineering.core.storage.{replace_unchanged}
-use engineering.core.units.{LengthUnit, unit_nm, unit_name, format_decimal}
+use engineering.core.units.{LengthUnit, MICRODEG, unit_nm, unit_name, format_decimal}
 use engineering.core.geom.{Point2, round_nm}
 use engineering.drafting.entities.{Shape}
 use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.views.{VISIBLE}
 use engineering.partdown.quantity.{Quantity, quantity_text}
-use engineering.partdown.graph.{Design, Step, is_error}
-use engineering.partdown.model.{Override, ParamValue, PartModel, bind_part, geometry_digest}
-use engineering.partdown.assembly.{read_design}
-use engineering.partdown.mesh.{solid_mesh}
+use engineering.partdown.graph.{Design, Step, Diagnostic, is_error}
+use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, geometry_digest}
+use engineering.partdown.assembly.{Pose, JointState, read_design, bind_assembly, identity_pose, move_point, folder_of, file_of}
+use engineering.partdown.mesh.{Mesh, solid_mesh}
+use engineering.partdown.measure.{Surface, solid_surface, between, alone}
 use engineering.partdown.export_mesh.{scene_point}
 use engineering.partdown.drawing.{View, Drawing, make_drawing, pick_sketch, plain_shapes}
 use engineering.partdown.edit.{EditSession, edited_value}
@@ -33,7 +35,7 @@ val INK: u32 = 0xFFE6ECF2
 val FAINT: u32 = 0xFF8296A8
 val MARK: u32 = 0xFFFFA030
 val ALARM: u32 = 0xFFFF6050
-val BODY: u32 = 0xFF8FA9C4
+val BODY: [u32] = [0xFF8FA9C4, 0xFFC9A36A, 0xFF8DB58A, 0xFFB58AA5, 0xFFA9A9B5, 0xFFC48F8F]
 val FIELD: u32 = 0xFF34495C
 val VIEW_FOV = 40.0
 val LINKED_LIMIT = 1048576
@@ -47,7 +49,14 @@ struct Edge:
     b: Point2
     radius: i64
 
-# All that is computed from one text.
+# One body where it stands. `id` is "" for the body of a part file.
+struct Stand:
+    id: text
+    solid: Solid
+    pose: Pose
+
+# All that is computed from one text. For an assembly `model` holds only the
+# name, the unit and the parameters.
 struct Picture:
     revision: text
     design: Design
@@ -55,6 +64,8 @@ struct Picture:
     edges: [Edge]
     drawing: Drawing?
     digest: text
+    stands: [Stand]
+    joints: [JointState]
     parts: [Part3]
 
 struct Row:
@@ -126,34 +137,66 @@ fn find_edge(edges: [Edge], name: text) -> Edge?:
         if e.name == name: return Some(e)
     None
 
-fn first_error(m: PartModel) -> text:
-    for d in m.diagnostics:
-        if is_error(d): return "line {d.line}: {d.message}"
+fn first_error(all: [Diagnostic]) -> text:
+    for d in all:
+        if is_error(d): return if d.line > 0: "line {d.line}: {d.message}" else: d.message
     ""
 
-# `before` lends its body when the shape is the same.
-fn make_picture(source: text, revision: text, sets: [Override], before: Picture?) -> Result<Picture, text>:
+# `before` lends its bodies when they are the same and stand where they stood.
+fn make_picture(path: text, source: text, revision: text, sets: [Override], before: Picture?) -> Result<Picture, text>:
     val got = read_design(source)
     if got.is_err():
         val d = got.unwrap_err()
         return Err("line {d.line}: {d.message}")
     val design = got.unwrap()
-    if design.kind != "part": return Err("this view shows one part; build an assembly with --out <file.scene.sdn> and open that")
-    val m = bind_part(design, sets, false)
-    val wrong = first_error(m)
+    var stands: [Stand] = []
+    var joints: [JointState] = []
+    var model = PartModel(name: design.name, material: "", unit: design.unit, params: [], sketches: [], solids: [], frames: [], diagnostics: [])
+    if design.kind == "part":
+        model = bind_part(design, sets, false)
+        if model.solids.len() > 0: stands.push(Stand(id: "", solid: model.solids[0], pose: identity_pose()))
+    else:
+        val m = bind_assembly(design, folder_of(path), file_of(path), sets, [], false)
+        model = PartModel(name: m.name, material: "", unit: m.unit, params: m.params, sketches: [], solids: [], frames: [], diagnostics: m.diagnostics)
+        joints = m.joints
+        for o in m.occurrences: stands.push(Stand(id: o.id, solid: m.components[o.component].solid, pose: o.pose))
+    val wrong = first_error(model.diagnostics)
     if wrong != "": return Err(wrong)
+    val shapes = stands.map(\s: shape_key(s.solid))
     var digest = ""
+    for i in 0..stands.len(): digest = digest + "{stands[i].id}:{shapes[i]}:{pose_key(stands[i].pose)};"
     var parts: [Part3] = []
-    if m.solids.len() > 0:
-        digest = geometry_digest(m.solids[0]) + m.solids[0].feature + m.solids[0].holes.map(\h: h.name).join(",")
-        if val old = before:
-            if old.digest == digest:
-                parts = old.parts
-        if parts.len() == 0:
-            val mesh = solid_mesh(m.solids[0], 0.05)?
-            val points = mesh.points.map(\p: scene_point(p)).map(\p: vec3(p[0], p[1], p[2]))
-            for f in mesh.faces: parts.push(Part3(name: f.name, color: BODY, corners: f.corners.map(\c: points[c])))
-    Ok(Picture(revision: revision, design: design, model: m, edges: sketch_edges(design, m), drawing: make_drawing(m, View.Sketch("")).ok(), digest: digest, parts: parts))
+    if val old = before:
+        if old.digest == digest:
+            parts = old.parts
+    if parts.len() == 0: parts = placed_faces(stands, shapes)?
+    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts))
+
+fn shape_key(s: Solid) -> text:
+    val holes = s.holes.map(\h: h.name).join(",")
+    "{geometry_digest(s)},{s.feature},{holes}"
+
+fn pose_key(p: Pose) -> text: (p.x + p.y + p.z + p.at).map(\v: "{v}").join(",")
+
+# Parts of the same shape share one mesh.
+fn placed_faces(stands: [Stand], shapes: [text]) -> Result<[Part3], text>:
+    var out: [Part3] = []
+    var keys: [text] = []
+    var meshes: [Mesh] = []
+    for i in 0..stands.len():
+        var at = keys.index_of(shapes[i]) ?? -1
+        if at < 0:
+            at = keys.len()
+            keys.push(shapes[i])
+            meshes.push(solid_mesh(stands[i].solid, 0.05)?)
+        val pose = stands[i].pose
+        val points = meshes[at].points.map(\p: scene_point(move_point(pose, p))).map(\p: vec3(p[0], p[1], p[2]))
+        for f in meshes[at].faces: out.push(Part3(name: if stands[i].id == "": f.name else: "{stands[i].id}/{f.name}", color: BODY[i % BODY.len()], corners: f.corners.map(\c: points[c])))
+    Ok(out)
+
+# The step a face belongs to: bore.wall is made by bore, lever/arm.top is
+# there because of lever.
+fn step_of(name: text) -> text: name.split("/")[0].split(".")[0]
 
 class LinkedView:
     path: text
@@ -165,6 +208,8 @@ class LinkedView:
     trial: Picture?
     view: ViewState
     selected: text
+    # The face that distances are measured from, or "".
+    base: text
     # Why the text cannot be shown, "" when it can.
     problem: text
     status: text
@@ -179,10 +224,10 @@ class LinkedView:
         val got = file_read_regular_no_follow_bounded(path, LINKED_LIMIT)
         if got.is_err(): return Err("cannot read {path}, or it is larger than 1 MiB")
         val session = EditSession.open(got.unwrap())
-        val made = make_picture(session.source, session.revision(), [], None)
+        val made = make_picture(path, session.source, session.revision(), [], None)
         if made.is_err(): return Err("{path}: {made.unwrap_err()}")
         val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
-        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", problem: "", status: "click a face, an edge, a line or a value", typing: false, typed: "", hand: idle_hand(), w: w, h: h))
+        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", problem: "", status: "click a face, an edge, a line or a value", typing: false, typed: "", hand: idle_hand(), w: w, h: h))
 
     fn unsaved() -> bool: self.session.source != self.disk
     fn seen() -> Picture: self.trial ?? self.picture
@@ -191,7 +236,7 @@ class LinkedView:
 
     # Shows the text as it is now, or keeps the earlier picture and says so.
     me refresh(done: text) -> Result<text, text>:
-        match make_picture(self.session.source, self.session.revision(), [], Some(self.picture)):
+        match make_picture(self.path, self.session.source, self.session.revision(), [], Some(self.picture)):
             case Ok(p):
                 self.picture = p
                 self.problem = ""
@@ -204,7 +249,7 @@ class LinkedView:
     # One change of one value, taken only if the part still builds.
     me change(target: text, value: text) -> Result<text, text>:
         val next = edited_value(self.session.source, target, value)?
-        make_picture(next, "", [], Some(self.picture))?
+        make_picture(self.path, next, "", [], Some(self.picture))?
         self.session.commit(self.session.revision(), Ok(next))?
         self.refresh("{target} = {value}")
 
@@ -227,26 +272,69 @@ class LinkedView:
         val got = file_read_regular_no_follow_bounded(self.path, LINKED_LIMIT)
         if got.is_err(): return Err("cannot read {self.path}; this is the earlier text")
         val now = got.unwrap()
-        if now == self.disk: return Ok("")
+        if now == self.disk: return self.parts_changed()
         if self.unsaved(): return Err("the file changed outside, and here is an edit that is not saved; undo it to take the file")
         self.disk = now
         self.session.commit(self.session.revision(), Ok(now))?
         self.refresh("read again")
 
+    # The files of the parts of an assembly can change on their own.
+    me parts_changed() -> Result<text, text>:
+        if self.assembly_free(): return Ok("")
+        match make_picture(self.path, self.session.source, self.session.revision(), [], Some(self.picture)):
+            case Err(why):
+                self.problem = why
+                Err(why)
+            case Ok(p):
+                if p.digest == self.picture.digest and self.problem == "": return Ok("")
+                self.picture = p
+                self.problem = ""
+                Ok("a part was read again")
+
+    fn assembly_free() -> bool: self.picture.design.kind == "part"
+
     # ---- the link between the views ----
 
-    # The lines behind the selection, the step that made it first.
+    # The lines behind the selection, the step that made it first. A placed
+    # part has the line of the joint that holds it too.
     fn lines() -> [i64]:
         if self.selected == "": return []
-        var out = [line_of(self.picture.design, self.selected.split(".")[0])]
+        val step = step_of(self.selected)
+        var out = [line_of(self.picture.design, step)]
         for e in self.picture.edges:
             if e.name == self.selected and not out.contains(e.line): out.push(e.line)
+        for j in self.picture.joints:
+            if step_of(j.child) == step: out.push(line_of(self.picture.design, j.id))
         out
 
     me select(name: text):
         self.selected = name
         self.typing = false
         self.status = if name == "": "nothing there" else: "{name}, line {self.lines().map(\n: "{n}").join(" and ")}"
+        if self.base != "" and name != "": self.status = "{self.base} to {name}: {self.measured()}"
+
+    fn surface(name: text) -> Surface?:
+        val cut = name.split("/")
+        for s in self.picture.stands:
+            if (s.id == "" and cut.len() == 1) or (cut.len() == 2 and s.id == cut[0]): return solid_surface(s.solid, cut[cut.len() - 1], s.pose)
+        None
+
+    fn measured() -> text:
+        val a = self.surface(self.base)
+        val b = self.surface(self.selected)
+        if a.is_none() or b.is_none(): return "choose a face or an edge"
+        if self.base == self.selected: alone(a.unwrap(), self.picture.model.unit) else: between(a.unwrap(), b.unwrap(), self.picture.model.unit)
+
+    # Measures from the selected face to every one selected after it. With
+    # the same face, or none, it stops.
+    me measure() -> Result<text, text>:
+        if self.base != "" and (self.selected == self.base or self.selected == ""):
+            self.base = ""
+            return Ok("no more measuring")
+        val s = self.surface(self.selected)
+        if s.is_none(): return Err("select a face or an edge to measure from")
+        self.base = self.selected
+        Ok("from {self.base} ({alone(s.unwrap(), self.picture.model.unit)}): click another face, M ends")
 
     # The step that this line belongs to. A hole is shown by its wall.
     me select_line(n: i64):
@@ -273,7 +361,7 @@ class LinkedView:
             val now = p.value.num / p.value.den
             for delta in [1000000, -1000000]:
                 val m = bind_part(self.picture.design, [exact_override(p.id, now + delta)], false)
-                if first_error(m) != "": continue
+                if first_error(m.diagnostics) != "": continue
                 val moved = find_edge(sketch_edges(self.picture.design, m), e.name)
                 if moved.is_none(): continue
                 val there = edge_measure(moved.unwrap()) ?? start.unwrap()
@@ -284,19 +372,46 @@ class LinkedView:
         if found.len() > 1: return Err("{found.map(\h: h.param).join(" and ")} move this edge; choose one in the list")
         Ok(found[0])
 
+    # What the list of values shows: parameters, then joints that turn.
+    fn value_ids() -> [text]:
+        var out: [text] = self.picture.model.params.map(\p: p.id)
+        for j in self.picture.joints:
+            if j.kind == "revolute": out.push(j.id)
+        out
+
+    fn value_lines() -> [text]:
+        val now = self.seen()
+        val unit = now.model.unit
+        var out: [text] = []
+        for p in now.model.params:
+            var line = "{p.id} = {quantity_text(p.value, unit)}"
+            if p.low.is_some() and p.high.is_some():
+                line = line + "  [{quantity_text(p.low.unwrap(), unit)} to {quantity_text(p.high.unwrap(), unit)}]"
+            out.push(line)
+        for j in now.joints:
+            if j.kind != "revolute": continue
+            var line = "{j.id} = {format_decimal(j.angle.udeg, MICRODEG, 6)} deg"
+            if j.has_limit:
+                line = line + "  [{format_decimal(j.low.udeg, MICRODEG, 6)} to {format_decimal(j.high.udeg, MICRODEG, 6)}]"
+            out.push(line)
+        out
+
     # ---- panels ----
 
     fn dots() -> i64: if self.w >= 1100: 2 else: 1
     fn row() -> i64: 9 * self.dots() + 2
     fn bar() -> Area: Area(x: 0, y: self.h - 2 * self.row() - 8, w: self.w, h: 2 * self.row() + 8)
     fn values() -> Area:
-        val tall = (self.picture.model.params.len() + 1) * self.row() + 8
+        val tall = (self.value_ids().len() + 1) * self.row() + 8
         val most = self.bar().y / 2
         val h = if tall > most: most else: tall
         Area(x: 0, y: self.bar().y - h, w: self.w * 36 / 100, h: h)
     fn source() -> Area: Area(x: 0, y: 0, w: self.w * 36 / 100, h: self.values().y - 2)
-    fn sketch() -> Area: Area(x: self.w * 36 / 100 + 2, y: 0, w: self.w * 32 / 100 - 2, h: self.bar().y - 2)
-    fn body() -> Area: Area(x: self.w * 68 / 100 + 2, y: 0, w: self.w - self.w * 68 / 100 - 2, h: self.bar().y - 2)
+    # An assembly has no sketch and leaves that room to its bodies.
+    fn sketch() -> Area: Area(x: self.w * 36 / 100 + 2, y: 0, w: if self.assembly_free(): self.w * 32 / 100 - 2 else: 0, h: self.bar().y - 2)
+    fn body() -> Area:
+        val left = if self.assembly_free(): self.w * 68 / 100 + 2 else: self.w * 36 / 100 + 2
+        Area(x: left, y: 0, w: self.w - left, h: self.bar().y - 2)
 
     # The text cut into rows that fit; `line` counts from one.
     fn rows() -> [Row]:
@@ -394,7 +509,7 @@ class LinkedView:
                 case Ok(h):
                     self.hand = h
         self.hand.wanted = self.value_at(x, y)
-        val p = make_picture(self.session.source, self.picture.revision, [exact_override(self.hand.param, self.hand.wanted)], Some(self.seen()))
+        val p = make_picture(self.path, self.session.source, self.picture.revision, [exact_override(self.hand.param, self.hand.wanted)], Some(self.seen()))
         if p.is_err():
             # Released here, the value stays as it was.
             self.trial = None
@@ -449,7 +564,8 @@ class LinkedView:
             if at < shown.len(): self.select_line(shown[at].line)
         elif h.area == "values":
             val at = (y - self.values().y - 4) / self.row() - 1
-            if at >= 0 and at < self.picture.model.params.len(): self.select(self.picture.model.params[at].id)
+            val ids = self.value_ids()
+            if at >= 0 and at < ids.len(): self.select(ids[at])
 
     fn face_at(x: i64, y: i64) -> text:
         val cam = self.camera()
@@ -473,15 +589,16 @@ class LinkedView:
     # ---- the keyboard ----
 
     # What Enter changes: a parameter, the diameter of a hole or the height
-    # of the body. "key=value" names another value of the same step.
+    # of the body, the angle of a joint. "key=value" names another value of the same step.
     fn typed_target() -> (text, text):
-        val step = self.selected.split(".")[0]
+        val step = step_of(self.selected)
         val at = self.typed.index_of("=") ?? -1
         if at > 0: return ("{step}.{part(self.typed, 0, at).trim()}", part(self.typed, at + 1, self.typed.len()).trim())
         for s in self.picture.design.steps:
             if s.id != step: continue
             if s.op == "hole": return ("{step}.d", self.typed.trim())
             if s.op == "extrude": return ("{step}.height", self.typed.trim())
+            if s.op == "revolute": return ("{step}.at", self.typed.trim())
         (step, self.typed.trim())
 
     me enter(content: text):
@@ -518,6 +635,7 @@ class LinkedView:
                 self.typed = ""
             return true
         if code == 82: self.told(self.reload())
+        elif code == 77: self.told(self.measure())
         else: self.told(self.look(view_key_action(code)))
         true
 
@@ -573,18 +691,13 @@ class LinkedView:
         c.clip_to(a)
         c.fill(Area(x: a.x, y: a.y, w: a.w, h: 1), FAINT)
         c.write(4, a.y + 4, "values", FAINT, self.dots())
-        val params = self.seen().model.params
-        for i in 0..params.len():
-            val p = params[i]
-            val y = a.y + 4 + (i + 1) * self.row()
-            val unit = self.picture.model.unit
-            var line = "{p.id} = {quantity_text(p.value, unit)}"
-            if p.low.is_some() and p.high.is_some():
-                line = line + "  [{quantity_text(p.low.unwrap(), unit)} to {quantity_text(p.high.unwrap(), unit)}]"
-            c.write(4 + 6 * self.dots(), y, line, if self.selected == p.id: MARK else: INK, self.dots())
+        val ids = self.value_ids()
+        val lines = self.value_lines()
+        for i in 0..lines.len(): c.write(4 + 6 * self.dots(), a.y + 4 + (i + 1) * self.row(), lines[i], if self.selected == ids[i]: MARK else: INK, self.dots())
 
     me draw_sketch(c: Canvas):
         val a = self.sketch()
+        if a.w <= 0: return
         c.clip_to(a)
         c.fill(a, PANEL)
         val place = self.fit()
@@ -660,7 +773,7 @@ pub fn whole_numbers(raw: text, count: i64) -> Result<[i64], text>:
     Ok(out)
 
 # click:x,y  drag:x,y,x,y  in window points; select:name,
-# line:n, set:name=value, undo, redo, save, reload, or a word of the viewer.
+# line:n, set:name=value, undo, redo, save, reload, measure, or a word of the viewer.
 pub fn linked_step(v: LinkedView, word: text) -> Result<text, text>:
     val at = word.index_of(":") ?? -1
     val name = if at < 0: word else: part(word, 0, at)
@@ -691,4 +804,5 @@ pub fn linked_step(v: LinkedView, word: text) -> Result<text, text>:
         case "redo": v.redo()
         case "save": v.save()
         case "reload": v.reload()
+        case "measure": v.measure()
         case _: v.look(word)

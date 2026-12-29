@@ -1,0 +1,69 @@
+# Distances and angles between two faces, from the exact shape of the faces
+# and not from their triangles.
+
+use std.common.math.special.{sqrt_f64, atan2_f64}
+use engineering.core.units.{LengthUnit, length_mm, unit_nm, unit_name, format_decimal}
+use engineering.core.geom.{round_nm}
+use engineering.drafting.hatch.{HatchLoop}
+use engineering.partdown.model.{Solid, world_mm, world_direction, cross}
+use engineering.partdown.assembly.{Pose, move_point, turn_vector}
+
+# A plane with a point and its normal, or a round face with a point on its
+# axis, the direction of the axis and a radius. Millimetres.
+struct Surface:
+    round: bool
+    point: [f64]
+    way: [f64]
+    radius: f64
+
+# `face` is named as in the mesh: blank.top, blank.side2, bore.wall.
+pub fn solid_surface(s: Solid, face: text, pose: Pose) -> Surface?:
+    val own = local_surface(s, face)
+    if own.is_none(): return None
+    val f = own.unwrap()
+    Some(Surface(round: f.round, point: move_point(pose, f.point), way: turn_vector(pose, f.way), radius: f.radius))
+
+fn local_surface(s: Solid, face: text) -> Surface?:
+    val up = world_direction(s.basis, 0.0, 0.0, 1.0)
+    val height = length_mm(s.height)
+    if face == "{s.feature}.top" or face == "{s.feature}.end": return Some(Surface(round: false, point: world_mm(s.basis, 0.0, 0.0, height), way: up, radius: 0.0))
+    if face == "{s.feature}.bottom" or face == "{s.feature}.start": return Some(Surface(round: false, point: world_mm(s.basis, 0.0, 0.0, 0.0), way: up, radius: 0.0))
+    for h in s.holes:
+        if face == "{h.name}.wall": return Some(Surface(round: true, point: world_mm(s.basis, length_mm(h.center.x), length_mm(h.center.y), 0.0), way: up, radius: length_mm(h.diameter) / 2.0))
+    match s.outline.edge:
+        case HatchLoop.Disc(c, r):
+            if face == "{s.feature}.side": return Some(Surface(round: true, point: world_mm(s.basis, length_mm(c.x), length_mm(c.y), 0.0), way: up, radius: length_mm(r)))
+        case HatchLoop.Ring(points):
+            for k in 0..points.len():
+                if face != "{s.feature}.side{k}": continue
+                val a = points[k]
+                val b = points[(k + 1) % points.len()]
+                val du = length_mm(b.x) - length_mm(a.x)
+                val dv = length_mm(b.y) - length_mm(a.y)
+                val size = sqrt_f64(du * du + dv * dv)
+                return Some(Surface(round: false, point: world_mm(s.basis, length_mm(a.x), length_mm(a.y), 0.0), way: world_direction(s.basis, dv / size, (0.0 - du) / size, 0.0), radius: 0.0))
+    None
+
+fn along(a: [f64], b: [f64]) -> f64: a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+fn size_of(a: [f64]) -> f64: sqrt_f64(along(a, a))
+fn magnitude(v: f64) -> f64: if v < 0.0: 0.0 - v else: v
+fn shown(mm: f64, unit: LengthUnit) -> text: "{format_decimal(round_nm(mm * 1000000.0), unit_nm(unit), 6)} {unit_name(unit)}"
+
+# Parallel within a hundred-millionth: poses are rounded numbers.
+val STRAIGHT = 0.00000001
+
+pub fn between(a: Surface, b: Surface, unit: LengthUnit) -> text:
+    val gap = [b.point[0] - a.point[0], b.point[1] - a.point[1], b.point[2] - a.point[2]]
+    val sine = size_of(cross(a.way, b.way))
+    if a.round != b.round:
+        # An axis that lies along a plane has one distance from it.
+        val normal = if a.round: b.way else: a.way
+        if magnitude(along(a.way, b.way)) < STRAIGHT: return "axis to plane {shown(magnitude(along(gap, normal)), unit)}"
+        return if sine < STRAIGHT: "the axis stands square on the plane" else: "the axis is at an angle to the plane"
+    if sine < STRAIGHT:
+        if a.round: return "axis to axis {shown(size_of(cross(gap, a.way)), unit)}"
+        return "plane to plane {shown(magnitude(along(gap, a.way)), unit)}"
+    val turn = atan2_f64(sine, magnitude(along(a.way, b.way))) * 57.29577951308232
+    (if a.round: "axes" else: "planes") + " at {format_decimal(round_nm(turn * 1000000.0), 1000000, 6)} degrees"
+
+pub fn alone(a: Surface, unit: LengthUnit) -> text: if a.round: "diameter {shown(a.radius * 2.0, unit)}" else: "a plane"

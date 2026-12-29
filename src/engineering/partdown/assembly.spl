@@ -9,6 +9,7 @@
 use std.common.math.special.{sin_f64, cos_f64}
 use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
 use std.common.text_bytes.{bytes_to_text}
+use engineering.core.slices.{part}
 use engineering.core.units.{LengthUnit, ExactAngle}
 use engineering.core.geom.{radians, normalize_angle}
 use engineering.partdown.quantity.{Quantity, as_angle}
@@ -95,6 +96,15 @@ fn turn_about_z(angle: ExactAngle) -> Pose:
 
 # X agrees, Y and Z are turned round.
 fn facing() -> Pose: Pose(x: [1.0, 0.0, 0.0], y: [0.0, -1.0, 0.0], z: [0.0, 0.0, -1.0], at: [0.0, 0.0, 0.0])
+
+# The parts of a path.
+pub fn folder_of(path: text) -> text:
+    val at = path.replace("\\", "/").last_index_of("/") ?? -1
+    if at < 0: "." elif at == 0: "/" else: part(path, 0, at)
+
+pub fn file_of(path: text) -> text:
+    val at = path.replace("\\", "/").last_index_of("/") ?? -1
+    part(path, at + 1, path.len())
 
 # Either format, told apart by content.
 pub fn read_design(source: text) -> Result<Design, Diagnostic>:
