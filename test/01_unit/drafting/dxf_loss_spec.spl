@@ -13,7 +13,7 @@ fn written() -> text:
         if done.is_err(): print "{line}: {done.unwrap_err()}"
     write_dxf(s.doc).unwrap()
 
-val SOURCE = written()
+val SOURCE: text = written()
 
 fn losses(source: text) -> text: losses_text(read_dxf(source, None).unwrap().losses)
 
