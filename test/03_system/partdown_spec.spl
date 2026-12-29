@@ -100,3 +100,37 @@ describe "partdown on the command line":
         expect(got.output).to_contain("joint pivot: revolute base.mount to lever.pivot at 90 in 0..90 deg")
         expect(run_partdown(["inspect", LINKAGE, "--pose", "pivot=91"]).code).to_equal(1)
         expect(run_partdown(["inspect", LINKAGE, "--pose", "anchor=1"]).code).to_equal(1)
+
+    it "formats large volumes without overflowing":
+        val f = fresh(["huge.partdown.sdn"])
+        val doc = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Huge\"\n  steps:\n    - id: s\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: r\n            rect: \{width: 300000, height: 300000, center: [0, 0]\}\n    - id: b\n      extrude: \{profile: \"s\", height: 300000\}\n"
+        file_write(f[0], doc)
+        val got = run_partdown(["check", f[0]])
+        expect(got.code).to_equal(0)
+        val vol = got.output.split("volume_mm3: ")[1].split("\n")[0]
+        assert_true(vol == "2.7e+16" or vol.starts_with("27000000000000000"))
+
+    it "guards convert against nested assemblies, colliding names and missing subfolders":
+        val src = "{OUT}/conv_src"
+        dir_create_all("{src}/parts")
+        file_write("{src}/parts/gauge.partdown.sdn", file_read_text(PLATE))
+        file_write("{src}/foo.part", file_read_text("test/fixtures/partdown/gauge.part"))
+        file_write("{src}/foo.partdown.sdn", file_read_text(PLATE))
+        file_write("{src}/sub.partdown.sdn", "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\nassembly:\n  name: \"Sub\"\n  steps:\n    - id: g\n      use: \{part: \"foo.partdown.sdn\"\}\n")
+        file_write("{src}/nested.partdown.sdn", "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\nassembly:\n  name: \"Top\"\n  steps:\n    - id: s\n      use: \{part: \"sub.partdown.sdn\"\}\n")
+        file_write("{src}/dup.partdown.sdn", "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\nassembly:\n  name: \"Dup\"\n  steps:\n    - id: a\n      use: \{part: \"foo.part\"\}\n    - id: b\n      use: \{part: \"foo.partdown.sdn\"\}\n")
+        file_write("{src}/subpath.partdown.sdn", "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\nassembly:\n  name: \"Subpath\"\n  steps:\n    - id: g\n      use: \{part: \"parts/gauge.partdown.sdn\"\}\n")
+        val f = fresh(["conv_out/nested.asm", "conv_out/dup.asm", "conv_out/dup.partdown.sdn", "conv_sub/top.asm", "conv_sub/parts/gauge.part"])
+        val nested = run_partdown(["convert", "{src}/nested.partdown.sdn", "--out", f[0]])
+        expect(nested.code).to_equal(1)
+        expect(nested.output).to_contain("nested assemblies are not supported")
+        expect(file_exists(f[0])).to_equal(false)
+        val dup_asm = run_partdown(["convert", "{src}/dup.partdown.sdn", "--out", f[1]])
+        expect(dup_asm.code).to_equal(1)
+        expect(dup_asm.output).to_contain("written from both")
+        val dup_sdn = run_partdown(["convert", "{src}/dup.partdown.sdn", "--out", f[2]])
+        expect(dup_sdn.code).to_equal(1)
+        expect(dup_sdn.output).to_contain("written from both")
+        val subpath = run_partdown(["convert", "{src}/subpath.partdown.sdn", "--out", f[3]])
+        expect(subpath.code).to_equal(0)
+        expect(file_exists(f[4])).to_equal(true)

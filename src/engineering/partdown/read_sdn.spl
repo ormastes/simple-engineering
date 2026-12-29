@@ -64,6 +64,7 @@ fn argument(op: text, key: text, v: SdnValue, line: i64) -> Result<[Arg], text>:
         if ends.len() != 2: return Err("{key} needs two ends")
         return Ok([expr_arg("low", [ends[0]]), expr_arg("high", [ends[1]])])
     if key == "set" and op == "use":
+        if not v.is_dict(): return Err("set needs named arguments, got {v.type_name()}")
         var sets: [Arg] = []
         for name in keys_of(v): sets.push(expr_arg("set.{name}", [expression_of(v.get(name).unwrap(), line)?]))
         return Ok(sets)

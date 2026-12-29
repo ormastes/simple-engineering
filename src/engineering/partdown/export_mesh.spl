@@ -29,7 +29,10 @@ pub fn single_mesh(name: text, mesh: Mesh) -> MeshSet:
     MeshSet(name: name, names: [name], meshes: [mesh], placed: [Placed3(id: "", mesh: 0, pose: identity_pose())])
 
 # Millimetres to a millionth.
-fn number(v: f64) -> text: format_decimal(round_nm(v * 1000000.0), 1000000, 6)
+fn number(v: f64) -> text:
+    if v >= -9000000000000.0 and v <= 9000000000000.0:
+        return format_decimal(round_nm(v * 1000000.0), 1000000, 6)
+    "{v}"
 
 fn ratio(v: f64) -> text: format_decimal(round_nm(v * 1000000000000.0), 1000000000000, 12)
 
@@ -123,9 +126,10 @@ pub fn write_glb(set: MeshSet) -> [u8]:
     for item in set.placed:
         children.push("{nodes.len() + 1}")
         val p = item.pose
-        val m = [p.x[0], p.x[1], p.x[2], 0.0, p.y[0], p.y[1], p.y[2], 0.0, p.z[0], p.z[1], p.z[2], 0.0, p.at[0], p.at[1], p.at[2], 1.0]
+        val turn = [p.x[0], p.x[1], p.x[2], 0.0, p.y[0], p.y[1], p.y[2], 0.0, p.z[0], p.z[1], p.z[2], 0.0]
+        val matrix = "[" + turn.map(\v: ratio(v)).join(",") + "," + number(p.at[0]) + "," + number(p.at[1]) + "," + number(p.at[2]) + ",1]"
         val label = if item.id == "": set.name else: item.id
-        nodes.push("\{\"name\":\"{json_escape_string(label)}\",\"mesh\":{item.mesh},\"matrix\":{json_numbers(m)}\}")
+        nodes.push("\{\"name\":\"{json_escape_string(label)}\",\"mesh\":{item.mesh},\"matrix\":{matrix}\}")
     val root = "\{\"name\":\"{json_escape_string(set.name)}\",\"children\":[" + children.join(",") + "],\"matrix\":[0.001,0,0,0,0,0,-0.001,0,0,0.001,0,0,0,0,0,1]\}"
     val material = "\{\"name\":\"plain\",\"pbrMetallicRoughness\":\{\"baseColorFactor\":[0.7,0.72,0.75,1],\"metallicFactor\":0,\"roughnessFactor\":0.8\}\}"
     val json = "\{\"asset\":\{\"version\":\"2.0\",\"generator\":\"simple-engineering partdown\"\},\"scene\":0,\"scenes\":[\{\"nodes\":[0]\}],\"nodes\":[" + ([root] + nodes).join(",") + "],\"meshes\":[" + meshes.join(",") + "],\"materials\":[" + material + "],\"accessors\":[" + accessors.join(",") + "],\"bufferViews\":[" + views.join(",") + "],\"buffers\":[\{\"byteLength\":{body.data.len()}\}]\}"
@@ -143,7 +147,7 @@ pub fn write_glb(set: MeshSet) -> [u8]:
     out.data + body.data
 
 fn json_numbers(values: [f64]) -> text:
-    val joined = values.map(\v: ratio(v)).join(",")
+    val joined = values.map(\v: number(v)).join(",")
     "[{joined}]"
 
 val COLORS = ["8FA9C4", "C9A36A", "8DB58A", "B58AA5", "A9A9B5", "C48F8F"]

@@ -55,6 +55,9 @@ describe "a plate with a lever":
         expect(grip(posed(wide, "0"))).to_equal("60 -7 5")
         expect(problem(source_text().replace("part: \"base.partdown.sdn\"", "part: \"base.partdown.sdn\", set: \{width: 90\}"))).to_equal("PD-RANGE")
         expect(problem(source_text().replace("part: \"base.partdown.sdn\"", "part: \"base.partdown.sdn\", set: \{height: 9\}"))).to_equal("PD-OVERRIDE")
+        expect(problem(source_text().replace("part: \"base.partdown.sdn\"", "part: \"base.partdown.sdn\", set: 42"))).to_equal("PD-ARGUMENT")
+        expect(problem(source_text().replace("part: \"base.partdown.sdn\"", "part: \"base.partdown.sdn\", set: \"x\""))).to_equal("PD-ARGUMENT")
+        expect(problem(source_text().replace("part: \"base.partdown.sdn\"", "part: \"base.partdown.sdn\", set: [1]"))).to_equal("PD-ARGUMENT")
 
     it "shares the body of equal parts":
         val spare = "    - id: spare\n      use: \{part: \"lever.partdown.sdn\"\}\n" + joint("hold", "fixed: \{parent: \"lever.pivot\", child: \"spare.pivot\", same_way: true\}")

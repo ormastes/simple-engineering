@@ -4,11 +4,12 @@
 # @cover src/engineering/partdown/export_mesh.spl 0%
 # @cover src/engineering/partdown/drawing.spl 0%
 use std.spec
+use std.common.text_bytes.{bytes_to_text}
 use std.nogc_sync_mut.io.file_ops.{file_read_text}
-use engineering.partdown.assembly.{read_design}
+use engineering.partdown.assembly.{Pose, read_design}
 use engineering.partdown.model.{PartModel, Solid, bind_part, finished_solid, solid_volume, solid_box}
 use engineering.partdown.mesh.{Mesh, solid_mesh, mesh_volume, triangle_count}
-use engineering.partdown.export_mesh.{single_mesh, write_stl, write_scene}
+use engineering.partdown.export_mesh.{MeshSet, Placed3, single_mesh, write_stl, write_glb, write_scene}
 use engineering.partdown.step_file.{part_step}
 use engineering.partdown.drawing.{View, make_drawing, drawing_svg, drawing_dxf}
 use engineering.partdown.commands.{run_partdown}
@@ -99,6 +100,19 @@ describe "written bodies":
         expect(scene).to_contain("target: [0, 2.5, 0]")
         # the corner (32, -18, 5) of the part
         expect(scene).to_contain("[32, 5, 18]")
+
+    it "formats large coordinates in GLB without overflowing":
+        val doc = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Huge\"\n  steps:\n    - id: s\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: r\n            rect: \{width: 30000000, height: 1000, center: [0, 0]\}\n    - id: b\n      extrude: \{profile: \"s\", height: 1000\}\n"
+        val m = solid_mesh(finished_solid(bind_part(read_design(doc).unwrap(), [], false)).unwrap(), 0.05).unwrap()
+        val pose = Pose(x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0], at: [15000000.0, 0.0, 0.0])
+        val glb = write_glb(MeshSet(name: "Huge", names: ["Huge"], meshes: [m], placed: [Placed3(id: "h", mesh: 0, pose: pose)]))
+        val json_len = (glb[12] as i64) + (glb[13] as i64) * 256 + (glb[14] as i64) * 65536 + (glb[15] as i64) * 16777216
+        var json_bytes: [u8] = []
+        for i in 20..(20 + json_len): json_bytes.push(glb[i])
+        val json = bytes_to_text(json_bytes)
+        expect(json).to_contain("\"min\":[-15000000,-500,0]")
+        expect(json).to_contain("\"max\":[15000000,500,1000]")
+        expect(json).to_contain(",15000000,0,0,1]")
 
 describe "drawings of a body":
     it "show the sketch with true circles":
