@@ -154,7 +154,11 @@ fn record_shape(r: Record) -> Result<Shape, text>:
     if r.kind == "dimension": return Ok(Shape.Dimension(point_of(r, "a")?, point_of(r, "b")?, point_of(r, "at")?, field_or(r, "vertical", "no") == "yes"))
     if r.kind == "insert": return Ok(Shape.Insert(field_or(r, "name", ""), point_of(r, "at")?, field_angle(r, "rotation")?, attributes_from_text(field_or(r, "attributes", ""))?))
     if r.kind == "attribute-slot": return Ok(Shape.AttributeSlot(field_or(r, "tag", ""), point_of(r, "at")?, field_length(r, "height")?, field_or(r, "fallback", "")))
-    if r.kind == "hatch": return Ok(Shape.Hatch(HatchFill(loops: loops_from_text(field_or(r, "loops", ""))?, angle: field_angle(r, "angle")?, spacing: field_length(r, "spacing")?, origin: point_of(r, "origin")?)))
+    if r.kind == "hatch":
+        val fill = HatchFill(loops: loops_from_text(field_or(r, "loops", ""))?, angle: field_angle(r, "angle")?, spacing: field_length(r, "spacing")?, origin: point_of(r, "origin")?)
+        val problem = hatch_error(fill)
+        if val why = problem: return Err("record {r.id.n}: {why}")
+        return Ok(Shape.Hatch(fill))
     Err("record {r.id.n} is a {r.kind}, not a drawing entity")
 
 pub fn record_entity(r: Record) -> Result<Entity, text>:

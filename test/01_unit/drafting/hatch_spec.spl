@@ -2,8 +2,9 @@ use std.spec
 use engineering.core.units.{LengthUnit, ExactLength, ExactAngle}
 use engineering.core.geom.{Point2, point_nm}
 use engineering.core.session.{Session}
-use engineering.core.model.{records_of, record_text, field_or, document_digest}
+use engineering.core.model.{records_of, record_text, with_field, field_or, document_digest}
 use engineering.app.replay.{run_command}
+use engineering.drafting.entities.{record_entity}
 use engineering.drafting.hatch.{HatchLoop, HatchFill, Segment, hatch_lines, hatch_error}
 use engineering.drafting.dxf_write.{write_dxf}
 use engineering.drafting.dxf_read.{read_dxf, losses_text}
@@ -106,6 +107,14 @@ describe "hatch in a drawing":
         val t = Session.start("x", LengthUnit.Millimetre)
         run_command(t, "open build/hatch.sdn")
         expect(document_digest(t.doc)).to_equal(before)
+
+    it "refuses a stored hatch that the hatch command would refuse":
+        val s = plate()
+        run_command(s, "hatch boundary=2 angle=0 spacing=1")
+        val stored = records_of(s.doc, "hatch")[0]
+        assert_true(record_entity(stored).is_ok())
+        expect(record_entity(with_field(stored, "spacing", "0")).unwrap_err()).to_contain("positive spacing")
+        expect(record_entity(with_field(stored, "spacing", "1")).unwrap_err()).to_contain("more than 10000 lines")
 
     it "refuses a boundary that is open, missing or crossing":
         val s = plate()

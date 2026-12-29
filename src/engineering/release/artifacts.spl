@@ -10,7 +10,7 @@ use engineering.core.geom.{Point2}
 use engineering.core.model.{Document, FeatureId, Record, ChangeSet, Field, field, length_field, field_or, field_length, find_named, records_of, records_digest, with_field}
 use engineering.core.session.{Session}
 use engineering.app.args.{Args, word, option, need, need_point, only_options}
-use engineering.drafting.entities.{Entity, Layer, entity_record, layer_record, ENTITY_KINDS}
+use engineering.drafting.entities.{Entity, Layer, entity_record, record_entity, layer_record, ENTITY_KINDS}
 use engineering.drafting.render.{dimension_text_height}
 use engineering.mech.part.{evaluate_part, evaluate_length, plate_digest}
 use engineering.mech.assembly.{bill_of_materials}
@@ -98,7 +98,10 @@ fn regenerate_drawing(doc: Document, artifact: Record, first_id: i64) -> Result<
         var id = FeatureId(n: next_id)
         if i < old.len(): id = old[i]
         else: next_id = next_id + 1
-        puts.push(entity_record(Entity(id: id, layer: e.layer, block: "", origin: origin, shape: e.shape)))
+        val made = entity_record(Entity(id: id, layer: e.layer, block: "", origin: origin, shape: e.shape))
+        # what cannot be read back must not be stored
+        record_entity(made)?
+        puts.push(made)
     var removes: [FeatureId] = []
     for i in entities.len()..old.len(): removes.push(old[i])
     puts.push(with_field(artifact, "source", present_source(doc, artifact)?))
