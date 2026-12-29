@@ -2,23 +2,86 @@
 
 CAD/CAE, electronic design, factory and simulation applications for the [Simple](https://github.com/ormastes/simple) language.
 
-**Status: planned.** This repository holds no application code yet and nothing here can be installed.
+**Status: early source, headless only.** Commands in a script create drawings, plate parts, assemblies, simulated machining and a hashed release bundle. There is no graphical editor and no installable package. No output can run a machine.
 
-## Scope
+**Evidence level: unit and script tests only.** CI builds the program and every spec natively with the released Simple compiler on Linux x86-64 and runs them. During development the specs also run on the bootstrap seed on Windows x86-64. There is no installed package, and nothing has been measured for speed or checked on a real machine.
 
-- CAD documents, assemblies, drawings and bills of material
-- PCB and educational RTL design workflows
-- Structural, thermal, fluid and acoustic solver workflows
-- Factory layout, capacity replay and digital twins
-- Vehicle service and weather replay profiles
+## What works
+
+| Area | What it does | Limits |
+|---|---|---|
+| Document | Exact lengths in whole nanometres, stable IDs, revisioned commands, undo and redo, versioned and hash-sealed native file | |
+| Drafting | Lines, polylines, circles, arcs, texts, linear dimensions, layers, static blocks with attributes, one layout, PDF plot | Texts in PDF are ASCII |
+| DXF | Writes and reads AC1015 ASCII for the entities above; reports what an import loses and will not overwrite the source of an import with reported losses | Other entities are not kept; the placement of attribute and dimension text, layer lineweight and block header data are dropped without a report |
+| Sketch | Distance, horizontal, vertical and coincident constraints; degrees of freedom and conflicts | |
+| Part | One plate with through holes and rounded pockets, driven by parameters; volume, mass and box | Closed-form plate model, not a solid model |
+| Assembly | Planar and concentric mates between plates, BOM | |
+| Part drawings | Top, front and right view that follow the part | Rectangular plates; no sections |
+| CAM | Facing, pocket, profile and drilling on one virtual three-axis mill; height-map replay; refuses tool or holder collision, travel violation, stale geometry and unsupported commands | Simulation only; see below |
+| Release | Dependency graph, manifest with SHA-256 hashes, review bound to those hashes, offline bundle; a part change makes only its own artifacts stale and blocks the release | The review names a person but does not authenticate them |
+| Surfaces | Non-rational B-spline curve and surface evaluation; position, normal and curvature gap at a seam | Sampled maxima, no trimming or editing |
+
+`capabilities` prints the same list from the program.
+
+### CAM limits
+
+- The program text starts with `SIMULATION ONLY - NOT A MACHINE PROGRAM`, uses words no controller knows and is written only to `*.simulation.txt`. There is no G-code writer.
+- Moves are level or vertical. A pocket needs a tool of exactly twice its corner radius; a profile needs a rectangular outline; a drill needs the diameter of its hole.
+- The replay judges cells by their centre. Cells on a feature boundary are counted but not judged, so a gouge, leftover or stock contact smaller than a cell can go unseen. Fixture contact is computed exactly from boxes. Tool changes, spindle, feeds and forces are not modelled.
+- A cut below the bottom of the stock is refused only where it meets a fixture or the travel limit. A bundle check proves that the files agree with each other, not who made them.
+
+## What is unavailable
+
+| Capability | Reason |
+|---|---|
+| B-rep solids, booleans, fillets, chamfers | Needs a geometry provider; none is connected |
+| STEP import and export | Needs a geometry provider |
+| DWG | Needs a licensed DWG library; use DXF |
+| Graphical editor, snaps, grips, hatches | Not built |
+| Machine programs | Deliberately absent |
+| PCB, RTL, CAE solvers, factory and vehicle workflows | Planned, no code here |
+
+The commands for the missing solid operations exist only to refuse with that reason.
+
+## Run it
+
+`use std.X` resolves only under a `src/lib` next to the source, so link the library of an [ormastes/simple](https://github.com/ormastes/simple) checkout first. Never commit `src/lib`; CI refuses it. It is not in `.gitignore` because the released compiler skips ignored files and would then find no `std` module.
+
+```sh
+ln -s /path/to/simple/src/lib src/lib        # Windows: cmd /c mklink /J src\lib C:\path\to\simple\src\lib
+export SIMPLE_HOME=/path/to/simple           # lets `simple test` find its runner
+
+simple run src/main.spl capabilities
+simple run src/main.spl replay test/fixtures/fixture_plate.cmds test/fixtures/release.cmds
+simple test test/01_unit/cam/cam_spec.spl    # one spec file at a time
+```
+
+Several scripts run as one session. A line starting with `refuse` must fail. The examples write to `build/`; a script may name any path, so run only scripts you trust. On Windows remove the link with `rmdir src\lib`, never with a recursive delete, which would empty the SDK.
+
+Interpreted, several specs need more than 16 GB with the released compiler. It builds them natively after a small conversion that keeps every assertion:
+
+```sh
+sh scripts/native_specs.shs native_specs $(find test -name '*_spec.spl')
+simple compile src/native_specs/main.spl --format=native -o build/specs && ./build/specs
+rm -r src/native_specs
+```
+
+## Layout
+
+| Path | Holds |
+|---|---|
+| `src/main.spl` | The one CLI entry |
+| `src/engineering/core` | Units, document model, session, storage; shared by all workspaces |
+| `src/engineering/app` | Command parsing, replay, capability list |
+| `src/engineering/drafting`, `mech`, `surface`, `cam` | The workspaces |
+| `src/engineering/release` | Derived artifacts, review and bundle |
+| `test/fixtures` | Original scripts written for this repository |
+
+## Boundaries
 
 Shared interfaces (`GeometryPortV1`, `SimulationPortV1`, `DevicePortV1`, `WorkflowPortV1`) belong to the SDK in [ormastes/simple](https://github.com/ormastes/simple). Orders, stock and accounting belong to [simple-erp](https://github.com/ormastes/simple-erp). RTL and FPGA work belongs to [simple-riscv](https://github.com/ormastes/simple-riscv).
 
-## Plan
-
-The first stage is E0: inventory, fixtures and API. See the [engineering, factory and physical emulation plan](https://github.com/ormastes/simply/blob/main/doc/plan/engineering_factory_and_physical_emulation_plan.md).
-
-A `package.sdn` and CI are added with the first application code.
+Later stages are in the [engineering, factory and physical emulation plan](https://github.com/ormastes/simply/blob/main/doc/plan/engineering_factory_and_physical_emulation_plan.md).
 
 ## License
 

@@ -1,0 +1,120 @@
+# One open document: revisioned transactions, undo/redo, save and reopen.
+
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
+use engineering.core.units.{LengthUnit}
+use engineering.core.model.{Document, Record, FeatureId, Revision, ChangeSet, new_document, find_record}
+use engineering.core.storage.{encode_document, decode_document, stage_file, publish_staged, read_text}
+
+val HISTORY_LIMIT = 100
+val CHANGE_LIMIT = 10000
+
+struct Applied:
+    doc: Document
+    inverse: ChangeSet
+
+# Applies a change set and returns the document with the exact inverse.
+# Records stay ordered by ID, so undoing a removal restores its position.
+fn apply_changes(doc: Document, changes: ChangeSet) -> Result<Applied, text>:
+    if changes.puts.len() + changes.removes.len() == 0: return Err("empty change set: {changes.label}")
+    if changes.puts.len() + changes.removes.len() > CHANGE_LIMIT: return Err("change set too large: {changes.label}")
+    var records = doc.records
+    var undo_puts: [Record] = []
+    var undo_removes: [FeatureId] = []
+    for id in changes.removes:
+        val old = find_record(doc, id)
+        if old.is_none(): return Err("no record {id.n}")
+        undo_puts.push(old.unwrap())
+        var kept: [Record] = []
+        for r in records:
+            if r.id.n != id.n: kept.push(r)
+        if kept.len() == records.len(): return Err("record {id.n} removed twice")
+        records = kept
+    var next_id = doc.next_id
+    var seen: [i64] = []
+    for put in changes.puts:
+        if put.id.n < 1: return Err("invalid record ID {put.id.n}")
+        if seen.contains(put.id.n): return Err("record {put.id.n} written twice")
+        seen.push(put.id.n)
+        for id in changes.removes:
+            if id.n == put.id.n: return Err("record {id.n} both removed and written")
+        val old = find_record(doc, put.id)
+        if old.is_some(): undo_puts.push(old.unwrap())
+        else: undo_removes.push(put.id)
+        records = insert_ordered(records, put)
+        if put.id.n >= next_id: next_id = put.id.n + 1
+    val next = Document(id: doc.id, unit: doc.unit, revision: Revision(n: doc.revision.n + 1), next_id: next_id, records: records)
+    Ok(Applied(doc: next, inverse: ChangeSet(label: changes.label, puts: undo_puts, removes: undo_removes)))
+
+fn insert_ordered(records: [Record], put: Record) -> [Record]:
+    var out: [Record] = []
+    var placed = false
+    for r in records:
+        if not placed and put.id.n <= r.id.n:
+            out.push(put)
+            placed = true
+        if r.id.n != put.id.n: out.push(r)
+    if not placed: out.push(put)
+    out
+
+# The document as it would be after the change, without committing it.
+pub fn preview(doc: Document, changes: ChangeSet) -> Result<Document, text>:
+    Ok((apply_changes(doc, changes)?).doc)
+
+class Session:
+    doc: Document
+    undo_stack: [ChangeSet]
+    redo_stack: [ChangeSet]
+
+    static fn start(name: text, unit: LengthUnit) -> Session:
+        Session(doc: new_document(name, unit), undo_stack: [], redo_stack: [])
+
+    # Refuses the change when the caller planned it against another revision.
+    me commit(expected: Revision, changes: ChangeSet) -> Result<Revision, text>:
+        if expected.n != self.doc.revision.n:
+            return Err("stale revision: expected {expected.n}, document is at {self.doc.revision.n}")
+        val applied = apply_changes(self.doc, changes)?
+        self.doc = applied.doc
+        self.undo_stack.push(applied.inverse)
+        if self.undo_stack.len() > HISTORY_LIMIT:
+            self.undo_stack = self.undo_stack.slice(1, self.undo_stack.len())
+        self.redo_stack = []
+        Ok(self.doc.revision)
+
+    # Undo and redo are new revisions; a revision number is never reused.
+    me undo() -> Result<text, text>:
+        if self.undo_stack.len() == 0: return Err("nothing to undo")
+        val inverse = self.undo_stack[self.undo_stack.len() - 1]
+        val applied = apply_changes(self.doc, inverse)?
+        self.doc = applied.doc
+        self.undo_stack = self.undo_stack.slice(0, self.undo_stack.len() - 1)
+        self.redo_stack.push(applied.inverse)
+        Ok(inverse.label)
+
+    me redo() -> Result<text, text>:
+        if self.redo_stack.len() == 0: return Err("nothing to redo")
+        val changes = self.redo_stack[self.redo_stack.len() - 1]
+        val applied = apply_changes(self.doc, changes)?
+        self.doc = applied.doc
+        self.redo_stack = self.redo_stack.slice(0, self.redo_stack.len() - 1)
+        self.undo_stack.push(applied.inverse)
+        Ok(changes.label)
+
+    # Replaces only a file this program can read, so a drawing exchange file
+    # or a document of a newer version is never overwritten by accident.
+    fn save(path: text) -> Result<Nil, text>:
+        if file_exists(path):
+            val old = decode_document(file_read_text(path))
+            if old.is_err(): return Err("will not replace {path}: {old.unwrap_err()}")
+        stage_file(path, encode_document(self.doc))?
+        val staged = read_text("{path}.staged")?
+        decode_document(staged)?
+        publish_staged(path)
+
+    # The open document changes only after the file has been fully checked.
+    me open(path: text) -> Result<Revision, text>:
+        val source = read_text(path)?
+        val loaded = decode_document(source)?
+        self.doc = loaded
+        self.undo_stack = []
+        self.redo_stack = []
+        Ok(loaded.revision)

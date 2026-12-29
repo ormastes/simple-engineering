@@ -1,0 +1,429 @@
+# DXF AC1015 (AutoCAD 2000) ASCII writer for the declared entity subset.
+# Paper space is written in millimetres whatever the drawing unit is.
+
+use engineering.core.slices.{part}
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length, format_angle, format_decimal}
+use engineering.core.geom.{Point2, point_nm, scale_nearest}
+use engineering.core.model.{Document}
+use engineering.drafting.entities.{Entity, Shape, Block, Layer, Layout, entities_in, layers, blocks, find_block, find_layout, place_point, dimension_value}
+use engineering.drafting.render.{dimension_shapes, dimension_text_height, attribute_value}
+
+val DXF_VERSION = "AC1015"
+
+# Fixed handles; every other object gets the next number from 0x100.
+val H_BLOCK_RECORDS = "1"
+val H_LAYERS = "2"
+val H_STYLES = "3"
+val H_LINETYPES = "5"
+val H_VIEWS = "6"
+val H_UCS = "7"
+val H_VIEWPORTS = "8"
+val H_APPS = "9"
+val H_DIMSTYLES = "A"
+val H_ROOT = "C"
+val H_GROUPS = "D"
+val H_LAYOUTS = "1A"
+val H_MODEL_LAYOUT = "22"
+val H_PAPER_LAYOUT = "1E"
+val H_MODEL = "1F"
+val H_PAPER = "1B"
+
+pub fn dxf_unit_code(unit: LengthUnit) -> i64:
+    match unit:
+        case LengthUnit.Inch: 1
+        case LengthUnit.Foot: 2
+        case LengthUnit.Millimetre: 4
+        case LengthUnit.Centimetre: 5
+        case LengthUnit.Metre: 6
+
+pub fn unit_of_dxf_code(code: i64) -> LengthUnit?:
+    if code == 1: return Some(LengthUnit.Inch)
+    if code == 2: return Some(LengthUnit.Foot)
+    if code == 4: return Some(LengthUnit.Millimetre)
+    if code == 5: return Some(LengthUnit.Centimetre)
+    if code == 6: return Some(LengthUnit.Metre)
+    None
+
+fn is_metric(unit: LengthUnit) -> bool:
+    dxf_unit_code(unit) > 3
+
+val HEX = "0123456789ABCDEF"
+
+fn hex(n: i64) -> text:
+    if n < 16: return part(HEX, n, n + 1)
+    hex(n / 16) + part(HEX, n % 16, n % 16 + 1)
+
+# Characters outside ASCII use the DXF \U+XXXX form.
+fn dxf_text(value: text) -> text:
+    var out = ""
+    for c in value.chars():
+        val code = c.char_code_at(0)
+        if code < 32 or (code > 126 and code < 65536):
+            var h = hex(code)
+            while h.len() < 4: h = "0" + h
+            out = out + "\\U+" + h
+        else: out = out + c.to_text()
+    out
+
+class DxfOut:
+    parts: [text]
+    next: i64
+    unit: LengthUnit
+
+    me put(code: i64, value: text):
+        self.parts.push("{code}\n{value}\n")
+
+    me handle() -> text:
+        self.next = self.next + 1
+        hex(self.next)
+
+    me len(code: i64, value: ExactLength):
+        self.put(code, format_length(value, self.unit))
+
+    me point(code: i64, p: Point2):
+        self.len(code, p.x)
+        self.len(code + 10, p.y)
+        self.put(code + 20, "0")
+
+    me table(name: text, handle: text, count: i64):
+        self.put(0, "TABLE")
+        self.put(2, name)
+        self.put(5, handle)
+        self.put(330, "0")
+        self.put(100, "AcDbSymbolTable")
+        self.put(70, "{count}")
+
+    me row(kind: text, handle: text, owner: text, subclass: text, name: text):
+        self.put(0, kind)
+        self.put(if kind == "DIMSTYLE": 105 else: 5, handle)
+        self.put(330, owner)
+        self.put(100, "AcDbSymbolTableRecord")
+        self.put(100, subclass)
+        self.put(2, name)
+
+    me entity(kind: text, owner: text, layer: text):
+        self.put(0, kind)
+        self.put(5, self.handle())
+        self.put(330, owner)
+        self.put(100, "AcDbEntity")
+        self.put(8, dxf_text(layer))
+
+# A block record: name, its handle, its base and its entities.
+struct BlockOut:
+    name: text
+    handle: text
+    base: Point2
+    layout: text
+    dimension: i64
+
+fn write_text_body(out: DxfOut, at: Point2, height: ExactLength, value: text, rotation: ExactAngle):
+    out.put(100, "AcDbText")
+    out.point(10, at)
+    out.len(40, height)
+    out.put(1, dxf_text(value))
+    if rotation.udeg != 0: out.put(50, format_angle(rotation))
+
+fn write_shape(out: DxfOut, doc: Document, owner: text, layer: text, shape: Shape, dimension_name: text) -> Result<Nil, text>:
+    match shape:
+        case Shape.Line(a, b):
+            out.entity("LINE", owner, layer)
+            out.put(100, "AcDbLine")
+            out.point(10, a)
+            out.point(11, b)
+        case Shape.Polyline(points, closed):
+            out.entity("LWPOLYLINE", owner, layer)
+            out.put(100, "AcDbPolyline")
+            out.put(90, "{points.len()}")
+            out.put(70, if closed: "1" else: "0")
+            for p in points:
+                out.len(10, p.x)
+                out.len(20, p.y)
+        case Shape.Circle(center, radius):
+            out.entity("CIRCLE", owner, layer)
+            out.put(100, "AcDbCircle")
+            out.point(10, center)
+            out.len(40, radius)
+        case Shape.Arc(center, radius, start, end):
+            out.entity("ARC", owner, layer)
+            out.put(100, "AcDbCircle")
+            out.point(10, center)
+            out.len(40, radius)
+            out.put(100, "AcDbArc")
+            out.put(50, format_angle(start))
+            out.put(51, format_angle(end))
+        case Shape.Label(at, height, value):
+            out.entity("TEXT", owner, layer)
+            write_text_body(out, at, height, value, ExactAngle(udeg: 0))
+            out.put(100, "AcDbText")
+        case Shape.AttributeSlot(tag, at, height, fallback):
+            out.entity("ATTDEF", owner, layer)
+            write_text_body(out, at, height, fallback, ExactAngle(udeg: 0))
+            out.put(100, "AcDbAttributeDefinition")
+            out.put(3, dxf_text(tag))
+            out.put(2, dxf_text(tag))
+            out.put(70, "0")
+        case Shape.Dimension(a, b, at, vertical):
+            out.entity("DIMENSION", owner, layer)
+            out.put(100, "AcDbDimension")
+            out.put(2, dimension_name)
+            out.point(10, if vertical: point_nm(at.x.nm, b.y.nm) else: point_nm(b.x.nm, at.y.nm))
+            val middle = if vertical: point_nm(at.x.nm, (a.y.nm + b.y.nm) / 2) else: point_nm((a.x.nm + b.x.nm) / 2, at.y.nm)
+            out.point(11, middle)
+            out.put(70, "32")
+            out.len(42, dimension_value(a, b, vertical))
+            out.put(1, "")
+            out.put(3, "Standard")
+            out.put(100, "AcDbAlignedDimension")
+            out.point(13, a)
+            out.point(14, b)
+            out.put(50, if vertical: "90" else: "0")
+            out.put(100, "AcDbRotatedDimension")
+        case Shape.Insert(name, at, rotation, attributes):
+            val block = find_block(doc, name)?
+            var slots: [Entity] = []
+            for e in entities_in(doc, name)?:
+                match e.shape:
+                    case Shape.AttributeSlot(_, _, _, _): slots.push(e)
+                    case _: pass_do_nothing
+            out.entity("INSERT", owner, layer)
+            out.put(100, "AcDbBlockReference")
+            if slots.len() > 0: out.put(66, "1")
+            out.put(2, dxf_text(name))
+            out.point(10, at)
+            out.put(50, format_angle(rotation))
+            for e in slots:
+                match e.shape:
+                    case Shape.AttributeSlot(tag, slot_at, height, fallback):
+                        out.entity("ATTRIB", owner, layer)
+                        write_text_body(out, place_point(slot_at, block.base, at, rotation), height, attribute_value(attributes, tag, fallback), rotation)
+                        out.put(100, "AcDbAttribute")
+                        out.put(2, dxf_text(tag))
+                        out.put(70, "0")
+                    case _: pass_do_nothing
+            if slots.len() > 0: out.entity("SEQEND", owner, layer)
+    Ok(nil)
+
+fn write_header(out: DxfOut, doc: Document):
+    out.put(0, "SECTION")
+    out.put(2, "HEADER")
+    out.put(9, "$ACADVER")
+    out.put(1, DXF_VERSION)
+    out.put(9, "$DWGCODEPAGE")
+    out.put(3, "ANSI_1252")
+    out.put(9, "$INSUNITS")
+    out.put(70, "{dxf_unit_code(doc.unit)}")
+    out.put(9, "$MEASUREMENT")
+    out.put(70, if is_metric(doc.unit): "1" else: "0")
+    out.put(9, "$HANDSEED")
+    out.put(5, "FFFFF")
+    out.put(0, "ENDSEC")
+    out.put(0, "SECTION")
+    out.put(2, "CLASSES")
+    out.put(0, "ENDSEC")
+
+fn write_linetype(out: DxfOut, name: text, description: text, dashes: [text]):
+    out.row("LTYPE", out.handle(), H_LINETYPES, "AcDbLinetypeTableRecord", name)
+    out.put(70, "0")
+    out.put(3, description)
+    out.put(72, "65")
+    out.put(73, "{dashes.len()}")
+    if dashes.len() == 0:
+        out.put(40, "0")
+        return
+    out.put(40, "9")
+    for d in dashes:
+        out.put(49, d)
+        out.put(74, "0")
+
+fn write_tables(out: DxfOut, doc: Document, records: [BlockOut]) -> Result<Nil, text>:
+    out.put(0, "SECTION")
+    out.put(2, "TABLES")
+    out.table("VPORT", H_VIEWPORTS, 1)
+    out.row("VPORT", out.handle(), H_VIEWPORTS, "AcDbViewportTableRecord", "*ACTIVE")
+    for pair in [["70", "0"], ["10", "0"], ["20", "0"], ["11", "1"], ["21", "1"], ["12", "0"], ["22", "0"], ["40", "1000"], ["41", "1.5"]]:
+        out.put(pair[0].to_i64(), pair[1])
+    out.put(0, "ENDTAB")
+    out.table("LTYPE", H_LINETYPES, 4)
+    write_linetype(out, "ByBlock", "", [])
+    write_linetype(out, "ByLayer", "", [])
+    write_linetype(out, "Continuous", "Solid line", [])
+    write_linetype(out, "HIDDEN", "Hidden __ __ __", ["6", "-3"])
+    out.put(0, "ENDTAB")
+    val declared = layers(doc)?
+    var all: [Layer] = []
+    if not declared.any(\l: l.name == "0"): all.push(Layer(name: "0", color: 7, linetype: "CONTINUOUS"))
+    all = all + declared
+    out.table("LAYER", H_LAYERS, all.len())
+    for l in all:
+        out.row("LAYER", out.handle(), H_LAYERS, "AcDbLayerTableRecord", dxf_text(l.name))
+        out.put(70, "0")
+        out.put(62, "{l.color}")
+        out.put(6, if l.linetype == "CONTINUOUS": "Continuous" else: l.linetype)
+    out.put(0, "ENDTAB")
+    out.table("STYLE", H_STYLES, 1)
+    out.row("STYLE", out.handle(), H_STYLES, "AcDbTextStyleTableRecord", "Standard")
+    for pair in [["70", "0"], ["40", "0"], ["41", "1"], ["50", "0"], ["71", "0"], ["42", "2.5"], ["3", "txt"], ["4", ""]]:
+        out.put(pair[0].to_i64(), pair[1])
+    out.put(0, "ENDTAB")
+    out.table("VIEW", H_VIEWS, 0)
+    out.put(0, "ENDTAB")
+    out.table("UCS", H_UCS, 0)
+    out.put(0, "ENDTAB")
+    out.table("APPID", H_APPS, 1)
+    out.row("APPID", out.handle(), H_APPS, "AcDbRegAppTableRecord", "ACAD")
+    out.put(70, "0")
+    out.put(0, "ENDTAB")
+    out.table("DIMSTYLE", H_DIMSTYLES, 1)
+    out.put(100, "AcDbDimStyleTable")
+    out.row("DIMSTYLE", out.handle(), H_DIMSTYLES, "AcDbDimStyleTableRecord", "Standard")
+    out.put(70, "0")
+    out.len(140, dimension_text_height(doc))
+    out.put(0, "ENDTAB")
+    out.table("BLOCK_RECORD", H_BLOCK_RECORDS, records.len())
+    for r in records:
+        out.row("BLOCK_RECORD", r.handle, H_BLOCK_RECORDS, "AcDbBlockTableRecord", dxf_text(r.name))
+        out.put(340, r.layout)
+    out.put(0, "ENDTAB")
+    out.put(0, "ENDSEC")
+    Ok(nil)
+
+fn write_blocks(out: DxfOut, doc: Document, records: [BlockOut], dimensions: [Entity]) -> Result<Nil, text>:
+    out.put(0, "SECTION")
+    out.put(2, "BLOCKS")
+    for r in records:
+        out.entity("BLOCK", r.handle, "0")
+        out.put(100, "AcDbBlockBegin")
+        out.put(2, dxf_text(r.name))
+        out.put(70, if r.dimension >= 0: "1" else: "0")
+        out.point(10, r.base)
+        out.put(3, dxf_text(r.name))
+        out.put(1, "")
+        if r.dimension >= 0:
+            match dimensions[r.dimension].shape:
+                case Shape.Dimension(a, b, at, vertical):
+                    for s in dimension_shapes(a, b, at, vertical, dimension_text_height(doc), doc.unit):
+                        write_shape(out, doc, r.handle, "0", s, "")?
+                case _: pass_do_nothing
+        elif not r.name.starts_with("*"):
+            for e in entities_in(doc, r.name)?: write_shape(out, doc, r.handle, e.layer, e.shape, "")?
+        out.entity("ENDBLK", r.handle, "0")
+        out.put(100, "AcDbBlockEnd")
+    out.put(0, "ENDSEC")
+    Ok(nil)
+
+# Paper space: the sheet viewport (ID 1) and the scaled model view (ID 2).
+fn write_viewport(out: DxfOut, layout: Layout, number: i64):
+    out.put(0, "VIEWPORT")
+    out.put(5, out.handle())
+    out.put(330, H_PAPER)
+    out.put(100, "AcDbEntity")
+    out.put(67, "1")
+    out.put(8, "0")
+    out.put(100, "AcDbViewport")
+    val mm = LengthUnit.Millimetre
+    val sheet = number == 1
+    val w = if sheet: layout.paper_w else: layout.view_w
+    val h = if sheet: layout.paper_h else: layout.view_h
+    val x0 = if sheet: 0 else: layout.view_at.x.nm
+    val y0 = if sheet: 0 else: layout.view_at.y.nm
+    # A half nanometre cannot be stored, so centres are written from doubles.
+    out.put(10, format_decimal(x0 * 2 + w.nm, 2000000, 12))
+    out.put(20, format_decimal(y0 * 2 + h.nm, 2000000, 12))
+    out.put(30, "0")
+    out.put(40, format_length(w, mm))
+    out.put(41, format_length(h, mm))
+    out.put(68, "{number}")
+    out.put(69, "{number}")
+    if sheet:
+        out.put(12, format_decimal(w.nm, 2000000, 12))
+        out.put(22, format_decimal(h.nm, 2000000, 12))
+    else:
+        out.len(12, layout.center.x)
+        out.len(22, layout.center.y)
+    for pair in [["13", "0"], ["23", "0"], ["14", "10"], ["24", "10"], ["15", "10"], ["25", "10"], ["16", "0"], ["26", "0"], ["36", "1"], ["17", "0"], ["27", "0"], ["37", "0"], ["42", "50"], ["43", "0"], ["44", "0"]]:
+        out.put(pair[0].to_i64(), pair[1])
+    if sheet: out.put(45, format_length(h, mm))
+    else: out.len(45, ExactLength(nm: scale_nearest(h.nm, layout.scale_model, layout.scale_paper)))
+    out.put(50, "0")
+    out.put(51, "0")
+    out.put(72, "100")
+    out.put(90, "32768")
+
+fn write_layout_object(out: DxfOut, handle: text, name: text, order: i64, space: text, paper_w: ExactLength, paper_h: ExactLength):
+    out.put(0, "LAYOUT")
+    out.put(5, handle)
+    out.put(330, H_LAYOUTS)
+    out.put(100, "AcDbPlotSettings")
+    out.put(1, "")
+    out.put(2, "none_device")
+    out.put(4, "")
+    out.put(6, "")
+    for code in [40, 41, 42, 43]: out.put(code, "0")
+    out.put(44, format_length(paper_w, LengthUnit.Millimetre))
+    out.put(45, format_length(paper_h, LengthUnit.Millimetre))
+    for pair in [["46", "0"], ["47", "0"], ["48", "0"], ["49", "0"], ["140", "0"], ["141", "0"], ["142", "1"], ["143", "1"], ["70", if order == 0: "1712" else: "688"], ["72", "1"], ["73", "0"], ["74", "5"], ["7", ""], ["75", "16"], ["147", "1"], ["148", "0"], ["149", "0"]]:
+        out.put(pair[0].to_i64(), pair[1])
+    out.put(100, "AcDbLayout")
+    out.put(1, dxf_text(name))
+    out.put(70, "1")
+    out.put(71, "{order}")
+    for pair in [["10", "0"], ["20", "0"]]: out.put(pair[0].to_i64(), pair[1])
+    out.put(11, format_length(paper_w, LengthUnit.Millimetre))
+    out.put(21, format_length(paper_h, LengthUnit.Millimetre))
+    for pair in [["12", "0"], ["22", "0"], ["32", "0"], ["14", "0"], ["24", "0"], ["34", "0"], ["15", "0"], ["25", "0"], ["35", "0"], ["146", "0"], ["13", "0"], ["23", "0"], ["33", "0"], ["16", "1"], ["26", "0"], ["36", "0"], ["17", "0"], ["27", "1"], ["37", "0"], ["76", "0"]]:
+        out.put(pair[0].to_i64(), pair[1])
+    out.put(330, space)
+
+fn write_objects(out: DxfOut, layout: Layout):
+    out.put(0, "SECTION")
+    out.put(2, "OBJECTS")
+    write_dictionary(out, H_ROOT, "0", [["ACAD_GROUP", H_GROUPS], ["ACAD_LAYOUT", H_LAYOUTS]])
+    write_dictionary(out, H_GROUPS, H_ROOT, [])
+    write_dictionary(out, H_LAYOUTS, H_ROOT, [["Model", H_MODEL_LAYOUT], [dxf_text(layout.name), H_PAPER_LAYOUT]])
+    write_layout_object(out, H_MODEL_LAYOUT, "Model", 0, H_MODEL, layout.paper_w, layout.paper_h)
+    write_layout_object(out, H_PAPER_LAYOUT, layout.name, 1, H_PAPER, layout.paper_w, layout.paper_h)
+    out.put(0, "ENDSEC")
+
+fn write_dictionary(out: DxfOut, handle: text, owner: text, entries: [[text]]):
+    out.put(0, "DICTIONARY")
+    out.put(5, handle)
+    out.put(330, owner)
+    out.put(100, "AcDbDictionary")
+    out.put(281, "1")
+    for e in entries:
+        out.put(3, e[0])
+        out.put(350, e[1])
+
+pub fn write_dxf(doc: Document) -> Result<text, text>:
+    val layout = find_layout(doc)?
+    val out = DxfOut(parts: [], next: 255, unit: doc.unit)
+    val zero = point_nm(0, 0)
+    val model = entities_in(doc, "")?
+    var dimensions: [Entity] = []
+    for e in model:
+        match e.shape:
+            case Shape.Dimension(_, _, _, _): dimensions.push(e)
+            case _: pass_do_nothing
+    var records = [
+        BlockOut(name: "*Model_Space", handle: H_MODEL, base: zero, layout: H_MODEL_LAYOUT, dimension: -1),
+        BlockOut(name: "*Paper_Space", handle: H_PAPER, base: zero, layout: H_PAPER_LAYOUT, dimension: -1)
+    ]
+    for b in blocks(doc)?: records.push(BlockOut(name: b.name, handle: out.handle(), base: b.base, layout: "0", dimension: -1))
+    for i in 0..dimensions.len(): records.push(BlockOut(name: "*D{i + 1}", handle: out.handle(), base: zero, layout: "0", dimension: i))
+    write_header(out, doc)
+    write_tables(out, doc, records)?
+    write_blocks(out, doc, records, dimensions)?
+    out.put(0, "SECTION")
+    out.put(2, "ENTITIES")
+    var dimension_number = 0
+    for e in model:
+        match e.shape:
+            case Shape.Dimension(_, _, _, _): dimension_number = dimension_number + 1
+            case _: pass_do_nothing
+        write_shape(out, doc, H_MODEL, e.layer, e.shape, "*D{dimension_number}")?
+    write_viewport(out, layout, 1)
+    write_viewport(out, layout, 2)
+    out.put(0, "ENDSEC")
+    write_objects(out, layout)
+    out.put(0, "EOF")
+    Ok(out.parts.join(""))

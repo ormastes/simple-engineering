@@ -1,0 +1,104 @@
+# One command line: words, then key=value options. Double quotes keep spaces.
+
+use engineering.core.slices.{part}
+use engineering.core.units.{LengthUnit, ExactLength, ExactAngle, parse_length, parse_angle, parse_whole}
+use engineering.core.model.{FeatureId}
+use engineering.core.geom.{Point2}
+
+struct Option2:
+    key: text
+    value: text
+
+struct Args:
+    words: [text]
+    options: [Option2]
+    unit: LengthUnit
+
+fn split_quoted(line: text) -> Result<[text], text>:
+    var out: [text] = []
+    var current = ""
+    var inside = false
+    var any = false
+    for c in line.chars():
+        val ch = c.to_text()
+        if ch < " ": return Err("a command cannot hold control characters")
+        if ch == "\"":
+            inside = not inside
+            any = true
+        elif ch == " " and not inside:
+            if any: out.push(current)
+            current = ""
+            any = false
+        else:
+            current = current + ch
+            any = true
+    if inside: return Err("unclosed quote: {line}")
+    if any: out.push(current)
+    Ok(out)
+
+pub fn parse_args(line: text, unit: LengthUnit) -> Result<Args, text>:
+    var words: [text] = []
+    var options: [Option2] = []
+    for token in split_quoted(line)?:
+        val at = token.split("=")
+        if at.len() == 1:
+            words.push(token)
+        else:
+            val key = at[0]
+            for o in options:
+                if o.key == key: return Err("option {key} given twice")
+            options.push(Option2(key: key, value: part(token, key.len() + 1, token.len())))
+    Ok(Args(words: words, options: options, unit: unit))
+
+pub fn word(args: Args, index: i64) -> text:
+    if index < args.words.len(): return args.words[index]
+    ""
+
+pub fn option(args: Args, key: text) -> text?:
+    for o in args.options:
+        if o.key == key: return Some(o.value)
+    None
+
+pub fn option_or(args: Args, key: text, fallback: text) -> text:
+    option(args, key) ?? fallback
+
+pub fn need(args: Args, key: text) -> Result<text, text>:
+    val v = option(args, key)
+    if v.is_none(): return Err("missing {key}=")
+    Ok(v.unwrap())
+
+pub fn need_length(args: Args, key: text) -> Result<ExactLength, text>:
+    parse_length(need(args, key)?, args.unit)
+
+pub fn need_point(args: Args, key: text) -> Result<Point2, text>:
+    parse_point(need(args, key)?, args.unit)
+
+pub fn parse_point(raw: text, unit: LengthUnit) -> Result<Point2, text>:
+    val parts = raw.split(",")
+    if parts.len() != 2: return Err("expected x,y: {raw}")
+    Ok(Point2(x: parse_length(parts[0], unit)?, y: parse_length(parts[1], unit)?))
+
+pub fn need_points(args: Args, key: text) -> Result<[Point2], text>:
+    var out: [Point2] = []
+    for raw in (need(args, key)?).split(";"): out.push(parse_point(raw, args.unit)?)
+    Ok(out)
+
+pub fn need_angle(args: Args, key: text) -> Result<ExactAngle, text>:
+    parse_angle(need(args, key)?)
+
+pub fn need_whole(args: Args, key: text) -> Result<i64, text>:
+    val n = parse_whole(need(args, key)?)
+    if n.is_none(): return Err("{key} is not a whole number")
+    Ok(n.unwrap())
+
+pub fn need_id(args: Args, index: i64) -> Result<FeatureId, text>:
+    val n = parse_whole(word(args, index))
+    if n.is_none(): return Err("expected a record ID")
+    Ok(FeatureId(n: n.unwrap()))
+
+# Options a command does not know are refused, so a typing error cannot be
+# silently ignored.
+pub fn only_options(args: Args, allowed: [text]) -> Result<Nil, text>:
+    for o in args.options:
+        if not allowed.contains(o.key): return Err("unknown option {o.key}=")
+    Ok(nil)

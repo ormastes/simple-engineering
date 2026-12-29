@@ -1,0 +1,21 @@
+# Simple Engineering Workbench: the one command-line entry.
+#
+#   simple run src/main.spl replay <script>...
+#   simple run src/main.spl capabilities
+
+use std.nogc_sync_mut.sffi.cli_args.{get_cli_args}
+use engineering.app.replay.{replay_files}
+use engineering.app.capabilities.{capability_report}
+
+fn main() -> i64:
+    val args = get_cli_args()
+    if args.len() >= 2 and args[0] == "replay":
+        val result = replay_files(args.slice(1, args.len()))
+        print result.output
+        if result.ok: return 0
+        return 1
+    if args.len() == 1 and args[0] == "capabilities":
+        print capability_report()
+        return 0
+    print "usage: replay <script>... | capabilities"
+    2

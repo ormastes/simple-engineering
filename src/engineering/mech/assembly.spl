@@ -1,0 +1,190 @@
+# Placement of plates by planar and concentric mates, and the parts list.
+#
+# The first occurrence is fixed. Every other one needs one planar mate and at
+# least one concentric mate to occurrences that are already placed. A planar
+# mate leaves three degrees of freedom, the first concentric mate one, the
+# second none.
+
+use std.common.math.special.{sqrt_f64}
+use engineering.core.units.{ExactLength}
+use engineering.core.geom.{Point2, point_nm, round_nm}
+use engineering.core.model.{Document, Record, field_or, records_of}
+use engineering.mech.part.{Plate, Hole, Box3, evaluate_part, mass_properties}
+
+# Local to world: optional half turn about local X, a turn about Z given by
+# its cosine and sine, then a shift in nanometres.
+struct Placement:
+    x: i64
+    y: i64
+    z: i64
+    cosine: f64
+    sine: f64
+    flipped: bool
+
+struct Placed:
+    name: text
+    plate: Plate
+    at: Placement
+    freedom: i64
+
+struct FaceRef:
+    occurrence: text
+    feature: text
+
+struct BomRow:
+    part: text
+    material: text
+    quantity: i64
+    unit_kg: f64
+    total_kg: f64
+
+# Two axes closer than this are the same axis.
+val AXIS_TOLERANCE_NM = 2.0
+
+fn turned(at: Placement, p: Point2) -> Point2:
+    val y0 = if at.flipped: 0 - p.y.nm else: p.y.nm
+    if at.cosine == 1.0 and at.sine == 0.0: return point_nm(p.x.nm, y0)
+    val x = p.x.nm as f64
+    val y = y0 as f64
+    point_nm(round_nm(x * at.cosine - y * at.sine), round_nm(x * at.sine + y * at.cosine))
+
+pub fn world_point(at: Placement, p: Point2) -> Point2:
+    val t = turned(at, p)
+    point_nm(at.x + t.x.nm, at.y + t.y.nm)
+
+fn face_height(plate: Plate, face: text) -> Result<i64, text>:
+    if face == "bottom": return Ok(0)
+    if face == "top": return Ok(plate.thickness.nm)
+    Err("{plate.name} has no planar face {face}; use top or bottom")
+
+pub fn world_height(at: Placement, local: i64) -> i64:
+    if at.flipped: at.z - local else: at.z + local
+
+fn face_ref(raw: text) -> Result<FaceRef, text>:
+    val cut = raw.split(".")
+    if cut.len() != 2: return Err("expected occurrence.feature: {raw}")
+    Ok(FaceRef(occurrence: cut[0], feature: cut[1]))
+
+fn find_placed(placed: [Placed], name: text) -> Placed?:
+    for p in placed:
+        if p.name == name: return Some(p)
+    None
+
+fn hole_center(plate: Plate, name: text) -> Result<Point2, text>:
+    for h in plate.holes:
+        if h.name == name: return Ok(h.center)
+    Err("{plate.name} has no hole {name}")
+
+fn distance(a: Point2, b: Point2) -> f64:
+    val dx = (b.x.nm - a.x.nm) as f64
+    val dy = (b.y.nm - a.y.nm) as f64
+    sqrt_f64(dx * dx + dy * dy)
+
+# One mate seen from the occurrence being placed.
+struct Link:
+    kind: text
+    label: text
+    own: text
+    other: Placed
+    theirs: text
+
+fn links_for(doc: Document, name: text, placed: [Placed]) -> Result<[Link], text>:
+    var out: [Link] = []
+    for r in records_of(doc, "mate"):
+        val a = face_ref(field_or(r, "a", ""))?
+        val b = face_ref(field_or(r, "b", ""))?
+        var own = b
+        var other = a
+        if a.occurrence == name:
+            own = a
+            other = b
+        elif b.occurrence != name: continue
+        val target = find_placed(placed, other.occurrence)
+        if target.is_none(): continue
+        out.push(Link(kind: field_or(r, "type", ""), label: "{field_or(r, "type", "")} {field_or(r, "a", "")} {field_or(r, "b", "")}", own: own.feature, other: target.unwrap(), theirs: other.feature))
+    Ok(out)
+
+fn place(name: text, plate: Plate, links: [Link]) -> Result<Placed, text>:
+    var at = Placement(x: 0, y: 0, z: 0, cosine: 1.0, sine: 0.0, flipped: false)
+    var planar = 0
+    for l in links:
+        if l.kind != "planar": continue
+        val own = face_height(plate, l.own)?
+        val theirs = world_height(l.other.at, face_height(l.other.plate, l.theirs)?)
+        val their_up = (l.theirs == "top") != l.other.at.flipped
+        # Mated faces look at each other, so this face must point the other way.
+        val flipped = (l.own == "top") == their_up
+        val z = if flipped: theirs + own else: theirs - own
+        if planar > 0 and (flipped != at.flipped or z != at.z): return Err("conflicting mate: {l.label}")
+        at = Placement(x: 0, y: 0, z: z, cosine: 1.0, sine: 0.0, flipped: flipped)
+        planar = planar + 1
+    if planar == 0: return Err("occurrence {name} has no planar mate to a placed occurrence")
+    var axes = 0
+    var first_own = point_nm(0, 0)
+    var first_world = point_nm(0, 0)
+    for l in links:
+        if l.kind != "concentric": continue
+        val own = hole_center(plate, l.own)?
+        val target = world_point(l.other.at, hole_center(l.other.plate, l.theirs)?)
+        if axes == 0:
+            first_own = own
+            first_world = target
+        elif axes == 1:
+            val u = turned(at, own)
+            val v = turned(at, first_own)
+            val reach = distance(first_own, own)
+            if (reach - distance(first_world, target)).abs() > AXIS_TOLERANCE_NM or reach == 0.0: return Err("conflicting mate: {l.label}")
+            val ax = (u.x.nm - v.x.nm) as f64
+            val ay = (u.y.nm - v.y.nm) as f64
+            val bx = (target.x.nm - first_world.x.nm) as f64
+            val by = (target.y.nm - first_world.y.nm) as f64
+            if ax != bx or ay != by:
+                at = Placement(x: 0, y: 0, z: at.z, cosine: (ax * bx + ay * by) / (reach * reach), sine: (ax * by - ay * bx) / (reach * reach), flipped: at.flipped)
+        elif distance(world_point(at, own), target) > AXIS_TOLERANCE_NM: return Err("conflicting mate: {l.label}")
+        axes = axes + 1
+        val base = turned(at, first_own)
+        at = Placement(x: first_world.x.nm - base.x.nm, y: first_world.y.nm - base.y.nm, z: at.z, cosine: at.cosine, sine: at.sine, flipped: at.flipped)
+    if axes == 0: return Err("occurrence {name} has no concentric mate to a placed occurrence")
+    Ok(Placed(name: name, plate: plate, at: at, freedom: if axes == 1: 1 else: 0))
+
+pub fn place_assembly(doc: Document) -> Result<[Placed], text>:
+    var placed: [Placed] = []
+    for r in records_of(doc, "occurrence"):
+        val name = field_or(r, "name", "")
+        val plate = evaluate_part(doc, field_or(r, "part", ""))?
+        if placed.len() == 0: placed.push(Placed(name: name, plate: plate, at: Placement(x: 0, y: 0, z: 0, cosine: 1.0, sine: 0.0, flipped: false), freedom: 0))
+        else: placed.push(place(name, plate, links_for(doc, name, placed)?)?)
+    if placed.len() == 0: return Err("the assembly has no occurrence")
+    Ok(placed)
+
+pub fn assembly_box(placed: [Placed]) -> Box3:
+    var out: Box3? = None
+    for p in placed:
+        val z0 = world_height(p.at, 0)
+        val z1 = world_height(p.at, p.plate.thickness.nm)
+        for corner in p.plate.outline:
+            val w = world_point(p.at, corner)
+            val own = Box3(low_x: w.x.nm, low_y: w.y.nm, low_z: least(z0, z1), high_x: w.x.nm, high_y: w.y.nm, high_z: most(z0, z1))
+            if val b = out: out = Some(Box3(low_x: least(b.low_x, own.low_x), low_y: least(b.low_y, own.low_y), low_z: least(b.low_z, own.low_z), high_x: most(b.high_x, own.high_x), high_y: most(b.high_y, own.high_y), high_z: most(b.high_z, own.high_z)))
+            else: out = Some(own)
+    out.unwrap()
+
+fn least(a: i64, b: i64) -> i64: if a < b: a else: b
+fn most(a: i64, b: i64) -> i64: if a > b: a else: b
+
+pub fn bill_of_materials(doc: Document) -> Result<[BomRow], text>:
+    var rows: [BomRow] = []
+    for r in records_of(doc, "occurrence"):
+        val name = field_or(r, "part", "")
+        var found = false
+        for i in 0..rows.len():
+            if rows[i].part == name:
+                val n = rows[i].quantity + 1
+                rows[i] = BomRow(part: name, material: rows[i].material, quantity: n, unit_kg: rows[i].unit_kg, total_kg: rows[i].unit_kg * (n as f64))
+                found = true
+        if not found:
+            val plate = evaluate_part(doc, name)?
+            val kg = mass_properties(plate).mass_kg
+            rows.push(BomRow(part: name, material: plate.material, quantity: 1, unit_kg: kg, total_kg: kg))
+    if rows.len() == 0: return Err("the assembly has no occurrence")
+    Ok(rows)

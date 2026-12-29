@@ -1,0 +1,79 @@
+# Turns a drawing into plain lines, arcs and texts: blocks placed, attributes
+# filled in and dimensions drawn out. Plotting and DXF dimension blocks use it.
+
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_length}
+use engineering.core.geom.{Point2, point_nm, normalize_angle, scale_nearest}
+use engineering.core.model.{Document}
+use engineering.drafting.entities.{Entity, Shape, AttributeValue, entities_in, find_block, place_point, dimension_value, find_layout, DIMENSION_TEXT_NM}
+
+struct Drawn:
+    layer: text
+    shape: Shape
+    rotation: ExactAngle
+
+val NO_ROTATION = ExactAngle(udeg: 0)
+
+# Model-space height of dimension text, so that it plots at the paper height.
+pub fn dimension_text_height(doc: Document) -> ExactLength:
+    match find_layout(doc):
+        case Ok(l): ExactLength(nm: scale_nearest(DIMENSION_TEXT_NM, l.scale_model, l.scale_paper))
+        case Err(_): ExactLength(nm: DIMENSION_TEXT_NM)
+
+pub fn dimension_shapes(a: Point2, b: Point2, at: Point2, vertical: bool, height: ExactLength, unit: LengthUnit) -> [Shape]:
+    val h = height.nm
+    val tick = h / 2
+    val label = format_length(dimension_value(a, b, vertical), unit)
+    if vertical:
+        val x = at.x.nm
+        val low = point_nm(x, a.y.nm)
+        val high = point_nm(x, b.y.nm)
+        val mid = point_nm(x + tick, (a.y.nm + b.y.nm) / 2)
+        return extension(a, low) + extension(b, high) + [Shape.Line(low, high), tick_line(low, tick), tick_line(high, tick), Shape.Label(mid, height, label)]
+    val y = at.y.nm
+    val left = point_nm(a.x.nm, y)
+    val right = point_nm(b.x.nm, y)
+    val mid = point_nm((a.x.nm + b.x.nm) / 2, y + tick)
+    extension(a, left) + extension(b, right) + [Shape.Line(left, right), tick_line(left, tick), tick_line(right, tick), Shape.Label(mid, height, label)]
+
+fn extension(from_point: Point2, to_point: Point2) -> [Shape]:
+    if from_point.x.nm == to_point.x.nm and from_point.y.nm == to_point.y.nm: return []
+    [Shape.Line(from_point, to_point)]
+
+fn tick_line(p: Point2, size: i64) -> Shape:
+    Shape.Line(point_nm(p.x.nm - size, p.y.nm - size), point_nm(p.x.nm + size, p.y.nm + size))
+
+pub fn attribute_value(attributes: [AttributeValue], tag: text, fallback: text) -> text:
+    for a in attributes:
+        if a.tag == tag: return a.value
+    fallback
+
+fn place_shape(shape: Shape, base: Point2, at: Point2, rotation: ExactAngle, attributes: [AttributeValue]) -> Shape:
+    match shape:
+        case Shape.Line(a, b): Shape.Line(place_point(a, base, at, rotation), place_point(b, base, at, rotation))
+        case Shape.Polyline(points, closed): Shape.Polyline(points.map(\p: place_point(p, base, at, rotation)), closed)
+        case Shape.Circle(center, radius): Shape.Circle(place_point(center, base, at, rotation), radius)
+        case Shape.Arc(center, radius, start, end): Shape.Arc(place_point(center, base, at, rotation), radius, turned_angle(start, rotation), turned_angle(end, rotation))
+        case Shape.Label(p, height, value): Shape.Label(place_point(p, base, at, rotation), height, value)
+        case Shape.AttributeSlot(tag, p, height, fallback): Shape.Label(place_point(p, base, at, rotation), height, attribute_value(attributes, tag, fallback))
+        case _: shape
+
+fn turned_angle(angle: ExactAngle, by: ExactAngle) -> ExactAngle:
+    normalize_angle(ExactAngle(udeg: angle.udeg + by.udeg))
+
+pub fn flatten(doc: Document) -> Result<[Drawn], text>:
+    val height = dimension_text_height(doc)
+    var out: [Drawn] = []
+    for e in entities_in(doc, "")?:
+        match e.shape:
+            case Shape.Dimension(a, b, at, vertical):
+                for s in dimension_shapes(a, b, at, vertical, height, doc.unit): out.push(Drawn(layer: e.layer, shape: s, rotation: NO_ROTATION))
+            case Shape.Insert(name, at, rotation, attributes):
+                val block = find_block(doc, name)?
+                for part in entities_in(doc, name)?:
+                    # Layer 0 content of a block takes the layer of the insert.
+                    val layer = if part.layer == "0": e.layer else: part.layer
+                    match part.shape:
+                        case Shape.Dimension(_, _, _, _): return Err("block {name} contains a dimension")
+                        case _: out.push(Drawn(layer: layer, shape: place_shape(part.shape, block.base, at, rotation, attributes), rotation: rotation))
+            case _: out.push(Drawn(layer: e.layer, shape: e.shape, rotation: NO_ROTATION))
+    Ok(out)

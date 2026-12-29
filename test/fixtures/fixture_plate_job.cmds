@@ -1,0 +1,13 @@
+# Runs after fixture_plate.cmds in the same session. Large cells keep it quick.
+stock PLATE low=-3,-3,0 high=43,33,9 origin=60,50,20 clearance=15 cell=3
+simulate
+write-simulation job build/fixture-plate.simulation.txt
+check-simulation build/fixture-plate.simulation.txt
+set DEEP 2
+refuse check-simulation build/fixture-plate.simulation.txt
+write-simulation job build/fixture-plate.simulation.txt
+fixture tall-clamp low=-12,10,0 high=-7,20,40
+refuse simulate
+undo
+machine VM3 travel=105,150,120
+refuse simulate

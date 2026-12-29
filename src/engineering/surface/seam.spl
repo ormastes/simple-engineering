@@ -1,0 +1,67 @@
+# Gaps at a seam between two surface edges.
+#
+# Both edges are sampled at equal fractions of their own parameter range.
+# Edges that are the same curve with another parametrisation therefore show a
+# positional gap: the figure is never too small, but can be too large.
+# The maxima are those of the samples, not a proven bound between them.
+
+use std.common.math.special.{atan2_f64}
+use engineering.surface.bspline.{V3, Surface, SurfacePoint, surface_point, surface_normal, normal_curvature, sub_v, scale_v, dot_v, cross_v, length_v}
+
+val SEAM_SAMPLES = 17
+val DEGREES = 57.29577951308232
+
+struct SeamGap:
+    position_mm: f64
+    normal_deg: f64
+    curvature_per_mm: f64
+
+# A surface edge seen at one point: the way along it and the way into the
+# surface at right angles to it, both of length 1.
+struct EdgePoint:
+    point: SurfacePoint
+    along: V3
+    inward: V3
+
+fn edge_point(s: Surface, edge: text, fraction: f64) -> Result<EdgePoint, text>:
+    val u0 = s.knots_u[s.degree_u]
+    val u1 = s.knots_u[s.knots_u.len() - s.degree_u - 1]
+    val v0 = s.knots_v[s.degree_v]
+    val v1 = s.knots_v[s.knots_v.len() - s.degree_v - 1]
+    var u = u0 + (u1 - u0) * fraction
+    var v = v0 + (v1 - v0) * fraction
+    if edge == "u0": u = u0
+    elif edge == "u1": u = u1
+    elif edge == "v0": v = v0
+    elif edge == "v1": v = v1
+    else: return Err("an edge is u0, u1, v0 or v1, not {edge}")
+    val p = surface_point(s, u, v)
+    surface_normal(p)?
+    val across = edge.starts_with("u")
+    val tangent = if across: p.dv else: p.du
+    val along = scale_v(tangent, 1.0 / length_v(tangent))
+    var into = if across: p.du else: p.dv
+    if edge.ends_with("1"): into = scale_v(into, -1.0)
+    val square = sub_v(into, scale_v(along, dot_v(into, along)))
+    Ok(EdgePoint(point: p, along: along, inward: scale_v(square, 1.0 / length_v(square))))
+
+fn larger(a: f64, b: f64) -> f64: if a > b: a else: b
+
+# Largest gaps over the samples. The normals are oriented from the two inward
+# directions, so the result does not depend on how either surface is
+# parametrised and a surface folded back on its neighbour measures 180.
+pub fn seam_gap(a: Surface, edge_a: text, b: Surface, edge_b: text, reversed: bool) -> Result<SeamGap, text>:
+    var position = 0.0
+    var angle = 0.0
+    var curvature = 0.0
+    for i in 0..SEAM_SAMPLES:
+        val t = (i as f64) / ((SEAM_SAMPLES - 1) as f64)
+        val p = edge_point(a, edge_a, t)?
+        val q = edge_point(b, edge_b, if reversed: 1.0 - t else: t)?
+        val along_b = if reversed: scale_v(q.along, -1.0) else: q.along
+        val na = cross_v(p.along, p.inward)
+        val nb = cross_v(q.inward, along_b)
+        position = larger(position, length_v(sub_v(p.point.at, q.point.at)))
+        angle = larger(angle, atan2_f64(length_v(cross_v(na, nb)), dot_v(na, nb)) * DEGREES)
+        curvature = larger(curvature, (normal_curvature(p.point, p.inward, na) - normal_curvature(q.point, q.inward, nb)).abs())
+    Ok(SeamGap(position_mm: position, normal_deg: angle, curvature_per_mm: curvature))

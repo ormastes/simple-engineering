@@ -1,0 +1,112 @@
+use std.spec
+use std.common.sdn.parser.{parse}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read_text, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.core.units.{LengthUnit}
+use engineering.core.model.{Revision, ChangeSet, Record, FeatureId, field, field_or, find_record, document_digest}
+use engineering.core.session.{Session}
+use engineering.core.storage.{encode_document, decode_document, stage_file}
+
+fn note(id: i64, value: text) -> Record:
+    Record(id: FeatureId(n: id), kind: "note", fields: [field("text", value)])
+
+fn put(id: i64, value: text) -> ChangeSet:
+    ChangeSet(label: "note {id}", puts: [note(id, value)], removes: [])
+
+fn text_of(s: Session, id: i64) -> text:
+    val r = find_record(s.doc, FeatureId(n: id))
+    if r.is_none(): return "<absent>"
+    field_or(r.unwrap(), "text", "")
+
+fn scratch(name: text) -> text:
+    dir_create_all("build/test")
+    "build/test/{name}"
+
+describe "revisioned transactions":
+    it "commits at the expected revision and refuses a stale one":
+        val s = Session.start("plan", LengthUnit.Millimetre)
+        expect(s.commit(Revision(n: 0), put(1, "a")).unwrap().n).to_equal(1)
+        val stale = s.commit(Revision(n: 0), put(1, "b"))
+        expect(stale.is_err()).to_equal(true)
+        expect(stale.unwrap_err()).to_contain("stale revision")
+        expect(text_of(s, 1)).to_equal("a")
+        expect(s.doc.revision.n).to_equal(1)
+
+    it "leaves the document unchanged when any part of a change set is invalid":
+        val s = Session.start("plan", LengthUnit.Millimetre)
+        s.commit(Revision(n: 0), put(1, "a"))
+        val bad = ChangeSet(label: "bad", puts: [note(2, "x")], removes: [FeatureId(n: 9)])
+        expect(s.commit(Revision(n: 1), bad).is_err()).to_equal(true)
+        expect(text_of(s, 2)).to_equal("<absent>")
+        expect(s.doc.revision.n).to_equal(1)
+
+    it "undoes and redoes edits, additions and removals in order":
+        val s = Session.start("plan", LengthUnit.Millimetre)
+        s.commit(Revision(n: 0), put(1, "a"))
+        s.commit(Revision(n: 1), put(2, "b"))
+        val before = document_digest(s.doc)
+        s.commit(Revision(n: 2), ChangeSet(label: "edit", puts: [note(2, "B")], removes: [FeatureId(n: 1)]))
+        expect(text_of(s, 1)).to_equal("<absent>")
+        expect(s.undo().unwrap()).to_equal("edit")
+        expect(document_digest(s.doc)).to_equal(before)
+        expect(s.doc.records[0].id.n).to_equal(1)
+        s.redo()
+        expect(text_of(s, 1)).to_equal("<absent>")
+        expect(text_of(s, 2)).to_equal("B")
+        expect(s.doc.revision.n).to_equal(5)
+        s.undo()
+        s.commit(Revision(n: 6), put(3, "c"))
+        expect(s.redo().is_err()).to_equal(true)
+
+describe "versioned storage":
+    it "saves and reopens every field, including reserved characters":
+        val path = scratch("roundtrip.sdn")
+        val s = Session.start("plan \"7\"", LengthUnit.Inch)
+        val odd = "a,b; c=d | \"q\" \\ 100% %2C #1\nline two \{x\} Größe 漢字"
+        s.commit(Revision(n: 0), put(4, odd))
+        expect(s.save(path).is_ok()).to_equal(true)
+        val t = Session.start("other", LengthUnit.Millimetre)
+        expect(t.open(path).unwrap().n).to_equal(1)
+        expect(text_of(t, 4)).to_equal(odd)
+        expect(t.doc.id.name).to_equal("plan \"7\"")
+        expect(t.doc.next_id).to_equal(5)
+        expect(document_digest(t.doc)).to_equal(document_digest(s.doc))
+        expect(file_exists("{path}.staged")).to_equal(false)
+
+    it "writes text that the SDK's own SDN parser accepts":
+        val s = Session.start("plan", LengthUnit.Millimetre)
+        s.commit(Revision(n: 0), put(1, "a, b"))
+        expect(parse(encode_document(s.doc)).is_ok()).to_equal(true)
+
+    it "keeps the last good file when a write is interrupted before the replace":
+        val path = scratch("interrupted.sdn")
+        val s = Session.start("plan", LengthUnit.Millimetre)
+        s.commit(Revision(n: 0), put(1, "good"))
+        s.save(path)
+        stage_file(path, "engineering_document:\n    format_ver")
+        val t = Session.start("x", LengthUnit.Millimetre)
+        expect(t.open(path).is_ok()).to_equal(true)
+        expect(text_of(t, 1)).to_equal("good")
+
+    it "refuses a file truncated at any line and keeps the open document":
+        val s = Session.start("plan", LengthUnit.Millimetre)
+        s.commit(Revision(n: 0), put(1, "good"))
+        val whole = encode_document(s.doc)
+        val path = scratch("truncated.sdn")
+        val lines = whole.split("\n")
+        var refused = 0
+        for keep in 0..(lines.len() - 1):
+            file_write(path, lines.slice(0, keep).join("\n"))
+            if s.open(path).is_err(): refused = refused + 1
+        expect(refused).to_equal(lines.len() - 1)
+        expect(text_of(s, 1)).to_equal("good")
+        expect(s.doc.revision.n).to_equal(1)
+
+    it "refuses an edited file and a newer format":
+        val s = Session.start("plan", LengthUnit.Millimetre)
+        s.commit(Revision(n: 0), put(1, "good"))
+        val whole = encode_document(s.doc)
+        expect(decode_document(whole.replace("good", "evil")).unwrap_err()).to_contain("seal")
+        val newer = decode_document(whole.replace("format_version: 1", "format_version: 2"))
+        expect(newer.unwrap_err()).to_contain("newer document format 2")
+        expect(decode_document("DXF").is_err()).to_equal(true)

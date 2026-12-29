@@ -1,0 +1,188 @@
+# Manufacturing release: what depends on what, a manifest with content
+# hashes, a review record bound to those hashes, and an offline bundle.
+#
+# A review names a person but does not authenticate them, and a bundle is for
+# offline review only. Its machining text cannot run a machine.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.core.slices.{part}
+use engineering.core.units.{unit_name}
+use engineering.core.model.{Document, FeatureId, Record, ChangeSet, field, field_or, records_of, escape_value, design_digest}
+use engineering.core.session.{Session}
+use engineering.core.storage.{encode_document, decode_document, read_text, replace_file}
+use engineering.app.args.{Args, word, option_or, need, only_options}
+use engineering.drafting.dxf_write.{write_dxf}
+use engineering.drafting.pdf.{plot_layout}
+use engineering.mech.part.{evaluate_part, plate_digest}
+use engineering.cam.commands.{job_program}
+use engineering.release.artifacts.{artifacts, artifact_name, artifact_content, is_stale, stale_artifacts}
+
+val RELEASE_VERBS = ["graph", "manifest", "review", "release-status", "release", "verify-bundle"]
+val MANIFEST_NAME = "manifest.sdn"
+
+struct BundleFile:
+    name: text
+    content: text
+
+# Parts whose present geometry the artifact is made from.
+fn parts_of_artifact(doc: Document, artifact: Record) -> [text]:
+    if artifact.kind == "drawing": return [field_or(artifact, "name", "")]
+    var kind = "stock"
+    var key = "name"
+    if artifact.kind == "bom":
+        kind = "occurrence"
+        key = "part"
+    var out: [text] = []
+    for r in records_of(doc, kind):
+        val name = field_or(r, key, "")
+        if not out.contains(name): out.push(name)
+    out
+
+fn dependency_graph(doc: Document) -> Result<text, text>:
+    var out: [text] = []
+    for p in records_of(doc, "part"):
+        val name = field_or(p, "name", "")
+        var users: [text] = []
+        for a in artifacts(doc):
+            if parts_of_artifact(doc, a).contains(name): users.push(artifact_name(a))
+        val digest = part(plate_digest(evaluate_part(doc, name)?), 0, 12)
+        val listed = if users.len() == 0: "nothing" else: users.join(" ")
+        out.push("part:{name}@{digest} -> {listed}")
+    Ok(out.join("\n"))
+
+fn require_current(doc: Document) -> Result<Nil, text>:
+    if artifacts(doc).len() == 0: return Err("there is nothing to release")
+    val stale = stale_artifacts(doc)
+    if stale.len() > 0:
+        val names = stale.map(\r: artifact_name(r)).join(" ")
+        return Err("stale: {names}; rebuild first")
+    Ok(nil)
+
+# Every file of the bundle except the manifest itself.
+fn bundle_files(doc: Document) -> Result<[BundleFile], text>:
+    var out = [BundleFile(name: "drawing.dxf", content: write_dxf(doc)?)]
+    val plotted = plot_layout(doc)?
+    out.push(BundleFile(name: "drawing.pdf", content: plotted.content))
+    for a in artifacts(doc):
+        val name = field_or(a, "name", "")
+        if a.kind == "bom": out.push(BundleFile(name: "bom.txt", content: field_or(a, "content", "") + "\n"))
+        if a.kind == "toolpath":
+            val program = job_program(doc, name)?
+            if sha256_text(program) != field_or(a, "program", ""): return Err("toolpath {name} does not reproduce; rebuild it")
+            out.push(BundleFile(name: "machining.simulation.txt", content: program))
+    Ok(out)
+
+fn manifest_text(doc: Document, files: [BundleFile]) -> Result<text, text>:
+    var out = "engineering_release:\n    format_version: 1\n    use: \"offline review, simulation only\"\n"
+    out = out + "    document_id: \"{escape_value(doc.id.name)}\"\n    unit: \"{unit_name(doc.unit)}\"\n    design: \"{design_digest(doc)}\"\n"
+    out = out + "parts |name, sha256|\n"
+    for p in records_of(doc, "part"):
+        val name = field_or(p, "name", "")
+        out = out + "    \"{escape_value(name)}\", \"{plate_digest(evaluate_part(doc, name)?)}\"\n"
+    out = out + "artifacts |name, source, sha256|\n"
+    for a in artifacts(doc):
+        out = out + "    \"{escape_value(artifact_name(a))}\", \"{field_or(a, "source", "")}\", \"{artifact_content(doc, a)}\"\n"
+    out = out + "files |name, sha256|\n"
+    for f in files: out = out + "    \"{f.name}\", \"{sha256_text(f.content)}\"\n"
+    Ok(out)
+
+fn present_manifest(doc: Document) -> Result<text, text>:
+    require_current(doc)?
+    manifest_text(doc, bundle_files(doc)?)
+
+fn latest_review(doc: Document) -> Record?:
+    val all = records_of(doc, "review")
+    if all.len() == 0: return None
+    Some(all[all.len() - 1])
+
+fn reviewed_hashes(doc: Document) -> [text]:
+    val review = latest_review(doc)
+    if review.is_none(): return []
+    field_or(review.unwrap(), "artifacts", "").split(" ")
+
+fn status_of(doc: Document, artifact: Record, reviewed: [text]) -> text:
+    if is_stale(doc, artifact): return "stale"
+    if reviewed.contains("{artifact_name(artifact)}@{artifact_content(doc, artifact)}"): return "current, reviewed"
+    "current, not reviewed"
+
+fn release_status(doc: Document) -> text:
+    val reviewed = reviewed_hashes(doc)
+    var out: [text] = []
+    for a in artifacts(doc): out.push("{artifact_name(a)}: {status_of(doc, a, reviewed)}")
+    match release_error(doc):
+        case Some(why): out.push("release: blocked, {why}")
+        case None: out.push("release: allowed")
+    out.join("\n")
+
+fn release_error(doc: Document) -> text?:
+    val manifest = present_manifest(doc)
+    if manifest.is_err(): return Some(manifest.unwrap_err())
+    val review = latest_review(doc)
+    if review.is_none(): return Some("no review")
+    if field_or(review.unwrap(), "manifest", "") != sha256_text(manifest.unwrap()): return Some("the review is for another manifest")
+    None
+
+fn add_review(s: Session, args: Args) -> Result<text, text>:
+    only_options(args, ["by", "date"])?
+    val by = need(args, "by")?
+    if by == "": return Err("by= names the reviewer")
+    val hash = sha256_text(present_manifest(s.doc)?)
+    var covered: [text] = []
+    for a in artifacts(s.doc): covered.push("{artifact_name(a)}@{artifact_content(s.doc, a)}")
+    val put = Record(id: FeatureId(n: s.doc.next_id), kind: "review", fields: [field("by", by), field("date", option_or(args, "date", "")), field("manifest", hash), field("artifacts", covered.join(" "))])
+    s.commit(s.doc.revision, ChangeSet(label: "review by {by}", puts: [put], removes: []))?
+    Ok("reviewed {covered.len()} artifacts, manifest {hash}")
+
+fn write_bundle(s: Session, folder: text) -> Result<text, text>:
+    if folder == "": return Err("release needs a folder")
+    val blocked = release_error(s.doc)
+    if val why = blocked: return Err("release blocked: {why}")
+    val files = bundle_files(s.doc)?
+    val manifest = manifest_text(s.doc, files)?
+    val taken = "{folder}/{MANIFEST_NAME}"
+    if file_exists(taken) and not file_read_text(taken).starts_with(manifest + "review:\n"): return Err("{folder} already holds another release")
+    # The manifest is written last, so without it nothing here is known to be ours.
+    if not file_exists(taken):
+        for name in files.map(\f: f.name) + ["document.sdn"]:
+            if file_exists("{folder}/{name}"): return Err("will not replace {folder}/{name}: no release wrote it")
+    if not dir_create_all(folder): return Err("cannot create {folder}")
+    for f in files: replace_file("{folder}/{f.name}", f.content)?
+    val review = latest_review(s.doc).unwrap()
+    replace_file("{folder}/document.sdn", encode_document(s.doc))?
+    val note = "review:\n    by: \"{escape_value(field_or(review, "by", ""))}\"\n    date: \"{escape_value(field_or(review, "date", ""))}\"\n    manifest: \"{sha256_text(manifest)}\"\n    authenticated: false\n"
+    replace_file("{folder}/{MANIFEST_NAME}", manifest + note)?
+    verify_bundle(folder)
+
+# Re-reads a bundle from disk and checks every hash it states.
+pub fn verify_bundle(folder: text) -> Result<text, text>:
+    val whole = read_text("{folder}/{MANIFEST_NAME}")?
+    val halves = whole.split("review:\n")
+    if halves.len() != 2 or not halves[0].starts_with("engineering_release:\n"): return Err("damaged manifest")
+    val wanted = "    manifest: \"{sha256_text(halves[0])}\""
+    if not halves[1].split("\n").contains(wanted): return Err("the review does not match the manifest")
+    val tables = halves[0].split("files |name, sha256|\n")
+    if tables.len() != 2: return Err("damaged manifest: no files")
+    var count = 0
+    for line in tables[1].split("\n"):
+        if line == "": continue
+        val cells = line.trim().replace("\"", "").split(", ")
+        if cells.len() != 2 or cells[0].contains("/") or cells[0].contains("\\") or cells[0].contains(".."): return Err("damaged manifest: {line}")
+        val content = read_text("{folder}/{cells[0]}")?
+        if sha256_text(content) != cells[1]: return Err("{cells[0]} does not match the manifest")
+        count = count + 1
+    if count == 0: return Err("damaged manifest: no files")
+    val doc = decode_document(read_text("{folder}/document.sdn")?)?
+    if not halves[0].contains("    design: \"{design_digest(doc)}\"\n"): return Err("document.sdn is another design")
+    Ok("bundle {folder}: {count} files match the reviewed manifest")
+
+pub fn run_release(s: Session, args: Args) -> Result<text, text>:
+    val verb = word(args, 0)
+    if verb == "review": return add_review(s, args)
+    only_options(args, [])?
+    if verb == "graph": return dependency_graph(s.doc)
+    if verb == "manifest": return present_manifest(s.doc)
+    if verb == "release-status": return Ok(release_status(s.doc))
+    if verb == "release": return write_bundle(s, word(args, 1))
+    verify_bundle(word(args, 1))

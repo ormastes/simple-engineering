@@ -1,0 +1,381 @@
+# DXF AC1015 ASCII reader for the declared entity subset.
+#
+# Everything the drafting model cannot hold is listed as a loss with its line
+# number, with two exceptions that are not listed: the own position, height and
+# rotation of an ATTRIB, and the text position of a DIMENSION. Layer lineweight
+# and BLOCK header groups are not checked either.
+# Header variables, text styles, views and plot settings are outside the
+# declared profile and are not listed one by one.
+
+use engineering.core.slices.{part}
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, unit_nm, scale_decimal, parse_whole, MICRODEG}
+use engineering.core.geom.{Point2, point_nm, normalize_angle}
+use engineering.core.model.{Document, DocumentId, FeatureId, Revision, Record, new_document}
+use engineering.drafting.entities.{Entity, Shape, AttributeValue, Block, Layer, Layout, entity_record, entity_error, layer_record, block_record, layout_record, layout_error}
+use engineering.drafting.dxf_write.{DXF_VERSION, unit_of_dxf_code}
+
+struct Pair:
+    code: i64
+    value: text
+    line: i64
+
+# One DXF object: its type, and its group codes up to the next code 0.
+struct Item:
+    kind: text
+    line: i64
+    pairs: [Pair]
+
+struct Loss:
+    line: i64
+    what: text
+
+struct DxfImport:
+    records: [Record]
+    unit: LengthUnit
+    losses: [Loss]
+
+fn read_pairs(source: text) -> Result<[Pair], text>:
+    val lines = source.replace("\r\n", "\n").split("\n")
+    var count = lines.len()
+    if count > 0 and lines[count - 1] == "": count = count - 1
+    if count % 2 != 0: return Err("truncated DXF: a group code has no value")
+    var out: [Pair] = []
+    var i = 0
+    while i < count:
+        val code = parse_whole(lines[i].trim())
+        if code.is_none(): return Err("line {i + 1}: expected a DXF group code")
+        out.push(Pair(code: code.unwrap(), value: lines[i + 1], line: i + 1))
+        i = i + 2
+    if out.len() == 0: return Err("empty DXF file")
+    val last = out[out.len() - 1]
+    if last.code != 0 or last.value.trim() != "EOF": return Err("truncated DXF: no EOF")
+    Ok(out)
+
+fn group_items(pairs: [Pair]) -> [Item]:
+    var out: [Item] = []
+    var i = 0
+    while i < pairs.len():
+        val head = pairs[i]
+        var body: [Pair] = []
+        i = i + 1
+        while i < pairs.len() and pairs[i].code != 0:
+            body.push(pairs[i])
+            i = i + 1
+        out.push(Item(kind: head.value.trim(), line: head.line, pairs: body))
+    out
+
+fn first(item: Item, code: i64) -> text?:
+    for p in item.pairs:
+        if p.code == code: return Some(p.value)
+    None
+
+fn first_or(item: Item, code: i64, fallback: text) -> text:
+    first(item, code) ?? fallback
+
+fn from_dxf_text(raw: text) -> text:
+    val parts = raw.split("\\U+")
+    var out = parts[0]
+    for i in 1..parts.len():
+        val code = if parts[i].len() >= 4: hex_value(part(parts[i], 0, 4)) else: -1
+        if code < 0: out = out + "\\U+" + parts[i]
+        else: out = out + code.to_char() + part(parts[i], 4, parts[i].len())
+    out
+
+fn hex_value(raw: text) -> i64:
+    var out = 0
+    for c in raw.to_upper().chars():
+        val at = "0123456789ABCDEF".index_of(c.to_text())
+        if at < 0: return -1
+        out = out * 16 + at
+    out
+
+fn is_zero(raw: text) -> bool:
+    match scale_decimal(raw, 1000000000):
+        case Ok(v): v.value == 0
+        case Err(_): false
+
+fn is_one(raw: text) -> bool:
+    match scale_decimal(raw, 1000000000):
+        case Ok(v): v.value == 1000000000
+        case Err(_): false
+
+class Reader:
+    unit: LengthUnit
+    losses: [Loss]
+    records: [Record]
+    doc: Document
+    layer_names: [text]
+
+    me lose(line: i64, what: text):
+        self.losses.push(Loss(line: line, what: what))
+
+    me add(record: Record):
+        self.records.push(record)
+        self.doc = Document(id: self.doc.id, unit: self.doc.unit, revision: self.doc.revision, next_id: self.doc.next_id + 1, records: self.records)
+
+    fn next_id() -> FeatureId:
+        FeatureId(n: self.doc.next_id)
+
+    fn len(item: Item, code: i64) -> Result<ExactLength, text>:
+        val raw = first(item, code)
+        if raw.is_none(): return Err("line {item.line}: {item.kind} has no group {code}")
+        match scale_decimal(raw.unwrap(), unit_nm(self.unit)):
+            case Ok(v): Ok(ExactLength(nm: v.value))
+            case Err(e): Err("line {item.line}: {item.kind} group {code}: {e}")
+
+    fn point(item: Item, code: i64) -> Result<Point2, text>:
+        Ok(Point2(x: self.len(item, code)?, y: self.len(item, code + 10)?))
+
+    fn angle(item: Item, code: i64) -> Result<ExactAngle, text>:
+        match scale_decimal(first_or(item, code, "0"), MICRODEG):
+            case Ok(v): Ok(normalize_angle(ExactAngle(udeg: v.value)))
+            case Err(e): Err("line {item.line}: {item.kind} group {code}: {e}")
+
+    # Reports every group the model does not hold and that is not a default.
+    me check(item: Item, known: [i64]):
+        var depth = 0
+        for p in item.pairs:
+            if p.code == 102:
+                depth = if p.value.trim().starts_with("\{"): 1 else: 0
+            elif depth == 0 and not known.contains(p.code) and not default_group(item.kind, p):
+                self.lose(p.line, "{item.kind} group {p.code} = {p.value.trim()}")
+
+    me need_layer(name: text):
+        if name == "0" or self.layer_names.contains(name): return
+        self.layer_names.push(name)
+        self.add(layer_record(self.next_id(), Layer(name: name, color: 7, linetype: "CONTINUOUS")))
+
+    me keep(item: Item, block: text, shape: Shape):
+        val layer = from_dxf_text(first_or(item, 8, "0"))
+        self.need_layer(layer)
+        val e = Entity(id: self.next_id(), layer: layer, block: block, origin: "", shape: shape)
+        val problem = entity_error(self.doc, e)
+        if val why = problem: self.lose(item.line, "{item.kind}: {why}")
+        else: self.add(entity_record(e))
+
+    me read_entities(items: [Item], block: text) -> Result<Nil, text>:
+        var i = 0
+        while i < items.len():
+            val item = items[i]
+            i = i + 1
+            val kind = item.kind
+            if first_or(item, 67, "0").trim() == "1" and kind != "VIEWPORT":
+                self.lose(item.line, "{kind} in paper space")
+            elif kind == "LINE":
+                self.check(item, [10, 20, 11, 21])
+                self.keep(item, block, Shape.Line(self.point(item, 10)?, self.point(item, 11)?))
+            elif kind == "CIRCLE":
+                self.check(item, [10, 20, 40])
+                self.keep(item, block, Shape.Circle(self.point(item, 10)?, self.len(item, 40)?))
+            elif kind == "ARC":
+                self.check(item, [10, 20, 40, 50, 51])
+                self.keep(item, block, Shape.Arc(self.point(item, 10)?, self.len(item, 40)?, self.angle(item, 50)?, self.angle(item, 51)?))
+            elif kind == "LWPOLYLINE":
+                self.check(item, [10, 20, 90, 70])
+                self.read_polyline(item, block)?
+            elif kind == "TEXT":
+                self.check(item, [10, 20, 40, 1])
+                self.keep(item, block, Shape.Label(self.point(item, 10)?, self.len(item, 40)?, from_dxf_text(first_or(item, 1, ""))))
+            elif kind == "ATTDEF":
+                self.check(item, [10, 20, 40, 1, 2, 3])
+                if first_or(item, 3, "") != first_or(item, 2, "") and first_or(item, 3, "") != "": self.lose(item.line, "ATTDEF prompt {first_or(item, 3, "")}")
+                self.keep(item, block, Shape.AttributeSlot(from_dxf_text(first_or(item, 2, "")), self.point(item, 10)?, self.len(item, 40)?, from_dxf_text(first_or(item, 1, ""))))
+            elif kind == "DIMENSION":
+                self.read_dimension(item, block)?
+            elif kind == "INSERT":
+                self.check(item, [2, 10, 20, 50, 66])
+                var attributes: [AttributeValue] = []
+                if first_or(item, 66, "0").trim() == "1":
+                    while i < items.len() and items[i].kind == "ATTRIB":
+                        self.check(items[i], [10, 20, 40, 1, 2, 50])
+                        attributes.push(AttributeValue(tag: from_dxf_text(first_or(items[i], 2, "")), value: from_dxf_text(first_or(items[i], 1, ""))))
+                        i = i + 1
+                    if i < items.len() and items[i].kind == "SEQEND": i = i + 1
+                self.keep(item, block, Shape.Insert(from_dxf_text(first_or(item, 2, "")), self.point(item, 10)?, self.angle(item, 50)?, attributes))
+            elif kind == "VIEWPORT":
+                pass_do_nothing
+            else:
+                self.lose(item.line, "{kind} entity on layer {first_or(item, 8, "0").trim()}")
+        Ok(nil)
+
+    me read_polyline(item: Item, block: text) -> Result<Nil, text>:
+        var points: [Point2] = []
+        var x: ExactLength? = None
+        for p in item.pairs:
+            if p.code == 10 or p.code == 20:
+                val scaled = scale_decimal(p.value, unit_nm(self.unit))
+                if scaled.is_err(): return Err("line {p.line}: {scaled.unwrap_err()}")
+                val v = ExactLength(nm: scaled.unwrap().value)
+                if p.code == 10: x = Some(v)
+                elif val held = x: points.push(Point2(x: held, y: v))
+        val flags = first_or(item, 70, "0").trim()
+        if flags != "0" and flags != "1": self.lose(item.line, "LWPOLYLINE flags {flags}")
+        self.keep(item, block, Shape.Polyline(points, flags == "1" or flags == "129"))
+        Ok(nil)
+
+    me read_dimension(item: Item, block: text) -> Result<Nil, text>:
+        val kind = parse_whole(first_or(item, 70, "0").trim()) ?? -1
+        val angle = self.angle(item, 50)?
+        val quarter = 90000000
+        if kind < 0 or kind % 16 != 0 or angle.udeg % quarter != 0:
+            self.lose(item.line, "DIMENSION of type {kind} at {angle.udeg / 1000000} degrees")
+            return Ok(nil)
+        val shown = first_or(item, 1, "").trim()
+        if shown != "" and shown != "<>": self.lose(item.line, "DIMENSION text override {shown}")
+        self.check(item, [2, 10, 20, 11, 21, 70, 1, 13, 23, 14, 24, 50, 42])
+        self.keep(item, block, Shape.Dimension(self.point(item, 13)?, self.point(item, 14)?, self.point(item, 10)?, angle.udeg % (2 * quarter) == quarter))
+        Ok(nil)
+
+    me read_layers(items: [Item]):
+        for item in items:
+            if item.kind != "LAYER": continue
+            val name = from_dxf_text(first_or(item, 2, ""))
+            val color = parse_whole(first_or(item, 62, "7").trim()) ?? 7
+            val linetype = first_or(item, 6, "Continuous").trim().to_upper()
+            val flags = first_or(item, 70, "0").trim()
+            if flags != "0": self.lose(item.line, "layer {name} state {flags}")
+            if color < 0: self.lose(item.line, "layer {name} is switched off")
+            if linetype != "CONTINUOUS" and linetype != "HIDDEN": self.lose(item.line, "layer {name} linetype {linetype}")
+            if first_or(item, 290, "1").trim() != "1": self.lose(item.line, "layer {name} does not plot")
+            if name == "0" and color == 7 and linetype == "CONTINUOUS": continue
+            self.layer_names.push(name)
+            self.add(layer_record(self.next_id(), Layer(name: name, color: if color < 0: 0 - color else: color, linetype: if linetype == "HIDDEN": "HIDDEN" else: "CONTINUOUS")))
+
+    me read_blocks(items: [Item]) -> Result<Nil, text>:
+        var i = 0
+        while i < items.len():
+            val head = items[i]
+            i = i + 1
+            if head.kind != "BLOCK": continue
+            var body: [Item] = []
+            while i < items.len() and items[i].kind != "ENDBLK":
+                body.push(items[i])
+                i = i + 1
+            val name = from_dxf_text(first_or(head, 2, ""))
+            val upper = name.to_upper()
+            if upper.starts_with("*D") or upper.starts_with("*MODEL_SPACE"): continue
+            if upper.starts_with("*PAPER_SPACE"):
+                for e in body:
+                    if e.kind != "VIEWPORT": self.lose(e.line, "{e.kind} in paper space")
+                continue
+            val flags = parse_whole(first_or(head, 70, "0").trim()) ?? 0
+            if upper.starts_with("*") or flags % 4 > 2 or flags >= 4:
+                self.lose(head.line, "block {name} (anonymous or external)")
+                continue
+            self.add(block_record(self.next_id(), Block(name: name, base: self.point(head, 10)?)))
+            self.read_entities(body, name)?
+        Ok(nil)
+
+    # The one paper layout: size from its LAYOUT object, scale from viewport 2.
+    me read_layout(objects: [Item], entities: [Item]) -> Result<Nil, text>:
+        var sheets: [Item] = []
+        for item in objects:
+            if item.kind == "LAYOUT" and layout_name(item) != "Model": sheets.push(item)
+        if sheets.len() == 0: return Ok(nil)
+        if sheets.len() > 1: self.lose(sheets[1].line, "{sheets.len() - 1} more paper layout(s)")
+        var views: [Item] = []
+        for item in entities:
+            if item.kind == "VIEWPORT" and first_or(item, 69, "1").trim() != "1": views.push(item)
+        if views.len() == 0: return Ok(nil)
+        if views.len() > 1: self.lose(views[1].line, "{views.len() - 1} more layout view(s)")
+        val sheet = sheets[0]
+        val view = views[0]
+        val w = (scale_decimal(first_or(view, 40, "0"), 1000000)?).value
+        val h = (scale_decimal(first_or(view, 41, "0"), 1000000)?).value
+        val cx2 = (scale_decimal(first_or(view, 10, "0"), 2000000)?).value
+        val cy2 = (scale_decimal(first_or(view, 20, "0"), 2000000)?).value
+        val span = (self.len(view, 45)?).nm
+        if h <= 0 or span <= 0:
+            self.lose(view.line, "layout view without a scale")
+            return Ok(nil)
+        val g = common_divisor(h, span)
+        val layout = Layout(name: layout_name(sheet), paper_w: ExactLength(nm: (scale_decimal(first_or(sheet, 44, "0"), 1000000)?).value), paper_h: ExactLength(nm: (scale_decimal(first_or(sheet, 45, "0"), 1000000)?).value), scale_paper: h / g, scale_model: span / g, view_at: point_nm((cx2 - w) / 2, (cy2 - h) / 2), view_w: ExactLength(nm: w), view_h: ExactLength(nm: h), center: Point2(x: self.len(view, 12)?, y: self.len(view, 22)?))
+        if val why = layout_error(layout): self.lose(view.line, "layout {layout.name}: {why}")
+        else: self.add(layout_record(self.next_id(), layout))
+        Ok(nil)
+
+fn common_divisor(a: i64, b: i64) -> i64:
+    var x = a
+    var y = b
+    while y != 0:
+        val r = x % y
+        x = y
+        y = r
+    x
+
+# Group 1 appears twice in a LAYOUT: the page setup name, then the layout name.
+fn layout_name(item: Item) -> text:
+    var inside = false
+    for p in item.pairs:
+        if p.code == 100 and p.value.trim() == "AcDbLayout": inside = true
+        elif inside and p.code == 1: return from_dxf_text(p.value)
+    ""
+
+# True for bookkeeping groups and for groups that carry their default value.
+# The same number means different things in different entities, so scale and
+# width groups are decided per entity.
+fn default_group(kind: text, p: Pair) -> bool:
+    val v = p.value.trim()
+    val c = p.code
+    if [5, 8, 100, 330, 360, 410, 999].contains(c): return true
+    if c == 6: return v.to_upper() == "BYLAYER"
+    if c == 62: return v == "256"
+    if c == 370: return v == "-1"
+    if c == 3 or c == 7: return v.to_upper() == "STANDARD"
+    if c == 40 or c == 41 or c == 42 or c == 43:
+        return if kind == "LWPOLYLINE": is_zero(v) else: is_one(v)
+    if c == 48 or c == 230: return is_one(v)
+    if kind == "INSERT" and (c == 70 or c == 71): return v == "1"
+    if kind == "DIMENSION" and c == 71: return v == "5"
+    if kind == "DIMENSION" and c == 72: return v == "1"
+    if c == 280: return v == "0" or v == "1"
+    if [60, 67, 70, 71, 72, 73, 74, 440].contains(c): return v == "0"
+    if [30, 31, 33, 34, 38, 39, 51, 52, 53, 210, 220, 44, 45, 50, 11, 21, 12, 22, 32].contains(c): return is_zero(v)
+    false
+
+val BOOKKEEPING_OBJECTS = ["DICTIONARY", "LAYOUT", "PLOTSETTINGS", "ACDBDICTIONARYWDFLT", "ACDBPLACEHOLDER", "MLINESTYLE", "SCALE", "MATERIAL", "VISUALSTYLE", "TABLESTYLE", "MLEADERSTYLE", "DICTIONARYVAR", "SORTENTSTABLE"]
+
+fn section(items: [Item], name: text) -> [Item]:
+    var out: [Item] = []
+    var inside = false
+    for item in items:
+        if item.kind == "SECTION": inside = first_or(item, 2, "").trim() == name
+        elif item.kind == "ENDSEC": inside = false
+        elif inside: out.push(item)
+    out
+
+fn header_text(items: [Item], name: text) -> text?:
+    for item in items:
+        if item.kind == "SECTION" and first_or(item, 2, "").trim() == "HEADER":
+            for i in 0..(item.pairs.len() - 1):
+                if item.pairs[i].code == 9 and item.pairs[i].value.trim() == name: return Some(item.pairs[i + 1].value.trim())
+    None
+
+# `assumed` is used only for a file that states no unit.
+pub fn read_dxf(source: text, assumed: LengthUnit?) -> Result<DxfImport, text>:
+    val items = group_items(read_pairs(source)?)
+    val version = header_text(items, "$ACADVER") ?? "none"
+    if version != DXF_VERSION: return Err("DXF version {version} is not supported; this program reads {DXF_VERSION}")
+    val code = parse_whole(header_text(items, "$INSUNITS") ?? "0") ?? -1
+    var unit = LengthUnit.Millimetre
+    if code == 0:
+        if assumed.is_none(): return Err("the DXF file states no unit ($INSUNITS 0); give assume=")
+        unit = assumed.unwrap()
+    else:
+        val stated = unit_of_dxf_code(code)
+        if stated.is_none(): return Err("DXF unit code {code} is not supported")
+        unit = stated.unwrap()
+    val r = Reader(unit: unit, losses: [], records: [], doc: new_document("import", unit), layer_names: [])
+    r.read_layers(section(items, "TABLES"))
+    r.read_blocks(section(items, "BLOCKS"))?
+    r.read_entities(section(items, "ENTITIES"), "")?
+    val objects = section(items, "OBJECTS")
+    r.read_layout(objects, section(items, "ENTITIES"))?
+    for o in objects:
+        if not BOOKKEEPING_OBJECTS.contains(o.kind): r.lose(o.line, "{o.kind} object")
+    Ok(DxfImport(records: r.records, unit: unit, losses: r.losses))
+
+pub fn losses_text(losses: [Loss]) -> text:
+    var out: [text] = []
+    for l in losses: out.push("line {l.line}: {l.what}")
+    out.join("; ")

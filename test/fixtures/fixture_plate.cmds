@@ -1,0 +1,33 @@
+# Original fixture: a small aluminium fixture plate, 40 x 30 x 8, with two
+# 4 mm holes and one pocket, machined from a 46 x 36 x 9 blank.
+new fixture-plate unit=mm
+param W 40
+param T 8
+param DEEP 3
+material ALU density=2700
+part PLATE material=ALU
+point PLATE p1 at=0,0
+point PLATE p2 at=30,1
+point PLATE p3 at=31,20
+point PLATE p4 at=1,21
+constrain PLATE coincident a=p1 b=origin
+constrain PLATE horizontal a=p1 b=p2
+constrain PLATE vertical a=p2 b=p3
+constrain PLATE horizontal a=p4 b=p3
+constrain PLATE vertical a=p1 b=p4
+constrain PLATE distance a=p1 b=p2 value=W
+constrain PLATE distance a=p2 b=p3 value=30
+plate PLATE outline=p1,p2,p3,p4 thickness=T
+hole PLATE h1 x=6 y=6 diameter=4
+hole PLATE h2 x=W-6 y=24 diameter=4
+pocket PLATE k1 x=12 y=8 width=16 height=14 corner=3 depth=DEEP
+machine VM3 travel=200,150,120
+stock PLATE low=-3,-3,0 high=43,33,9 origin=60,50,20 clearance=15 cell=1
+fixture jaw-left low=-20,5,-10 high=-8,25,6
+fixture jaw-right low=48,5,-10 high=60,25,6
+tool EM6 kind=endmill diameter=6 flute=12 stickout=25 holder=20
+tool DR4 kind=drill diameter=4 flute=20 stickout=30 holder=20
+operation top kind=face tool=EM6 feed=600 stepdown=1 stepover=4
+operation relief kind=pocket tool=EM6 feed=400 stepdown=1.5 stepover=4 feature=k1
+operation holes kind=drill tool=DR4 feed=150 feature=h1,h2
+operation outside kind=profile tool=EM6 feed=500 stepdown=4

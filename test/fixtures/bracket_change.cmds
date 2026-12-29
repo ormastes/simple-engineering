@@ -1,0 +1,16 @@
+# Runs after bracket.cmds in the same session: one parameter changes all.
+sketch BASE
+measure BASE
+assembly
+stale
+set W 150
+stale
+rebuild
+measure BASE
+assembly
+show-bom
+export-dxf build/bracket-150.dxf
+plot build/bracket-150.pdf
+refuse set EDGE 4
+refuse boolean BASE
+refuse export-step build/bracket.step

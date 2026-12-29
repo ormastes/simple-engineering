@@ -1,0 +1,125 @@
+# Surface commands: hold B-spline curves and surfaces and measure them.
+
+use engineering.core.units.{parse_length, parse_whole, scale_decimal}
+use engineering.core.geom.{six_places}
+use engineering.core.model.{Document, FeatureId, Record, ChangeSet, field, field_or, find_named}
+use engineering.core.session.{Session}
+use engineering.app.args.{Args, word, option_or, need, only_options}
+use engineering.surface.bspline.{V3, Curve, Surface, uniform_knots, knots_error, curve_derivative, curve_curvature, surface_point, surface_normal}
+use engineering.surface.seam.{seam_gap}
+
+val SURFACE_VERBS = ["curve", "surface", "evaluate-curve", "evaluate-surface", "seam"]
+
+# "x,y,z;x,y,z" in the command unit, kept as whole nanometres.
+fn stored_poles(args: Args) -> Result<text, text>:
+    var out: [text] = []
+    for raw in (need(args, "poles")?).split(";"):
+        val parts = raw.split(",")
+        if parts.len() != 3: return Err("expected x,y,z: {raw}")
+        var cells: [text] = []
+        for p in parts: cells.push("{(parse_length(p, args.unit)?).nm}")
+        out.push(cells.join(","))
+    Ok(out.join(";"))
+
+fn read_poles(r: Record) -> Result<[V3], text>:
+    var out: [V3] = []
+    for raw in field_or(r, "poles", "").split(";"):
+        var mm: [f64] = []
+        for cell in raw.split(","):
+            val n = parse_whole(cell)
+            if n.is_none(): return Err("record {r.id.n} has a damaged pole")
+            mm.push((n.unwrap() as f64) / 1000000.0)
+        if mm.len() != 3: return Err("record {r.id.n} has a damaged pole")
+        out.push(V3(x: mm[0], y: mm[1], z: mm[2]))
+    Ok(out)
+
+# One whole number for a curve, "u,v" for a surface.
+fn wholes(raw: text, count: i64) -> Result<[i64], text>:
+    var out: [i64] = []
+    for cell in raw.split(","):
+        val n = parse_whole(cell)
+        if n.is_none(): return Err("{cell} is not a whole number")
+        out.push(n.unwrap())
+    if out.len() != count: return Err("expected {count} values: {raw}")
+    Ok(out)
+
+fn curve_of(r: Record) -> Result<Curve, text>:
+    val degree = wholes(field_or(r, "degree", ""), 1)?
+    val poles = read_poles(r)?
+    val knots = uniform_knots(degree[0], poles.len())
+    val problem = knots_error(degree[0], poles.len(), knots)
+    if val why = problem: return Err(why)
+    Ok(Curve(degree: degree[0], knots: knots, poles: poles))
+
+fn surface_of(r: Record) -> Result<Surface, text>:
+    val degree = wholes(field_or(r, "degree", ""), 2)?
+    val size = wholes(field_or(r, "size", ""), 2)?
+    val poles = read_poles(r)?
+    if size[0] < 1 or size[1] < 1 or poles.len() != size[0] * size[1]: return Err("size= does not match the {poles.len()} poles")
+    var knots: [[f64]] = []
+    for k in 0..2:
+        val one = uniform_knots(degree[k], size[k])
+        val problem = knots_error(degree[k], size[k], one)
+        if val why = problem: return Err(why)
+        knots.push(one)
+    Ok(Surface(degree_u: degree[0], degree_v: degree[1], knots_u: knots[0], knots_v: knots[1], poles: poles))
+
+fn named(doc: Document, kind: text, name: text) -> Result<Record, text>:
+    val r = find_named(doc, kind, name)
+    if r.is_none(): return Err("no {kind} {name}")
+    Ok(r.unwrap())
+
+# Parameters from 0 to 1.
+fn parameters(args: Args, count: i64) -> Result<[f64], text>:
+    var out: [f64] = []
+    for cell in (need(args, "at")?).split(","):
+        val scaled = (scale_decimal(cell, 1000000)?).value
+        if scaled < 0 or scaled > 1000000: return Err("at= is from 0 to 1")
+        out.push((scaled as f64) / 1000000.0)
+    if out.len() != count: return Err("expected {count} parameters in at=")
+    Ok(out)
+
+fn shown_v(p: V3) -> text:
+    "{six_places(p.x)}, {six_places(p.y)}, {six_places(p.z)}"
+
+fn store(s: Session, args: Args, kind: text) -> Result<text, text>:
+    val name = word(args, 1)
+    if name == "" or name.contains(" ") or name.contains("."): return Err("{kind} needs a name without spaces or dots")
+    if find_named(s.doc, kind, name).is_some(): return Err("{kind} {name} already exists")
+    var fields = [field("name", name), field("degree", need(args, "degree")?), field("poles", stored_poles(args)?)]
+    if kind == "surface": fields.push(field("size", need(args, "size")?))
+    val r = Record(id: FeatureId(n: s.doc.next_id), kind: kind, fields: fields)
+    if kind == "surface": surface_of(r)?
+    else: curve_of(r)?
+    s.commit(s.doc.revision, ChangeSet(label: "{kind} {name}", puts: [r], removes: []))?
+    Ok("{kind} {r.id.n}")
+
+fn seam(doc: Document, args: Args) -> Result<text, text>:
+    val a = (need(args, "a")?).split(".")
+    val b = (need(args, "b")?).split(".")
+    if a.len() != 2 or b.len() != 2: return Err("a= and b= are SURFACE.edge")
+    val reversed = option_or(args, "reversed", "no")
+    if reversed != "yes" and reversed != "no": return Err("reversed= is yes or no")
+    val g = seam_gap(surface_of(named(doc, "surface", a[0])?)?, a[1], surface_of(named(doc, "surface", b[0])?)?, b[1], reversed == "yes")?
+    Ok("largest sampled gaps: position {six_places(g.position_mm)} mm, normal {six_places(g.normal_deg)} deg, curvature {six_places(g.curvature_per_mm)} 1/mm")
+
+pub fn run_surface(s: Session, args: Args) -> Result<text, text>:
+    val verb = word(args, 0)
+    if verb == "curve":
+        only_options(args, ["degree", "poles"])?
+        return store(s, args, "curve")
+    if verb == "surface":
+        only_options(args, ["degree", "size", "poles"])?
+        return store(s, args, "surface")
+    if verb == "seam":
+        only_options(args, ["a", "b", "reversed"])?
+        return seam(s.doc, args)
+    only_options(args, ["at"])?
+    if verb == "evaluate-curve":
+        val c = curve_of(named(s.doc, "curve", word(args, 1))?)?
+        val u = parameters(args, 1)?
+        return Ok("point {shown_v(curve_derivative(c, u[0], 0))} mm, curvature {six_places(curve_curvature(c, u[0])?)} 1/mm")
+    val f = surface_of(named(s.doc, "surface", word(args, 1))?)?
+    val at = parameters(args, 2)?
+    val p = surface_point(f, at[0], at[1])
+    Ok("point {shown_v(p.at)} mm, normal {shown_v(surface_normal(p)?)}")

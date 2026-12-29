@@ -1,0 +1,90 @@
+# One machining job: machine limits, stock, fixtures, tools and operations.
+# All positions are in the part frame; `origin` is where the part origin sits
+# in the machine frame of the virtual three-axis mill.
+
+use std.common.crypto.sha256.{sha256_text}
+use engineering.core.units.{ExactLength}
+use engineering.core.geom.{Point2, point_nm}
+use engineering.core.model.{Document, Record, Field, length_field, field_or, field_length, find_named, records_of, record_text}
+use engineering.mech.part.{Plate, evaluate_part, plate_digest}
+
+struct Point3:
+    x: i64
+    y: i64
+    z: i64
+
+# Axis-aligned box in the part frame, in nanometres.
+struct Block3:
+    name: text
+    low: Point3
+    high: Point3
+
+struct Setup:
+    plate: Plate
+    geometry: text
+    travel: Point3
+    stock: Block3
+    origin: Point3
+    clearance: i64
+    cell: i64
+    fixtures: [Block3]
+
+struct Tool:
+    name: text
+    kind: text
+    diameter: i64
+    flute: i64
+    stickout: i64
+    holder: i64
+
+struct Operation:
+    name: text
+    kind: text
+    tool: Tool
+    feed: i64
+    stepdown: i64
+    stepover: i64
+    feature: text
+
+val OPERATION_KINDS = ["face", "pocket", "profile", "drill"]
+
+pub fn point3_fields(name: text, p: Point3) -> [Field]:
+    [length_field("{name}_x", ExactLength(nm: p.x)), length_field("{name}_y", ExactLength(nm: p.y)), length_field("{name}_z", ExactLength(nm: p.z))]
+
+fn point3_of(r: Record, name: text) -> Result<Point3, text>:
+    Ok(Point3(x: (field_length(r, "{name}_x")?).nm, y: (field_length(r, "{name}_y")?).nm, z: (field_length(r, "{name}_z")?).nm))
+
+fn block_of(r: Record) -> Result<Block3, text>:
+    Ok(Block3(name: field_or(r, "name", ""), low: point3_of(r, "low")?, high: point3_of(r, "high")?))
+
+pub fn load_setup(doc: Document) -> Result<Setup, text>:
+    val machines = records_of(doc, "machine")
+    if machines.len() == 0: return Err("the job has no machine")
+    val stocks = records_of(doc, "stock")
+    if stocks.len() == 0: return Err("the job has no stock")
+    val plate = evaluate_part(doc, field_or(stocks[0], "name", ""))?
+    var fixtures: [Block3] = []
+    for r in records_of(doc, "fixture"): fixtures.push(block_of(r)?)
+    Ok(Setup(plate: plate, geometry: plate_digest(plate), travel: point3_of(machines[0], "travel")?, stock: block_of(stocks[0])?, origin: point3_of(stocks[0], "origin")?, clearance: (field_length(stocks[0], "clearance")?).nm, cell: (field_length(stocks[0], "cell")?).nm, fixtures: fixtures))
+
+pub fn load_tool(doc: Document, name: text) -> Result<Tool, text>:
+    val found = find_named(doc, "tool", name)
+    if found.is_none(): return Err("no tool {name}")
+    val r = found.unwrap()
+    Ok(Tool(name: name, kind: field_or(r, "tool_kind", ""), diameter: (field_length(r, "diameter")?).nm, flute: (field_length(r, "flute")?).nm, stickout: (field_length(r, "stickout")?).nm, holder: (field_length(r, "holder")?).nm))
+
+pub fn load_operations(doc: Document) -> Result<[Operation], text>:
+    var out: [Operation] = []
+    for r in records_of(doc, "operation"):
+        out.push(Operation(name: field_or(r, "name", ""), kind: field_or(r, "operation_kind", ""), tool: load_tool(doc, field_or(r, "tool", ""))?, feed: (field_length(r, "feed")?).nm, stepdown: (field_length(r, "stepdown")?).nm, stepover: (field_length(r, "stepover")?).nm, feature: field_or(r, "feature", "")))
+    if out.len() == 0: return Err("the job has no operation")
+    Ok(out)
+
+# Digest of every input of the toolpath: part geometry, machine, stock,
+# fixtures, tools and operations.
+pub fn job_source(doc: Document) -> Result<text, text>:
+    val setup = load_setup(doc)?
+    var out = "toolpath;{setup.geometry}"
+    for kind in ["machine", "stock", "fixture", "tool", "operation"]:
+        for r in records_of(doc, kind): out = out + ";" + record_text(r)
+    Ok(sha256_text(out))

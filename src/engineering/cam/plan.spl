@@ -1,0 +1,133 @@
+# Toolpaths for facing, pocket, profile and drilling. Every move is either
+# level or vertical, which is all the virtual mill and its checker accept.
+
+use engineering.core.geom.{point_nm}
+use engineering.mech.part.{Plate, Pocket, plate_box}
+use engineering.cam.job.{Setup, Operation, Tool, Point3}
+
+struct Move:
+    rapid: bool
+    x: i64
+    y: i64
+    z: i64
+    feed: i64
+
+struct Step:
+    operation: text
+    tool: Tool
+    moves: [Move]
+
+class Path:
+    moves: [Move]
+    clearance: i64
+    feed: i64
+
+    me over(x: i64, y: i64):
+        self.moves.push(Move(rapid: true, x: x, y: y, z: self.clearance, feed: 0))
+
+    me cut(x: i64, y: i64, z: i64):
+        self.moves.push(Move(rapid: false, x: x, y: y, z: z, feed: self.feed))
+
+    me lift():
+        val last = self.moves[self.moves.len() - 1]
+        self.moves.push(Move(rapid: true, x: last.x, y: last.y, z: self.clearance, feed: 0))
+
+    # A closed rectangle at one height, starting and ending at its low corner.
+    me ring(x0: i64, y0: i64, x1: i64, y1: i64, z: i64):
+        self.cut(x0, y0, z)
+        self.cut(x1, y0, z)
+        self.cut(x1, y1, z)
+        self.cut(x0, y1, z)
+        self.cut(x0, y0, z)
+
+    # Rows across a rectangle, never further apart than the step over.
+    me rows(x0: i64, y0: i64, x1: i64, y1: i64, z: i64, step: i64):
+        val count = parts_of(y1 - y0, step)
+        for i in 0..(count + 1):
+            val y = y0 + (y1 - y0) * i / count
+            if i % 2 == 0:
+                self.cut(x0, y, z)
+                self.cut(x1, y, z)
+            else:
+                self.cut(x1, y, z)
+                self.cut(x0, y, z)
+
+# How many equal parts no larger than `step` a length needs; at least one.
+fn parts_of(size: i64, step: i64) -> i64:
+    if size <= step: return 1
+    (size + step - 1) / step
+
+# Cutting heights from just below `top` down to exactly `bottom`.
+pub fn levels(top: i64, bottom: i64, stepdown: i64) -> [i64]:
+    var out: [i64] = []
+    val count = parts_of(top - bottom, stepdown)
+    for i in 1..(count + 1): out.push(top - (top - bottom) * i / count)
+    out
+
+fn face(setup: Setup, op: Operation, path: Path):
+    val s = setup.stock
+    val r = op.tool.diameter / 2
+    for z in levels(s.high.z, setup.plate.thickness.nm, op.stepdown):
+        path.over(s.low.x - r, s.low.y)
+        path.rows(s.low.x - r, s.low.y, s.high.x + r, s.high.y, z, op.stepover)
+        path.lift()
+
+fn mill_pocket(setup: Setup, op: Operation, path: Path) -> Result<Nil, text>:
+    var found: Pocket? = None
+    for p in setup.plate.pockets:
+        if p.name == op.feature: found = Some(p)
+    if found.is_none(): return Err("operation {op.name}: no pocket {op.feature}")
+    val p = found.unwrap()
+    val r = op.tool.diameter / 2
+    if r != p.corner.nm: return Err("operation {op.name}: pocket {p.name} needs a tool of exactly twice its corner radius")
+    val top = setup.plate.thickness.nm
+    val x0 = p.low.x.nm + r
+    val y0 = p.low.y.nm + r
+    val x1 = p.high.x.nm - r
+    val y1 = p.high.y.nm - r
+    for z in levels(top, top - p.depth.nm, op.stepdown):
+        path.over(x0, y0)
+        path.rows(x0, y0, x1, y1, z, op.stepover)
+        path.lift()
+        path.over(x0, y0)
+        path.ring(x0, y0, x1, y1, z)
+        path.lift()
+    Ok(nil)
+
+fn mill_profile(setup: Setup, op: Operation, path: Path) -> Result<Nil, text>:
+    val plate = setup.plate
+    val b = plate_box(plate)
+    if plate.outline.len() != 4: return Err("operation {op.name}: profile needs a rectangular outline")
+    for p in plate.outline:
+        if (p.x.nm != b.low_x and p.x.nm != b.high_x) or (p.y.nm != b.low_y and p.y.nm != b.high_y): return Err("operation {op.name}: profile needs a rectangular outline")
+    val r = op.tool.diameter / 2
+    for z in levels(plate.thickness.nm, 0, op.stepdown):
+        path.over(b.low_x - r, b.low_y - r)
+        path.ring(b.low_x - r, b.low_y - r, b.high_x + r, b.high_y + r, z)
+        path.lift()
+    Ok(nil)
+
+fn drill(setup: Setup, op: Operation, path: Path) -> Result<Nil, text>:
+    var count = 0
+    for name in op.feature.split(","):
+        for h in setup.plate.holes:
+            if h.name != name: continue
+            if h.diameter.nm != op.tool.diameter: return Err("operation {op.name}: hole {name} needs a drill of its own diameter")
+            path.over(h.center.x.nm, h.center.y.nm)
+            path.cut(h.center.x.nm, h.center.y.nm, 0)
+            path.lift()
+            count = count + 1
+    if count != op.feature.split(",").len(): return Err("operation {op.name}: unknown hole in {op.feature}")
+    Ok(nil)
+
+pub fn plan_toolpath(setup: Setup, operations: [Operation]) -> Result<[Step], text>:
+    var out: [Step] = []
+    for op in operations:
+        val path = Path(moves: [], clearance: setup.clearance, feed: op.feed)
+        if op.kind == "face": face(setup, op, path)
+        elif op.kind == "pocket": mill_pocket(setup, op, path)?
+        elif op.kind == "profile": mill_profile(setup, op, path)?
+        elif op.kind == "drill": drill(setup, op, path)?
+        else: return Err("operation {op.name}: {op.kind} is not supported")
+        out.push(Step(operation: op.name, tool: op.tool, moves: path.moves))
+    Ok(out)

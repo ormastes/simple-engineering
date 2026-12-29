@@ -1,0 +1,7 @@
+# Foundation smoke script: nothing here depends on a workspace.
+new shop unit=in
+refuse undo
+refuse open build/does-not-exist.sdn
+save build/foundation.sdn
+open build/foundation.sdn
+refuse frobnicate

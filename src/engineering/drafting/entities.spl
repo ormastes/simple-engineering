@@ -1,0 +1,252 @@
+# Typed view of the drafting records: layers, blocks, entities, one layout.
+
+use engineering.core.units.{ExactLength, ExactAngle, parse_whole}
+use engineering.core.geom.{Point2, point_nm, same_point, add_points, sub_points, rotate_point, normalize_angle}
+use engineering.core.model.{Document, Record, FeatureId, Field, field, length_field, field_or, field_length, field_angle, field_whole, record_field, records_of, find_named, escape_value, unescape_value}
+
+struct AttributeValue:
+    tag: text
+    value: text
+
+enum Shape:
+    Line(a: Point2, b: Point2)
+    Polyline(points: [Point2], closed: bool)
+    Circle(center: Point2, radius: ExactLength)
+    Arc(center: Point2, radius: ExactLength, start: ExactAngle, end: ExactAngle)
+    Label(at: Point2, height: ExactLength, value: text)
+    Dimension(a: Point2, b: Point2, at: Point2, vertical: bool)
+    Insert(block: text, at: Point2, rotation: ExactAngle, attributes: [AttributeValue])
+    AttributeSlot(tag: text, at: Point2, height: ExactLength, fallback: text)
+
+# Layer 0 always exists. `block` is "" for model space, otherwise the block the entity defines.
+# `origin` is "" for authored entities, otherwise the view that generated it.
+struct Entity:
+    id: FeatureId
+    layer: text
+    block: text
+    origin: text
+    shape: Shape
+
+struct Layer:
+    name: text
+    color: i64
+    linetype: text
+
+struct Block:
+    name: text
+    base: Point2
+
+struct Layout:
+    name: text
+    paper_w: ExactLength
+    paper_h: ExactLength
+    scale_paper: i64
+    scale_model: i64
+    view_at: Point2
+    view_w: ExactLength
+    view_h: ExactLength
+    center: Point2
+
+val ENTITY_KINDS = ["line", "polyline", "circle", "arc", "label", "dimension", "insert", "attribute-slot"]
+val LINETYPES = ["CONTINUOUS", "HIDDEN"]
+# Paper height of dimension text.
+val DIMENSION_TEXT_NM = 2500000
+
+fn point_fields(name: text, p: Point2) -> [Field]:
+    [length_field("{name}_x", p.x), length_field("{name}_y", p.y)]
+
+fn point_of(r: Record, name: text) -> Result<Point2, text>:
+    Ok(Point2(x: field_length(r, "{name}_x")?, y: field_length(r, "{name}_y")?))
+
+pub fn points_text(points: [Point2]) -> text:
+    var out: [text] = []
+    for p in points: out.push("{p.x.nm}:{p.y.nm}")
+    out.join("/")
+
+pub fn points_from_text(raw: text) -> Result<[Point2], text>:
+    var out: [Point2] = []
+    for item in raw.split("/"):
+        val pair = item.split(":")
+        if pair.len() != 2: return Err("damaged point {item}")
+        val x = parse_whole(pair[0])
+        val y = parse_whole(pair[1])
+        if x.is_none() or y.is_none(): return Err("damaged point {item}")
+        out.push(point_nm(x.unwrap(), y.unwrap()))
+    Ok(out)
+
+fn attributes_text(attributes: [AttributeValue]) -> text:
+    var out: [text] = []
+    for a in attributes: out.push(escape_value(a.tag) + "=" + escape_value(a.value))
+    out.join(";")
+
+fn attributes_from_text(raw: text) -> Result<[AttributeValue], text>:
+    var out: [AttributeValue] = []
+    if raw == "": return Ok(out)
+    for item in raw.split(";"):
+        val pair = item.split("=")
+        if pair.len() != 2: return Err("damaged attribute {item}")
+        out.push(AttributeValue(tag: unescape_value(pair[0]), value: unescape_value(pair[1])))
+    Ok(out)
+
+fn shape_kind(shape: Shape) -> text:
+    match shape:
+        case Shape.Line(_, _): "line"
+        case Shape.Polyline(_, _): "polyline"
+        case Shape.Circle(_, _): "circle"
+        case Shape.Arc(_, _, _, _): "arc"
+        case Shape.Label(_, _, _): "label"
+        case Shape.Dimension(_, _, _, _): "dimension"
+        case Shape.Insert(_, _, _, _): "insert"
+        case Shape.AttributeSlot(_, _, _, _): "attribute-slot"
+
+fn shape_fields(shape: Shape) -> [Field]:
+    match shape:
+        case Shape.Line(a, b): point_fields("a", a) + point_fields("b", b)
+        case Shape.Polyline(points, closed): [field("points", points_text(points)), field("closed", if closed: "yes" else: "no")]
+        case Shape.Circle(center, radius): point_fields("center", center) + [length_field("radius", radius)]
+        case Shape.Arc(center, radius, start, end): point_fields("center", center) + [length_field("radius", radius), field("start", "{start.udeg}"), field("end", "{end.udeg}")]
+        case Shape.Label(at, height, value): point_fields("at", at) + [length_field("height", height), field("value", value)]
+        case Shape.Dimension(a, b, at, vertical): point_fields("a", a) + point_fields("b", b) + point_fields("at", on_dimension_line(b, at, vertical)) + [field("vertical", if vertical: "yes" else: "no")]
+        case Shape.Insert(block, at, rotation, attributes): [field("name", block)] + point_fields("at", at) + [field("rotation", "{rotation.udeg}"), field("attributes", attributes_text(attributes))]
+        case Shape.AttributeSlot(tag, at, height, fallback): [field("tag", tag)] + point_fields("at", at) + [length_field("height", height), field("fallback", fallback)]
+
+# Only the offset of the dimension line matters; the other coordinate follows
+# the second measured point, as it does in DXF.
+fn on_dimension_line(b: Point2, at: Point2, vertical: bool) -> Point2:
+    if vertical: point_nm(at.x.nm, b.y.nm) else: point_nm(b.x.nm, at.y.nm)
+
+pub fn entity_record(e: Entity) -> Record:
+    val head = [field("layer", e.layer), field("block", e.block), field("origin", e.origin)]
+    Record(id: e.id, kind: shape_kind(e.shape), fields: head + shape_fields(e.shape))
+
+fn record_shape(r: Record) -> Result<Shape, text>:
+    if r.kind == "line": return Ok(Shape.Line(point_of(r, "a")?, point_of(r, "b")?))
+    if r.kind == "polyline": return Ok(Shape.Polyline(points_from_text(field_or(r, "points", ""))?, field_or(r, "closed", "no") == "yes"))
+    if r.kind == "circle": return Ok(Shape.Circle(point_of(r, "center")?, field_length(r, "radius")?))
+    if r.kind == "arc": return Ok(Shape.Arc(point_of(r, "center")?, field_length(r, "radius")?, field_angle(r, "start")?, field_angle(r, "end")?))
+    if r.kind == "label": return Ok(Shape.Label(point_of(r, "at")?, field_length(r, "height")?, field_or(r, "value", "")))
+    if r.kind == "dimension": return Ok(Shape.Dimension(point_of(r, "a")?, point_of(r, "b")?, point_of(r, "at")?, field_or(r, "vertical", "no") == "yes"))
+    if r.kind == "insert": return Ok(Shape.Insert(field_or(r, "name", ""), point_of(r, "at")?, field_angle(r, "rotation")?, attributes_from_text(field_or(r, "attributes", ""))?))
+    if r.kind == "attribute-slot": return Ok(Shape.AttributeSlot(field_or(r, "tag", ""), point_of(r, "at")?, field_length(r, "height")?, field_or(r, "fallback", "")))
+    Err("record {r.id.n} is a {r.kind}, not a drawing entity")
+
+pub fn record_entity(r: Record) -> Result<Entity, text>:
+    val shape = record_shape(r)?
+    Ok(Entity(id: r.id, layer: field_or(r, "layer", "0"), block: field_or(r, "block", ""), origin: field_or(r, "origin", ""), shape: shape))
+
+pub fn entities_in(doc: Document, block: text) -> Result<[Entity], text>:
+    var out: [Entity] = []
+    for r in doc.records:
+        if ENTITY_KINDS.contains(r.kind) and field_or(r, "block", "") == block: out.push(record_entity(r)?)
+    Ok(out)
+
+pub fn layer_record(id: FeatureId, layer: Layer) -> Record:
+    Record(id: id, kind: "layer", fields: [field("name", layer.name), field("color", "{layer.color}"), field("linetype", layer.linetype)])
+
+pub fn layers(doc: Document) -> Result<[Layer], text>:
+    var out: [Layer] = []
+    for r in records_of(doc, "layer"):
+        out.push(Layer(name: field_or(r, "name", ""), color: field_whole(r, "color")?, linetype: field_or(r, "linetype", "CONTINUOUS")))
+    Ok(out)
+
+pub fn block_record(id: FeatureId, block: Block) -> Record:
+    Record(id: id, kind: "block", fields: [field("name", block.name)] + point_fields("base", block.base))
+
+pub fn blocks(doc: Document) -> Result<[Block], text>:
+    var out: [Block] = []
+    for r in records_of(doc, "block"): out.push(Block(name: field_or(r, "name", ""), base: point_of(r, "base")?))
+    Ok(out)
+
+pub fn find_block(doc: Document, name: text) -> Result<Block, text>:
+    for b in blocks(doc)?:
+        if b.name == name: return Ok(b)
+    Err("no block {name}")
+
+pub fn layout_record(id: FeatureId, l: Layout) -> Record:
+    val head = [field("name", l.name), length_field("paper_w", l.paper_w), length_field("paper_h", l.paper_h), field("scale_paper", "{l.scale_paper}"), field("scale_model", "{l.scale_model}")]
+    Record(id: id, kind: "layout", fields: head + point_fields("view", l.view_at) + [length_field("view_w", l.view_w), length_field("view_h", l.view_h)] + point_fields("center", l.center))
+
+pub fn find_layout(doc: Document) -> Result<Layout, text>:
+    val found = records_of(doc, "layout")
+    if found.len() == 0: return Err("the drawing has no layout")
+    val r = found[0]
+    Ok(Layout(name: field_or(r, "name", ""), paper_w: field_length(r, "paper_w")?, paper_h: field_length(r, "paper_h")?, scale_paper: field_whole(r, "scale_paper")?, scale_model: field_whole(r, "scale_model")?, view_at: point_of(r, "view")?, view_w: field_length(r, "view_w")?, view_h: field_length(r, "view_h")?, center: point_of(r, "center")?))
+
+pub fn layout_error(l: Layout) -> text?:
+    if l.scale_paper < 1 or l.scale_model < 1 or l.scale_paper > 100000 or l.scale_model > 100000: return Some("scale terms must be 1 to 100000")
+    if l.paper_w.nm <= 0 or l.paper_h.nm <= 0 or l.view_w.nm <= 0 or l.view_h.nm <= 0: return Some("paper and view need a positive size")
+    if l.view_at.x.nm < 0 or l.view_at.y.nm < 0 or l.view_at.x.nm + l.view_w.nm > l.paper_w.nm or l.view_at.y.nm + l.view_h.nm > l.paper_h.nm: return Some("the view does not fit on the paper")
+    None
+
+# Rejects an entity that has no valid meaning in this document.
+pub fn entity_error(doc: Document, e: Entity) -> text?:
+    if e.layer != "0" and find_named(doc, "layer", e.layer).is_none(): return Some("no layer {e.layer}")
+    if e.block != "" and find_named(doc, "block", e.block).is_none(): return Some("no block {e.block}")
+    match e.shape:
+        case Shape.Line(a, b):
+            if same_point(a, b): return Some("a line needs two different points")
+        case Shape.Polyline(points, _):
+            if points.len() < 2: return Some("a polyline needs two points")
+        case Shape.Circle(_, radius):
+            if radius.nm <= 0: return Some("a radius must be positive")
+        case Shape.Arc(_, radius, start, end):
+            if radius.nm <= 0: return Some("a radius must be positive")
+            if normalize_angle(start).udeg == normalize_angle(end).udeg: return Some("an arc needs two different angles")
+        case Shape.Label(_, height, value):
+            if height.nm <= 0 or value == "": return Some("a text needs a height and a value")
+        case Shape.Dimension(a, b, _, vertical):
+            val span = if vertical: b.y.nm - a.y.nm else: b.x.nm - a.x.nm
+            if span == 0: return Some("a dimension needs a distance")
+        case Shape.Insert(block, _, _, attributes):
+            if e.block != "": return Some("blocks cannot contain blocks")
+            if find_named(doc, "block", block).is_none(): return Some("no block {block}")
+            for a in attributes:
+                if not slot_tags(doc, block).contains(a.tag): return Some("block {block} has no attribute {a.tag}")
+        case Shape.AttributeSlot(tag, _, height, _):
+            if e.block == "": return Some("an attribute slot belongs in a block")
+            if tag == "" or tag.contains(" ") or height.nm <= 0: return Some("an attribute slot needs a tag without spaces and a height")
+            if slot_tags(doc, e.block).contains(tag): return Some("block {e.block} already has attribute {tag}")
+    None
+
+fn slot_tags(doc: Document, block: text) -> [text]:
+    var out: [text] = []
+    for r in doc.records:
+        if r.kind == "attribute-slot" and field_or(r, "block", "") == block: out.push(field_or(r, "tag", ""))
+    out
+
+pub fn dimension_value(a: Point2, b: Point2, vertical: bool) -> ExactLength:
+    val span = if vertical: b.y.nm - a.y.nm else: b.x.nm - a.x.nm
+    ExactLength(nm: if span < 0: 0 - span else: span)
+
+# Moves a whole entity.
+pub fn move_shape(shape: Shape, by: Point2) -> Shape:
+    match shape:
+        case Shape.Line(a, b): Shape.Line(add_points(a, by), add_points(b, by))
+        case Shape.Polyline(points, closed): Shape.Polyline(points.map(\p: add_points(p, by)), closed)
+        case Shape.Circle(center, radius): Shape.Circle(add_points(center, by), radius)
+        case Shape.Arc(center, radius, start, end): Shape.Arc(add_points(center, by), radius, start, end)
+        case Shape.Label(at, height, value): Shape.Label(add_points(at, by), height, value)
+        case Shape.Dimension(a, b, at, vertical): Shape.Dimension(add_points(a, by), add_points(b, by), add_points(at, by), vertical)
+        case Shape.Insert(block, at, rotation, attributes): Shape.Insert(block, add_points(at, by), rotation, attributes)
+        case Shape.AttributeSlot(tag, at, height, fallback): Shape.AttributeSlot(tag, add_points(at, by), height, fallback)
+
+fn inside(p: Point2, low: Point2, high: Point2) -> bool:
+    p.x.nm >= low.x.nm and p.x.nm <= high.x.nm and p.y.nm >= low.y.nm and p.y.nm <= high.y.nm
+
+# Moves only the defining points inside the window. Shapes without separate
+# end points move as a whole when their anchor is inside.
+pub fn stretch_shape(shape: Shape, low: Point2, high: Point2, by: Point2) -> Shape:
+    val pull = \p: if inside(p, low, high): add_points(p, by) else: p
+    match shape:
+        case Shape.Line(a, b): Shape.Line(pull(a), pull(b))
+        case Shape.Polyline(points, closed): Shape.Polyline(points.map(\p: pull(p)), closed)
+        case Shape.Circle(center, radius): Shape.Circle(pull(center), radius)
+        case Shape.Arc(center, radius, start, end): Shape.Arc(pull(center), radius, start, end)
+        case Shape.Label(at, height, value): Shape.Label(pull(at), height, value)
+        case Shape.Dimension(a, b, at, vertical): Shape.Dimension(pull(a), pull(b), pull(at), vertical)
+        case Shape.Insert(block, at, rotation, attributes): Shape.Insert(block, pull(at), rotation, attributes)
+        case Shape.AttributeSlot(tag, at, height, fallback): Shape.AttributeSlot(tag, pull(at), height, fallback)
+
+# A block-local point placed by an insert.
+pub fn place_point(p: Point2, base: Point2, at: Point2, rotation: ExactAngle) -> Point2:
+    add_points(at, rotate_point(sub_points(p, base), rotation))

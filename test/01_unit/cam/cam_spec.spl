@@ -1,0 +1,184 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.core.units.{LengthUnit}
+use engineering.core.session.{Session}
+use engineering.app.replay.{run_command}
+use engineering.mech.part.{evaluate_part, mass_properties}
+use engineering.cam.job.{load_setup, load_operations}
+use engineering.cam.plan.{Step, Move, plan_toolpath, levels}
+use engineering.cam.simulate.{Stock, replay_steps}
+use engineering.cam.program_read.{read_program}
+use engineering.cam.commands.{CheckedJob, check_job}
+
+fn fixture() -> Session:
+    val s = Session.start("fixture-plate", LengthUnit.Millimetre)
+    for line in file_read_text("test/fixtures/fixture_plate.cmds").replace("\r", "").split("\n"):
+        if line == "" or line.starts_with("#") or line.starts_with("new "): continue
+        val done = run_command(s, line)
+        if done.is_err(): print "FIXTURE {line}: {done.unwrap_err()}"
+    s
+
+# The blocking checks do not depend on the cell size, so they use large cells.
+fn coarse() -> Session:
+    val s = fixture()
+    run_command(s, "stock PLATE low=-3,-3,0 high=43,33,9 origin=60,50,20 clearance=15 cell=3")
+    s
+
+val FINE: Result<CheckedJob, text> = check_job(fixture().doc, "job")
+
+fn refusal(s: Session, command: text) -> text:
+    match run_command(s, command):
+        case Ok(m): "ACCEPTED: {m}"
+        case Err(e): e
+
+describe "plate with a pocket":
+    it "has the volume of the hand calculation":
+        # 40*30*8 - 2*pi*2^2*8 - (16*14 - (4-pi)*3^2)*3
+        # = 9600 - 201.061930 - 648.823002 = 8750.115068
+        val v = mass_properties(evaluate_part(fixture().doc, "PLATE").unwrap()).volume_mm3
+        assert_true((v - 8750.115068).abs() < 0.00001)
+
+describe "toolpath":
+    it "reaches exactly the wanted depth in equal steps no larger than the step down":
+        expect(levels(8000000, 5000000, 1500000)).to_equal([6500000, 5000000])
+        expect(levels(9000000, 8000000, 1000000)).to_equal([8000000])
+        expect(levels(10, 0, 4)).to_equal([7, 4, 0])
+
+    it "removes the material the part does not need":
+        val job = FINE.unwrap()
+        expect(job.report.gouged).to_equal(0)
+        expect(job.report.leftover).to_equal(0)
+        # 40 x 30 cells of the part, less those cut by a feature boundary
+        expect(job.report.checked).to_be_greater_than(1050)
+        # The 3 mm margin is half the tool, so the profile clears all of it:
+        # blank 46*36*9 = 14904 less part 8750.1 leaves 6153.9 to remove.
+        val removed: f64 = job.report.removed_mm3
+        assert_true((removed - 6153.9).abs() < 60.0)
+
+describe "simulation-only program":
+    it "states what it is and holds no machine words":
+        val program = FINE.unwrap().program
+        assert_true(program.starts_with("SIMULATION ONLY - NOT A MACHINE PROGRAM\n"))
+        for line in program.split("\n"):
+            for start in ["G0", "G1", "G2", "G9", "M0", "M3", "M6", "N1", "O0", "T1", "%", "X", "Y", "Z", "S1", "F1"]:
+                if line.starts_with(start): print "machine-like line {line}"
+                assert_false(line.starts_with(start))
+
+    it "gives the planned motion back through a reader that shares no code with it":
+        val s = fixture()
+        val setup = load_setup(s.doc).unwrap()
+        val steps = plan_toolpath(setup, load_operations(s.doc).unwrap()).unwrap()
+        val read = read_program(FINE.unwrap().program).unwrap()
+        var index = 0
+        var different = 0
+        for step in steps:
+            for m in step.moves:
+                val r = read.moves[index]
+                if r.x != m.x or r.y != m.y or r.z != m.z or r.cutting == m.rapid or r.feed != m.feed or r.tool != step.tool.name: different = different + 1
+                index = index + 1
+        expect(different).to_equal(0)
+        expect(index).to_equal(read.moves.len())
+        # the first hole is drilled at 6,6 down to z 0 with the 4 mm drill
+        val first = read.moves.filter(\m: m.operation == "holes" and m.cutting)[0]
+        expect([first.x, first.y, first.z, first.feed]).to_equal([6000000, 6000000, 0, 150000000])
+
+    it "refuses unsupported commands, a missing banner and truncation":
+        val program = FINE.unwrap().program
+        expect(read_program(program.replace("operation holes", "G1 X0 Y0 Z-5")).unwrap_err()).to_contain("unsupported command G1 X0 Y0 Z-5")
+        expect(read_program(program.replace("operation holes", "simulate-arc-to 1 2 3")).unwrap_err()).to_contain("unsupported command simulate-arc-to")
+        expect(read_program("G21\n" + program).unwrap_err()).to_contain("banner is missing")
+        expect(read_program(program.replace("operation holes", "simulate-rapid-to 90000000000000000 0 0")).unwrap_err()).to_contain("90000000000000000 is not a position")
+        val lines = program.split("\n")
+        expect(read_program(lines.slice(0, 40).join("\n") + "\n").unwrap_err()).to_contain("truncated")
+        val short = lines.slice(0, 20) + lines.slice(21, lines.len())
+        expect(read_program(short.join("\n")).unwrap_err()).to_contain("moves and has")
+
+    it "is written only under a name that says simulation":
+        dir_create_all("build/test")
+        val s = coarse()
+        expect(refusal(s, "write-simulation job build/test/job.nc")).to_contain("only to a name ending in .simulation.txt")
+        expect(file_exists("build/test/job.nc")).to_equal(false)
+        assert_true(run_command(s, "write-simulation job build/test/job.simulation.txt").is_ok())
+
+describe "blocking checks":
+    it "rejects a holder that meets a fixture":
+        val s = coarse()
+        run_command(s, "fixture tall-clamp low=-12,10,0 high=-7,20,40")
+        expect(refusal(s, "simulate")).to_contain("collision: holder of EM6 with fixture tall-clamp")
+
+    it "rejects a tool that meets a fixture":
+        val s = coarse()
+        run_command(s, "fixture strap low=-8,12,0 high=-4,18,12")
+        expect(refusal(s, "simulate")).to_contain("collision: tool EM6 with fixture strap")
+
+    it "checks the way between two operations of the same tool":
+        val s = coarse()
+        # Stands between x 15 and 20, above the clearance height of 15.
+        run_command(s, "fixture post low=15,-20,0 high=20,60,18")
+        val setup = load_setup(s.doc).unwrap()
+        val tool = load_operations(s.doc).unwrap()[0].tool
+        val left = Step(operation: "left", tool: tool, moves: [Move(rapid: true, x: 0, y: 0, z: 15000000, feed: 0)])
+        val right = Step(operation: "right", tool: tool, moves: [Move(rapid: true, x: 40000000, y: 0, z: 15000000, feed: 0)])
+        assert_true(replay_steps(Stock.fresh(setup), [left]).is_ok())
+        assert_true(replay_steps(Stock.fresh(setup), [right]).is_ok())
+        expect(replay_steps(Stock.fresh(setup), [left, right]).err() ?? "ACCEPTED").to_contain("right move 1: collision: tool EM6 with fixture post")
+
+    it "rejects a holder that meets the stock and a cut deeper than the flutes":
+        val s = coarse()
+        run_command(s, "tool DR4 kind=drill diameter=4 flute=5 stickout=6 holder=20")
+        expect(refusal(s, "simulate")).to_contain("holes move 2: collision: holder of DR4 with the stock")
+        run_command(s, "tool DR4 kind=drill diameter=4 flute=5 stickout=30 holder=20")
+        expect(refusal(s, "simulate")).to_contain("cut of 8 mm is deeper than the flutes of DR4")
+
+    it "rejects a move past a travel limit":
+        val s = coarse()
+        run_command(s, "machine VM3 travel=105,150,120")
+        # the profile reaches x 43 in the part frame, 103 in the machine frame,
+        # and facing reaches 46, which is 106
+        expect(refusal(s, "simulate")).to_contain("top move 3: travel limit: X 106 is outside 0 to 105")
+
+    it "rejects a rapid move through stock, a sloped move and leftover stock":
+        val s = coarse()
+        val setup = load_setup(s.doc).unwrap()
+        val tool = load_operations(s.doc).unwrap()[0].tool
+        val dive = Step(operation: "dive", tool: tool, moves: [Move(rapid: true, x: 10000000, y: 10000000, z: 15000000, feed: 0), Move(rapid: true, x: 10000000, y: 10000000, z: 5000000, feed: 0)])
+        expect(replay_steps(Stock.fresh(setup), [dive]).unwrap_err()).to_contain("rapid move of EM6 into the stock")
+        val slope = Step(operation: "slope", tool: tool, moves: [Move(rapid: true, x: 0, y: 0, z: 15000000, feed: 0), Move(rapid: false, x: 5000000, y: 0, z: 5000000, feed: 1000000)])
+        expect(replay_steps(Stock.fresh(setup), [slope]).unwrap_err()).to_contain("unsupported sloped move")
+        val only_top = plan_toolpath(setup, [load_operations(s.doc).unwrap()[0]]).unwrap()
+        expect(replay_steps(Stock.fresh(setup), only_top).unwrap().leftover).to_be_greater_than(10)
+
+    it "rejects a program made from another geometry revision or another setup":
+        dir_create_all("build/test")
+        val s = coarse()
+        val path = "build/test/stale.simulation.txt"
+        run_command(s, "write-simulation job {path}")
+        assert_true(run_command(s, "check-simulation {path}").is_ok())
+        run_command(s, "set DEEP 2")
+        expect(refusal(s, "check-simulation {path}")).to_contain("another revision of PLATE")
+        run_command(s, "undo")
+        assert_true(run_command(s, "check-simulation {path}").is_ok())
+        run_command(s, "fixture jaw-left low=-20,5,-10 high=-9,25,6")
+        expect(refusal(s, "check-simulation {path}")).to_contain("fixtures, tools or operations have changed")
+
+    it "rejects an edited program that cuts into the part":
+        dir_create_all("build/test")
+        val s = coarse()
+        val path = "build/test/edited.simulation.txt"
+        run_command(s, "write-simulation job {path}")
+        val good = file_read_text(path)
+        # pocket floor is at 5; this row goes to 3
+        val bad = good.replace("simulate-cut-to 25 11 5 at", "simulate-cut-to 25 11 3 at").replace("simulate-cut-to 15 11 5 at", "simulate-cut-to 15 11 3 at")
+        assert_true(bad != good)
+        file_write(path, bad)
+        val why = refusal(s, "check-simulation {path}")
+        assert_true(why.contains("gouges the part") or why.contains("sloped move"))
+
+    it "rejects operations and tools it does not support":
+        val s = coarse()
+        expect(refusal(s, "operation x kind=turning tool=EM6 feed=100 stepdown=1")).to_contain("not supported")
+        expect(refusal(s, "operation x kind=drill tool=EM6 feed=100 feature=h1")).to_contain("cannot use a endmill")
+        run_command(s, "tool EM4 kind=endmill diameter=4 flute=12 stickout=25 holder=20")
+        run_command(s, "operation relief kind=pocket tool=EM4 feed=400 stepdown=1.5 stepover=3 feature=k1")
+        expect(refusal(s, "simulate")).to_contain("twice its corner radius")

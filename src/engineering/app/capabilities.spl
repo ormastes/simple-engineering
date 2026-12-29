@@ -1,0 +1,41 @@
+# What this build can do, and what it cannot and why.
+
+struct Capability:
+    name: text
+    available: bool
+    note: text
+
+pub fn capabilities() -> [Capability]:
+    [
+        Capability(name: "document", available: true, note: "versioned native file, revisioned commands, undo and redo"),
+        Capability(name: "drafting", available: true, note: "lines, polylines, arcs, circles, texts, linear dimensions, layers, static blocks with attributes, one layout"),
+        Capability(name: "dxf", available: true, note: "AC1015 ASCII, declared entity subset; other content is reported"),
+        Capability(name: "pdf-plot", available: true, note: "one page, layout scale, ASCII text"),
+        Capability(name: "drafting-hatch-snap-grip", available: false, note: "not built"),
+        Capability(name: "sketch-solve", available: true, note: "distance, horizontal, vertical, coincident; degrees of freedom and conflicts"),
+        Capability(name: "plate-part", available: true, note: "one prismatic plate with through holes and rounded pockets, analytic volume, mass and box"),
+        Capability(name: "assembly", available: true, note: "planar and concentric mates between plates, BOM"),
+        Capability(name: "part-views", available: true, note: "top, front and right view of rectangular plates; no sections"),
+        Capability(name: "surface-evaluation", available: true, note: "non-rational B-spline curves and surfaces; sampled position, normal and curvature gap at a seam"),
+        Capability(name: "surface-modelling", available: false, note: "no trimming, blending or editing"),
+        Capability(name: "cam-simulation", available: true, note: "facing, pocket, profile and drilling on one virtual three-axis mill, height-map replay"),
+        Capability(name: "release-review", available: true, note: "dependency graph, hashed manifest, local unauthenticated review record, offline bundle"),
+        Capability(name: "machine-program", available: false, note: "no output can run a machine; simulation text only"),
+        Capability(name: "solid-brep", available: false, note: "needs a geometry provider"),
+        Capability(name: "solid-boolean", available: false, note: "needs a geometry provider"),
+        Capability(name: "step-exchange", available: false, note: "needs a geometry provider"),
+        Capability(name: "dwg", available: false, note: "needs a licensed DWG library; use DXF"),
+        Capability(name: "graphical-editor", available: false, note: "not built; headless replay only")
+    ]
+
+pub fn find_capability(name: text) -> Capability?:
+    for c in capabilities():
+        if c.name == name: return Some(c)
+    None
+
+pub fn capability_report() -> text:
+    var out: [text] = []
+    for c in capabilities():
+        val state = if c.available: "available" else: "unavailable"
+        out.push("{c.name}: {state} ({c.note})")
+    out.join("\n")

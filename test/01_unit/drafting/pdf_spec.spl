@@ -1,0 +1,71 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.core.units.{LengthUnit}
+use engineering.core.session.{Session}
+use engineering.app.replay.{run_command}
+use engineering.drafting.pdf.{plot_layout}
+
+fn fixture() -> Session:
+    val s = Session.start("shop-floor", LengthUnit.Millimetre)
+    for line in file_read_text("test/fixtures/shop_floor.cmds").replace("\r", "").split("\n"):
+        if line != "" and not line.starts_with("#") and not line.starts_with("new "): run_command(s, line)
+    s
+
+# Horizontal "x y m / x y l" segments of the page, as lengths in paper mm.
+fn horizontal_mm(pdf: text) -> [f64]:
+    val lines = pdf.split("\n")
+    var out: [f64] = []
+    for i in 1..lines.len():
+        val a = lines[i - 1].split(" ")
+        val b = lines[i].split(" ")
+        if a.len() == 3 and b.len() == 3 and a[2] == "m" and b[2] == "l" and a[1] == b[1]:
+            out.push((b[0].to_float() - a[0].to_float()) / 72.0 * 25.4)
+    out
+
+fn has_length(lengths: [f64], want: f64) -> bool:
+    for v in lengths:
+        if (v - want).abs() < 0.0001: return true
+    false
+
+describe "PDF plot":
+    it "is an A3 page whose wall and opening lengths are the model lengths divided by 50":
+        val s = fixture()
+        val pdf = plot_layout(s.doc).unwrap().content
+        # 420 mm and 297 mm in points: 1190.5512 and 841.8898
+        assert_true(pdf.contains("/MediaBox [0 0 1190.5512 841.8898]"))
+        val lengths = horizontal_mm(pdf)
+        assert_true(has_length(lengths, 3000.0 / 50.0))
+        assert_true(has_length(lengths, 5100.0 / 50.0))
+        assert_true(has_length(lengths, 900.0 / 50.0))
+        assert_false(has_length(lengths, 1200.0 / 50.0))
+        run_command(s, "stretch window=3800,-10;4000,300 by=300,0")
+        val wider = horizontal_mm(plot_layout(s.doc).unwrap().content)
+        assert_true(has_length(wider, 1200.0 / 50.0))
+        assert_true(has_length(wider, 4800.0 / 50.0))
+        assert_false(has_length(wider, 900.0 / 50.0))
+
+    it "shows each placed attribute, the dimension text and the scale":
+        val pdf = plot_layout(fixture().doc).unwrap().content
+        for shown in ["(LATHE) Tj", "(MILL 2) Tj", "(SPARE) Tj", "(900) Tj", "(5800) Tj", "SCALE 1:50"]: assert_true(pdf.contains(shown))
+        # 2.5 mm dimension text on paper is 7.0866 points
+        assert_true(pdf.contains("/F1 7.0866 Tf"))
+
+    it "has a cross-reference table whose offsets point at the objects":
+        val pdf = plot_layout(fixture().doc).unwrap().content
+        val tail = pdf.split("startxref\n")[1].split("\n")[0].to_i64()
+        expect(pdf.substring(tail, tail + 4)).to_equal("xref")
+        val rows = pdf.substring(tail, pdf.len()).split("\n")
+        for n in 1..6:
+            val at = rows[n + 2].substring(0, 10).to_i64()
+            expect(pdf.substring(at, at + 7)).to_equal("{n} 0 obj")
+        val body_len = pdf.split("stream\n")[1].len() - "end".len()
+        assert_true(pdf.contains("/Length {body_len} >>"))
+        expect(body_len).to_be_greater_than(100)
+
+    it "reports text it cannot plot and needs a layout":
+        val s = Session.start("t", LengthUnit.Millimetre)
+        expect(plot_layout(s.doc).is_err()).to_equal(true)
+        run_command(s, "layer A")
+        run_command(s, "text layer=A at=0,0 height=5 value=Größe")
+        run_command(s, "layout S paper=297,210 scale=1:1 view=10,20;277,180 center=0,0")
+        expect(plot_layout(s.doc).unwrap().notes.len()).to_equal(1)

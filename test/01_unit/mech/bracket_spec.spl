@@ -1,0 +1,129 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.core.units.{LengthUnit}
+use engineering.core.session.{Session}
+use engineering.core.model.{Document, field_or, records_of}
+use engineering.app.replay.{run_command}
+use engineering.mech.part.{evaluate_part, mass_properties}
+use engineering.mech.assembly.{place_assembly, assembly_box, bill_of_materials}
+use engineering.release.artifacts.{stale_artifacts, artifact_name}
+
+fn fixture() -> Session:
+    val s = Session.start("bracket", LengthUnit.Millimetre)
+    for line in file_read_text("test/fixtures/bracket.cmds").replace("\r", "").split("\n"):
+        if line == "" or line.starts_with("#") or line.starts_with("new "): continue
+        val done = run_command(s, line)
+        if done.is_err(): print "FIXTURE {line}: {done.unwrap_err()}"
+    s
+
+fn near(a: f64, b: f64) -> bool: (a - b).abs() < 0.00001
+
+fn stale_names(doc: Document) -> [text]: stale_artifacts(doc).map(\r: artifact_name(r))
+
+# Measured sizes of the generated dimensions of one drawing, in mm.
+fn sizes(doc: Document, origin: text) -> [i64]:
+    var out: [i64] = []
+    for r in records_of(doc, "dimension"):
+        if field_or(r, "origin", "") != origin: continue
+        val axis = if field_or(r, "vertical", "") == "yes": "y" else: "x"
+        out.push((field_or(r, "b_" + axis, "").to_i64() - field_or(r, "a_" + axis, "").to_i64()) / 1000000)
+    out.sort()
+    out
+
+describe "mounting bracket":
+    it "has the volume, mass and box of the hand calculation":
+        # 120*80*10 - 4*pi*4.5^2*10 = 96000 - 2544.690049 mm^3; steel 7850 kg/m^3
+        val m = mass_properties(evaluate_part(fixture().doc, "BASE").unwrap())
+        assert_true(near(m.volume_mm3, 93455.309951))
+        assert_true(near(m.mass_kg, 0.733624183))
+        expect(m.box.high_x).to_equal(120000000)
+        expect(m.box.high_y).to_equal(80000000)
+        expect(m.box.high_z).to_equal(10000000)
+
+    it "places the cover on the base with no freedom left":
+        val placed = place_assembly(fixture().doc).unwrap()
+        expect(placed.len()).to_equal(2)
+        expect(placed[1].at.z).to_equal(10000000)
+        expect(placed[1].at.x).to_equal(0)
+        expect(placed[1].at.y).to_equal(0)
+        expect(placed[1].freedom).to_equal(0)
+        expect(assembly_box(placed).high_z).to_equal(14000000)
+
+    it "lists each part once with quantity and mass":
+        val s = fixture()
+        run_command(s, "occurrence spare part=COVER")
+        val rows = bill_of_materials(s.doc).unwrap()
+        expect(rows.len()).to_equal(2)
+        expect(rows[1].quantity).to_equal(2)
+        # cover: (120*80 - 2*pi*4.5^2)*4 = 38400 - 508.938010 mm^3; 2700 kg/m^3
+        assert_true(near(rows[1].unit_kg, 0.102305867))
+        assert_true(near(rows[1].total_kg, 0.204611735))
+
+    it "draws the sizes and hole positions through drafting entities":
+        val s = fixture()
+        # overall 120, 80, 10 and hole positions 15, 105 across and 15, 65 up
+        expect(sizes(s.doc, "drawing:BASE")).to_equal([10, 15, 15, 65, 80, 105, 120])
+        val circles = records_of(s.doc, "circle").filter(\r: field_or(r, "origin", "") == "drawing:BASE")
+        expect(circles.len()).to_equal(4)
+        expect(field_or(circles[0], "radius", "")).to_equal("4500000")
+        val hidden = records_of(s.doc, "line").filter(\r: field_or(r, "layer", "") == "PART-HIDDEN" and field_or(r, "origin", "") == "drawing:BASE")
+        expect(hidden.len()).to_equal(16)
+        assert_true(run_command(s, "export-dxf build/bracket.dxf").is_ok())
+
+    it "carries one changed parameter into mass, placement, drawings and BOM":
+        val s = fixture()
+        expect(stale_names(s.doc).len()).to_equal(0)
+        run_command(s, "set W 150")
+        expect(stale_names(s.doc)).to_equal(["drawing:BASE", "drawing:COVER", "bom:MAIN"])
+        run_command(s, "rebuild")
+        expect(stale_names(s.doc).len()).to_equal(0)
+        # 150*80*10 - 2544.690049
+        assert_true(near(mass_properties(evaluate_part(s.doc, "BASE").unwrap()).volume_mm3, 117455.309951))
+        expect(sizes(s.doc, "drawing:BASE")).to_equal([10, 15, 15, 65, 80, 135, 150])
+        expect(assembly_box(place_assembly(s.doc).unwrap()).high_x).to_equal(150000000)
+        # 0.00011745530995 m^3 * 7850 = 0.922024 kg
+        assert_true(field_or(records_of(s.doc, "bom")[0], "content", "").contains("BASE STEEL qty 1 unit 0.922024 kg"))
+        run_command(s, "undo")
+        run_command(s, "undo")
+        expect(sizes(s.doc, "drawing:BASE")).to_equal([10, 15, 15, 65, 80, 105, 120])
+        expect(stale_names(s.doc).len()).to_equal(0)
+
+    it "marks only what a change affects":
+        val s = fixture()
+        run_command(s, "set T 12")
+        expect(stale_names(s.doc)).to_equal(["drawing:BASE", "bom:MAIN"])
+        expect(place_assembly(s.doc).unwrap()[1].at.z).to_equal(12000000)
+
+    it "refuses a change that breaks the part, and conflicting constraints and mates":
+        val s = fixture()
+        val before = s.doc.revision.n
+        expect(run_command(s, "set EDGE 4").unwrap_err()).to_contain("cuts the outline")
+        expect(run_command(s, "set W 38").unwrap_err()).to_contain("overlap")
+        expect(run_command(s, "constrain BASE distance a=p4 b=p3 value=W+1").unwrap_err()).to_contain("conflicts with")
+        expect(run_command(s, "constrain BASE distance a=p4 b=p3 value=W").unwrap()).to_contain("0 degrees of freedom left, redundant")
+        expect(run_command(s, "mate concentric a=base.h3 b=cover.h2").unwrap_err()).to_contain("conflicting mate")
+        expect(s.doc.revision.n).to_equal(before + 1)
+        expect(run_command(s, "move 60 by=1,1").is_err()).to_equal(true)
+
+    it "turns and flips a part to satisfy its mates":
+        val s = Session.start("turn", LengthUnit.Millimetre)
+        for line in ["material M density=1000", "part P material=M", "point P a at=0,0", "point P b at=9,0", "point P c at=9,9", "constrain P coincident a=a b=origin", "constrain P horizontal a=a b=b", "constrain P vertical a=b b=c", "constrain P distance a=a b=b value=40", "constrain P distance a=b b=c value=30", "plate P outline=a,b,c thickness=5", "hole P u x=30 y=10 diameter=2", "hole P v x=30 y=15 diameter=2", "occurrence one part=P", "occurrence two part=P", "mate planar a=one.top b=two.top", "mate concentric a=one.u b=two.u"]:
+            val done = run_command(s, line)
+            if done.is_err(): print "{line}: {done.unwrap_err()}"
+        val one = place_assembly(s.doc).unwrap()[1]
+        expect(one.freedom).to_equal(1)
+        assert_true(one.at.flipped)
+        # face to face: the second plate reaches from 5 to 10
+        expect(one.at.z).to_equal(10000000)
+        assert_true(run_command(s, "mate concentric a=one.v b=two.v").is_ok())
+        val two = place_assembly(s.doc).unwrap()[1]
+        # flipping turns (0,5) between the holes into (0,-5); half a turn undoes it
+        assert_true(near(two.at.cosine, -1.0))
+        expect(two.at.x).to_equal(60000000)
+        expect(two.at.y).to_equal(0)
+        # triangle 40*30/2*5 less two holes of radius 1: 3000 - 10*pi
+        assert_true(near(mass_properties(evaluate_part(s.doc, "P").unwrap()).volume_mm3, 2968.584073))
+
+    it "names the missing provider for solid operations":
+        val s = fixture()
+        for verb in ["boolean", "fillet", "export-step", "import-step"]: expect(run_command(s, "{verb} BASE").unwrap_err()).to_contain("needs a geometry provider")

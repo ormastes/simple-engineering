@@ -1,0 +1,78 @@
+use std.spec
+use engineering.surface.bspline.{V3, Curve, Surface, uniform_knots, knots_error, curve_derivative, curve_curvature, surface_point, surface_normal}
+use engineering.surface.seam.{seam_gap}
+
+fn v(x: f64, y: f64, z: f64) -> V3: V3(x: x, y: y, z: z)
+
+fn near(a: f64, b: f64) -> bool:
+    if (a - b).abs() >= 0.000000001: print "{a} is not {b}"
+    (a - b).abs() < 0.000000001
+
+# A sheet whose section in x is given by its poles, 1 mm deep in y.
+fn sheet(degree: i64, section: [V3]) -> Surface:
+    var poles: [V3] = []
+    for p in section:
+        poles.push(p)
+        poles.push(v(p.x, p.y + 1.0, p.z))
+    Surface(degree_u: degree, degree_v: 1, knots_u: uniform_knots(degree, section.len()), knots_v: uniform_knots(1, 2), poles: poles)
+
+# z = x*x: slope 2x and curvature 2 / (1 + 4x*x)^1.5
+fn parabola() -> Surface: sheet(2, [v(0.0, 0.0, 0.0), v(0.5, 0.0, 0.0), v(1.0, 0.0, 1.0)])
+
+describe "B-spline curve":
+    it "follows a parabola with its slope and curvature":
+        val c = Curve(degree: 2, knots: uniform_knots(2, 3), poles: [v(0.0, 0.0, 0.0), v(0.5, 0.0, 0.0), v(1.0, 1.0, 0.0)])
+        assert_true(near(curve_derivative(c, 0.3, 0).y, 0.09))
+        assert_true(near(curve_derivative(c, 0.3, 1).y, 0.6))
+        assert_true(near(curve_derivative(c, 1.0, 2).y, 2.0))
+        assert_true(near(curve_curvature(c, 0.0).unwrap(), 2.0))
+        # 2 / 2^1.5
+        assert_true(near(curve_curvature(c, 0.5).unwrap(), 0.7071067811865476))
+
+    it "weighs the poles 1/4, 1/2, 1/4 at the inner knot of five cubic poles":
+        # by inserting the knot 0.5 twice by hand
+        val c = Curve(degree: 3, knots: uniform_knots(3, 5), poles: [v(9.0, 9.0, 0.0), v(4.0, 0.0, 0.0), v(0.0, 6.0, 0.0), v(8.0, 0.0, 0.0), v(7.0, 7.0, 0.0)])
+        val p = curve_derivative(c, 0.5, 0)
+        assert_true(near(p.x, 3.0) and near(p.y, 3.0))
+        val last = curve_derivative(c, 1.0, 0)
+        assert_true(near(last.x, 7.0) and near(last.y, 7.0))
+
+    it "refuses unusable knots and a point without a tangent":
+        assert_true(knots_error(3, 3, uniform_knots(2, 3)).is_some())
+        assert_true(knots_error(1, 2, [0.0, 0.0, 1.0]).is_some())
+        assert_true(knots_error(1, 2, [0.0, 1.0, 0.0, 1.0]).is_some())
+        assert_true(knots_error(2, 3, uniform_knots(2, 3)).is_none())
+        val still = Curve(degree: 1, knots: uniform_knots(1, 2), poles: [v(1.0, 1.0, 0.0), v(1.0, 1.0, 0.0)])
+        assert_true(curve_curvature(still, 0.5).is_err())
+
+describe "B-spline surface":
+    it "has the point and the normal of the parabolic sheet":
+        val p = surface_point(parabola(), 0.5, 0.25)
+        assert_true(near(p.at.x, 0.5) and near(p.at.y, 0.25) and near(p.at.z, 0.25))
+        # the slope is 1, so the normal leans back by 45 degrees
+        val n = surface_normal(p).unwrap()
+        assert_true(near(n.x, 0.0 - 0.7071067811865476) and near(n.y, 0.0) and near(n.z, 0.7071067811865476))
+
+describe "seam":
+    it "shows no gap to the continued sheet, whichever way it is parametrised":
+        val next = seam_gap(parabola(), "u1", sheet(2, [v(1.0, 0.0, 1.0), v(1.5, 0.0, 2.0), v(2.0, 0.0, 4.0)]), "u0", false).unwrap()
+        assert_true(near(next.position_mm, 0.0) and near(next.normal_deg, 0.0) and near(next.curvature_per_mm, 0.0))
+        val backward = seam_gap(parabola(), "u1", sheet(2, [v(2.0, 0.0, 4.0), v(1.5, 0.0, 2.0), v(1.0, 0.0, 1.0)]), "u1", false).unwrap()
+        assert_true(near(backward.position_mm, 0.0) and near(backward.normal_deg, 0.0) and near(backward.curvature_per_mm, 0.0))
+
+    it "separates a curvature gap from a normal gap and a positional gap":
+        # tangent plane at x 1: only the curvature 2 / 5^1.5 is missing
+        val tangent = seam_gap(parabola(), "u1", sheet(1, [v(1.0, 0.0, 1.0), v(2.0, 0.0, 3.0)]), "u0", false).unwrap()
+        assert_true(near(tangent.position_mm, 0.0) and near(tangent.normal_deg, 0.0) and near(tangent.curvature_per_mm, 0.17888543819998318))
+        # level plane 0.02 above: the angle is atan 2
+        val level = seam_gap(parabola(), "u1", sheet(1, [v(1.0, 0.0, 1.02), v(2.0, 0.0, 1.02)]), "u0", false).unwrap()
+        assert_true(near(level.position_mm, 0.02) and near(level.normal_deg, 63.43494882292201))
+
+    it "measures 180 degrees where a sheet folds back on its neighbour":
+        assert_true(near(seam_gap(parabola(), "u1", parabola(), "u1", false).unwrap().normal_deg, 180.0))
+
+    it "sees edges that run in opposite directions":
+        # sampled the wrong way round, the ends are 1 mm apart
+        val same = sheet(2, [v(1.0, 0.0, 1.0), v(1.5, 0.0, 2.0), v(2.0, 0.0, 4.0)])
+        assert_true(near(seam_gap(parabola(), "u1", same, "u0", true).unwrap().position_mm, 1.0))
+        assert_true(seam_gap(parabola(), "w1", same, "u0", false).is_err())

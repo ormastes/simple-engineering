@@ -1,0 +1,95 @@
+# Independent reader of simulation-only programs. It shares no code with the
+# writer, reads its own numbers and accepts nothing it does not know.
+
+struct ReadMove:
+    operation: text
+    tool: text
+    cutting: bool
+    x: i64
+    y: i64
+    z: i64
+    feed: i64
+
+struct ReadProgram:
+    job: text
+    geometry: text
+    source: text
+    moves: [ReadMove]
+
+# Millimetres with up to six decimals to whole nanometres.
+fn read_number(raw: text) -> i64?:
+    var sign = 1
+    var whole = 0
+    var decimals = -1
+    var digits = 0
+    var first = true
+    for c in raw.chars():
+        val code = c.char_code_at(0)
+        if first and code == 45: sign = -1
+        elif code == 46 and decimals < 0: decimals = 0
+        elif code >= 48 and code <= 57:
+            whole = whole * 10 + (code - 48)
+            digits = digits + 1
+            if decimals >= 0: decimals = decimals + 1
+        else: return None
+        first = false
+    # 12 whole digits and 6 decimals fit an i64.
+    if digits == 0 or decimals > 6 or digits - (if decimals < 0: 0 else: decimals) > 12: return None
+    var missing = 6 - (if decimals < 0: 0 else: decimals)
+    while missing > 0:
+        whole = whole * 10
+        missing = missing - 1
+    Some(sign * whole)
+
+fn read_target(words: [text], line: i64) -> Result<[i64], text>:
+    var out: [i64] = []
+    for i in 1..4:
+        val n = read_number(words[i])
+        if n.is_none(): return Err("line {line}: {words[i]} is not a position")
+        out.push(n.unwrap())
+    Ok(out)
+
+pub fn read_program(content: text) -> Result<ReadProgram, text>:
+    val banner = "SIMULATION ONLY - NOT A MACHINE PROGRAM"
+    val lines = content.split("\n")
+    if lines[0] != banner: return Err("line 1: the simulation-only banner is missing")
+    if lines.len() < 3 or lines[lines.len() - 1] != "" or lines[lines.len() - 2] != banner: return Err("truncated program: no closing banner")
+    var header = ["", "", ""]
+    var operation = ""
+    var tool = ""
+    var unit = ""
+    var format = ""
+    var ended = false
+    var moves: [ReadMove] = []
+    for i in 1..(lines.len() - 2):
+        val at = i + 1
+        val words = lines[i].split(" ")
+        val head = words[0]
+        if ended: return Err("line {at}: text after the end")
+        if lines[i] == banner: continue
+        elif head == "format": format = lines[i]
+        elif head == "job" and words.len() == 2: header[0] = words[1]
+        elif head == "geometry" and words.len() == 2: header[1] = words[1]
+        elif head == "source" and words.len() == 2: header[2] = words[1]
+        elif head == "unit" and words.len() == 2: unit = words[1]
+        elif head == "operation" and words.len() == 2:
+            operation = words[1]
+            tool = ""
+        elif head == "use-tool" and words.len() == 2: tool = words[1]
+        elif head == "simulate-rapid-to" and words.len() == 4:
+            if tool == "" or unit != "mm": return Err("line {at}: move before its tool and unit")
+            val p = read_target(words, at)?
+            moves.push(ReadMove(operation: operation, tool: tool, cutting: false, x: p[0], y: p[1], z: p[2], feed: 0))
+        elif head == "simulate-cut-to" and words.len() == 7 and words[4] == "at" and words[6] == "per-minute":
+            if tool == "" or unit != "mm": return Err("line {at}: move before its tool and unit")
+            val p = read_target(words, at)?
+            val feed = read_number(words[5])
+            if feed.is_none(): return Err("line {at}: {words[5]} is not a feed")
+            moves.push(ReadMove(operation: operation, tool: tool, cutting: true, x: p[0], y: p[1], z: p[2], feed: feed.unwrap()))
+        elif head == "end" and words.len() == 3:
+            if words[1] != "{moves.len()}": return Err("line {at}: the program states {words[1]} moves and has {moves.len()}")
+            ended = true
+        else: return Err("line {at}: unsupported command {lines[i]}")
+    if not ended: return Err("truncated program: no end")
+    if format != "format simple-engineering-simulation 1": return Err("unknown program format")
+    Ok(ReadProgram(job: header[0], geometry: header[1], source: header[2], moves: moves))
