@@ -42,7 +42,8 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 | `same_way` left out | the child faces the parent: X agrees, Z opposes | inferred |
 | `material` | a label; no density or strength is looked up | - |
 | `color`, `made`, `mass`, `check`, `tolerance` and similar | a warning; the shape is not affected, and a conversion is refused | - |
-| every other feature: polygons, slots, fillets, chamfers, booleans, blind holes, patterns, mirrors, sliding joints, nested assemblies | refused by name and line | - |
+| `chamfer: {corners: "blank", size: 3}`, once for each part | 45 degrees on the four upright corners of a rectangular body; the sides keep their names, the new faces are `<step>.side0` to `side3` | own to the SDN form: no Partdown 2 spelling was seen, so writing `.part` source is refused |
+| every other feature: polygons, slots, fillets, other chamfers, booleans, blind holes, patterns, mirrors, sliding joints, nested assemblies | refused by name and line | - |
 
 ## Exactness
 
@@ -67,7 +68,7 @@ The text is the only editable copy. `edit` replaces the characters of one value 
 |---|---|
 | click a face, an edge, a hole, a line or a value | the face, the edge that makes it and the lines behind both are marked |
 | drag an edge or a circle | the one length parameter that moves it follows, in steps of 0.5 mm or 1/16 inch and inside its range; letting go is one change in the text |
-| Enter, a value, Enter | changes the selected parameter, the diameter of a hole, the height of the body or the angle of a joint; `at=[pitch, 4]` names another value of the same step |
+| Enter, a value, Enter | changes the selected parameter, the diameter of a hole, the height of the body, the size of a chamfer or the angle of a joint; `at=[pitch, 4]` names another value of the same step |
 | M on a selected face, then click others | the distance or angle to each, or the diameter of a round face; M on the same face ends it |
 | Ctrl+Z, Ctrl+Y, Ctrl+S (or Cmd) | undo, redo, save |
 | drag, wheel, 1-7, F, X Y Z, [ ], C, H, I, A, W on the part | turn, zoom, standard views, fit, section, move it, no section, hide, isolate, show all, wider selection |

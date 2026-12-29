@@ -12,6 +12,7 @@ use engineering.partdown.graph.{graph_text, graph_digest, is_error}
 use engineering.partdown.assembly.{read_design}
 use engineering.partdown.model.{Override, bind_part, finished_solid, solid_volume, solid_box, geometry_digest}
 use engineering.partdown.write.{write_sdn, write_source, conversion_losses}
+use engineering.partdown.edit.{renamed_step}
 
 val NATIVE = "test/fixtures/partdown/gauge.partdown.sdn"
 val SOURCE = "test/fixtures/partdown/gauge.part"
@@ -86,6 +87,33 @@ describe "a design that cannot be built":
         val second = "    - id: twin\n      hole: \{face: \"blank.top\", at: [\"pitch + 5\", -7], d: 6\}\n"
         expect(first_problem(file_read_text(NATIVE) + second)).to_start_with("PD-GEOMETRY@")
         expect(first_problem(file_read_text(NATIVE) + second.replace("pitch + 5", "pitch - 20"))).to_equal("none")
+
+    it "refuses a chamfer that the body has no room for":
+        val plate = file_read_text(NATIVE)
+        val cut = "    - id: trim\n      chamfer: \{corners: \"blank\", size: 6\}\n"
+        val near_corner = "    - id: pin\n      hole: \{face: \"blank.top\", at: [28, -14], d: 4\}\n"
+        expect(first_problem(plate + cut)).to_equal("none")
+        expect(first_problem(plate + near_corner)).to_equal("none")
+        # The rectangle has room for the hole, the cut corner has not.
+        expect(first_problem(plate + near_corner + cut)).to_start_with("PD-GEOMETRY@")
+        expect(first_problem(plate + cut + near_corner)).to_start_with("PD-GEOMETRY@")
+        # The short sides are 36 long: 18 would leave nothing of them.
+        expect(first_problem(plate + cut.replace("6", "18"))).to_start_with("PD-GEOMETRY@")
+        expect(first_problem(plate + cut.replace("6", "17.999"))).to_equal("none")
+        expect(first_problem(plate + cut.replace("6", "0"))).to_start_with("PD-SIZE@")
+        expect(first_problem(plate + cut + cut.replace("trim", "again"))).to_start_with("PD-UNSUPPORTED@")
+        expect(first_problem(plate + cut.replace("blank", "outline"))).to_start_with("PD-REFERENCE@")
+        val round = file_read_text("test/fixtures/partdown/round_boss.partdown.sdn")
+        val body = bind_part(read_design(round).unwrap(), [], false).solids[0].feature
+        expect(first_problem(round + cut.replace("blank", body))).to_start_with("PD-UNSUPPORTED@")
+
+    it "keeps a chamfer in SDN and never invents its source spelling":
+        val source = file_read_text("test/fixtures/partdown/cut_corners.partdown.sdn")
+        val design = read_design(source).unwrap()
+        expect(graph_digest(read_design(write_sdn(design)).unwrap())).to_equal(graph_digest(design))
+        expect(conversion_losses(design, true).map(\d: d.message).join(";")).to_contain("no Partdown 2 spelling of a chamfer")
+        expect(renamed_step(source, "blank", "slab").unwrap()).to_contain("corners: \"slab\"")
+        expect(first_problem(file_read_text(SOURCE).replace("  bore =", "  trim = chamfer(blank, 3)\n  bore ="))).to_start_with("PD-UNSUPPORTED@")
 
     it "refuses features it does not have":
         expect(first_problem(file_read_text(NATIVE) + "    - id: soft\n      fillet: \{edges: \"blank\", r: 1\}\n")).to_start_with("PD-UNSUPPORTED@")

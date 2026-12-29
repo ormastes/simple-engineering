@@ -4,6 +4,7 @@
 # cylinder surfaces, lines and circles: nothing is approximated. Not written:
 # feature history, parameters, constraints, joints, materials and colours.
 
+use std.common.math.special.{sqrt_f64}
 use engineering.core.units.{ExactLength, format_decimal}
 use engineering.core.geom.{Point2, round_nm}
 use engineering.core.slices.{part}
@@ -90,7 +91,8 @@ class StepOut:
         self.add("EDGE_CURVE('',#{from_vertex},#{to_vertex},#{line},.T.)")
 
     me unit_direction(b: Basis, a: [i64], c: [i64]) -> i64:
-        self.direction(world_direction(b, sign(c[0] - a[0]), sign(c[1] - a[1]), sign(c[2] - a[2])))
+        val d = unit_of(a, c)
+        self.direction(world_direction(b, d[0], d[1], d[2]))
 
     me round(b: Basis, vertex: i64, center: Point2, radius: ExactLength, w: i64) -> i64:
         val place = self.axes(b, center.x.nm, center.y.nm, w, 1.0)
@@ -129,7 +131,14 @@ class StepOut:
         val x = self.direction(p.x)
         self.add("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})")
 
-fn sign(n: i64) -> f64: if n > 0: 1.0 elif n < 0: -1.0 else: 0.0
+# The direction from a to c; exactly 1 or 0 along an axis.
+fn unit_of(a: [i64], c: [i64]) -> [f64]:
+    val x = (c[0] - a[0]) as f64
+    val y = (c[1] - a[1]) as f64
+    val z = (c[2] - a[2]) as f64
+    val size = sqrt_f64(x * x + y * y + z * z)
+    [x / size, y / size, z / size]
+
 fn flag(yes: bool) -> text: if yes: ".T." else: ".F."
 
 fn refs(ids: [i64]) -> text:
@@ -169,7 +178,7 @@ fn write_solid(out: StepOut, s: Solid) -> i64:
     var upper: [i64] = []
     match s.outline.edge:
         case HatchLoop.Disc(center, radius):
-            val tube = write_tube(out, s, "{s.feature}.side", center, radius, false)
+            val tube = write_tube(out, s, s.sides[0], center, radius, false)
             lower = [tube.lower]
             upper = [tube.upper]
             faces.push(tube.face)
@@ -191,15 +200,16 @@ fn write_solid(out: StepOut, s: Solid) -> i64:
                 val p = points[i]
                 val q = points[(i + 1) % n]
                 val origin = out.at(b, p.x.nm, p.y.nm, 0)
-                # Outward from a counterclockwise edge along a sketch axis.
-                val du = sign(q.x.nm - p.x.nm)
-                val dv = sign(q.y.nm - p.y.nm)
+                # Outward from a counterclockwise edge.
+                val way = unit_of([p.x.nm, p.y.nm, 0], [q.x.nm, q.y.nm, 0])
+                val du = way[0]
+                val dv = way[1]
                 val normal = out.direction(world_direction(b, dv, 0.0 - du, 0.0))
                 val along = out.direction(world_direction(b, du, dv, 0.0))
                 val place = out.add("AXIS2_PLACEMENT_3D('',#{origin},#{normal},#{along})")
                 val surface = out.add("PLANE('',#{place})")
                 val edge = out.bound(Loop3(edges: [lower[i], posts[(i + 1) % n], upper[i], posts[i]], forward: [true, true, false, false]), true)
-                faces.push(out.face("{s.feature}.side{i}", [edge], surface, true))
+                faces.push(out.face(s.sides[i], [edge], surface, true))
     val yes = lower.map(\_e: true)
     val no = lower.map(\_e: false)
     var under = [out.bound(Loop3(edges: lower.reverse(), forward: no), true)]

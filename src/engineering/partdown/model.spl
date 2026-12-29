@@ -48,6 +48,8 @@ struct Solid:
     feature: text
     sketch: text
     outline: Outline
+    # The name of the face over each edge of the outline.
+    sides: [text]
     basis: Basis
     height: ExactLength
     holes: [Hole]
@@ -353,9 +355,61 @@ fn bind_extrude(b: Binder, step: Step, sketches: [SketchModel], solids: [Solid])
             b.report("PD-UNSUPPORTED", "extruding a sketch with more than one shape is not supported", step)
             return None
         if height.is_none(): return None
-        return Some(Solid(feature: step.id, sketch: s.id, outline: s.outlines[0], basis: s.basis, height: height.unwrap(), holes: []))
+        return Some(Solid(feature: step.id, sketch: s.id, outline: s.outlines[0], sides: side_names(step.id, s.outlines[0].edge), basis: s.basis, height: height.unwrap(), holes: []))
     missing(b, profile, "a sketch", step)
     None
+
+fn side_names(feature: text, edge: HatchLoop) -> [text]:
+    match edge:
+        case HatchLoop.Ring(points):
+            var out: [text] = []
+            for k in 0..points.len(): out.push("{feature}.side{k}")
+            out
+        case HatchLoop.Disc(_, _): ["{feature}.side"]
+
+fn with_holes(s: Solid, holes: [Hole]) -> Solid: Solid(feature: s.feature, sketch: s.sketch, outline: s.outline, sides: s.sides, basis: s.basis, height: s.height, holes: holes)
+
+fn toward(a: Point2, b: Point2, nm: i64) -> Point2:
+    Point2(x: ExactLength(nm: a.x.nm + sign_nm(b.x.nm - a.x.nm) * nm), y: ExactLength(nm: a.y.nm + sign_nm(b.y.nm - a.y.nm) * nm))
+
+fn sign_nm(n: i64) -> i64: if n > 0: 1 elif n < 0: -1 else: 0
+
+# Cuts the upright corners of a rectangular body at 45 degrees. The sides
+# keep their names; the new faces are named after this step.
+fn bind_chamfer(b: Binder, step: Step, solids: [Solid]) -> Solid?:
+    val name = arg_word(step.args, "corners")
+    val size = b.size(step.args, "size", step)
+    if solids.len() == 0 or solids[0].feature != name:
+        missing(b, name, "a body", step)
+        return None
+    val body = solids[0]
+    match body.outline.edge:
+        case HatchLoop.Disc(_, _):
+            b.report("PD-UNSUPPORTED", "{name} is round and has no upright corners", step)
+            None
+        case HatchLoop.Ring(points):
+            # ponytail: every outline is a rectangle along the sketch axes. Other outlines need the angle of each corner.
+            if points.len() != 4:
+                b.report("PD-UNSUPPORTED", "the corners of {name} are already cut", step)
+                return None
+            if size.is_none(): return None
+            val cut = size.unwrap().nm
+            val box = outline_box(body.outline.edge)
+            if cut >= (lower_nm(box[2] - box[0], box[3] - box[1]) + 1) / 2:
+                b.report("PD-GEOMETRY", "a chamfer of this size leaves nothing of a side of {name}", step)
+                return None
+            var ring: [Point2] = []
+            var sides: [text] = []
+            for k in 0..4:
+                val p = points[k]
+                val q = points[(k + 1) % 4]
+                ring = ring + [toward(p, q, cut), toward(q, p, cut)]
+                sides = sides + [body.sides[k], "{step.id}.side{k}"]
+            val out = Solid(feature: body.feature, sketch: body.sketch, outline: Outline(id: body.outline.id, edge: HatchLoop.Ring(ring)), sides: sides, basis: body.basis, height: body.height, holes: body.holes)
+            if val why = hole_error(out):
+                b.report("PD-GEOMETRY", why, step)
+                return None
+            Some(out)
 
 fn bind_hole(b: Binder, step: Step, solids: [Solid]) -> Hole?:
     val face = arg_word(step.args, "face").split(".")
@@ -376,7 +430,7 @@ fn bind_hole(b: Binder, step: Step, solids: [Solid]) -> Hole?:
         b.report("PD-PRECISION", "the radius is finer than 1 nm", step)
         return None
     val hole = Hole(name: step.id, center: center.unwrap(), diameter: diameter.unwrap())
-    val problem = hole_error(Solid(feature: body.feature, sketch: body.sketch, outline: body.outline, basis: body.basis, height: body.height, holes: body.holes + [hole]))
+    val problem = hole_error(with_holes(body, body.holes + [hole]))
     if val why = problem:
         b.report("PD-GEOMETRY", why, step)
         return None
@@ -424,7 +478,10 @@ pub fn bind_part(design: Design, overrides: [Override], nearest: bool) -> PartMo
         elif step.op == "hole":
             if val h = bind_hole(b, step, solids):
                 val old = solids[0]
-                solids = [Solid(feature: old.feature, sketch: old.sketch, outline: old.outline, basis: old.basis, height: old.height, holes: old.holes + [h])]
+                solids = [with_holes(old, old.holes + [h])]
+        elif step.op == "chamfer":
+            if val s = bind_chamfer(b, step, solids):
+                solids = [s]
         elif step.op == "frame":
             if val f = b.frame(step): frames.push(f)
     PartModel(name: design.name, material: design.material, unit: design.unit, params: params, sketches: sketches, solids: solids, frames: frames, diagnostics: b.diagnostics)

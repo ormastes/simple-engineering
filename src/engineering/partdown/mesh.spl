@@ -187,12 +187,9 @@ pub fn solid_mesh(s: Solid, tolerance: f64) -> Result<Mesh, text>:
         i = i + 3
     val up = s.basis.name == "xy"
     var faces = [MeshFace(name: "{s.feature}." + (if up: "top" else: "end"), corners: upper), MeshFace(name: "{s.feature}." + (if up: "bottom" else: "start"), corners: lower)]
-    val straight = match s.outline.edge:
-        case HatchLoop.Ring(_): true
-        case HatchLoop.Disc(_, _): false
-    if straight:
-        for k in 0..rings[0].len(): faces.push(MeshFace(name: "{s.feature}.side{k}", corners: wall(rings[0], k, n)))
-    else: faces.push(MeshFace(name: "{s.feature}.side", corners: walls(rings[0], n)))
+    if s.sides.len() > 1:
+        for k in 0..s.sides.len(): faces.push(MeshFace(name: s.sides[k], corners: wall(rings[0], k, n)))
+    else: faces.push(MeshFace(name: s.sides[0], corners: walls(rings[0], n)))
     for k in 0..names.len(): faces.push(MeshFace(name: names[k], corners: walls(rings[k + 1], n)))
     Ok(Mesh(points: points, faces: faces, deviation: deviation))
 

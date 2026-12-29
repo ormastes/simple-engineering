@@ -76,6 +76,7 @@ pub fn rules_for(op: text) -> [ArgRule]:
     if op == "circle": return [may_arg("d", "expr"), may_arg("r", "expr"), may_arg("center", "pair")]
     if op == "extrude": return [need_arg("profile", "word"), need_arg("height", "expr")]
     if op == "hole": return [need_arg("face", "word"), need_arg("at", "pair"), need_arg("d", "expr")]
+    if op == "chamfer": return [need_arg("corners", "word"), need_arg("size", "expr")]
     if op == "frame": return [need_arg("origin", "triple"), need_arg("z", "triple"), may_arg("x", "triple")]
     if op == "use": return [need_arg("part", "text")]
     if op == "fixed": return [need_arg("parent", "word"), need_arg("child", "word"), may_arg("same_way", "word")]
@@ -84,7 +85,7 @@ pub fn rules_for(op: text) -> [ArgRule]:
 
 pub fn step_allowed(kind: text, op: text) -> bool:
     if op == "param" or op == "let" or op == "frame": return true
-    if kind == "part": return op == "sketch" or op == "extrude" or op == "hole"
+    if kind == "part": return op == "sketch" or op == "extrude" or op == "hole" or op == "chamfer"
     op == "use" or op == "fixed" or op == "revolute"
 
 pub fn arity(kind: text) -> i64:

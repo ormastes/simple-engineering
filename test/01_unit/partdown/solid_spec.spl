@@ -11,6 +11,8 @@ use engineering.partdown.model.{PartModel, Solid, bind_part, finished_solid, sol
 use engineering.partdown.mesh.{Mesh, solid_mesh, mesh_volume, triangle_count}
 use engineering.partdown.export_mesh.{MeshSet, Placed3, single_mesh, write_stl, write_glb, write_scene}
 use engineering.partdown.step_file.{part_step}
+use engineering.core.units.{ExactLength}
+use engineering.mech.section.{SectionPlane}
 use engineering.partdown.drawing.{View, make_drawing, drawing_svg, drawing_dxf}
 use engineering.partdown.commands.{run_partdown}
 
@@ -76,6 +78,43 @@ describe "a body":
         var names: [text] = []
         for f in m.faces: names.push(f.name)
         expect(names.join(" ")).to_equal("blank.top blank.bottom blank.side0 blank.side1 blank.side2 blank.side3 bore.wall")
+
+describe "a chamfer of the upright corners":
+    it "takes four corners and leaves the names of the sides":
+        val s = solid_of("cut_corners.partdown.sdn")
+        # Four triangles of 3 x 3 / 2 less than the plate, 5 high.
+        expect(near(solid_volume(s), 11288.628330588, 0.000001)).to_equal(true)
+        val m = solid_mesh(s, 0.05).unwrap()
+        expect(open_edges(m)).to_equal(0)
+        # The round hole is wider than its polygon, so the mesh holds a little more.
+        expect(mesh_volume(m) - solid_volume(s) > 0.0 and mesh_volume(m) - solid_volume(s) < 5.0).to_equal(true)
+        expect(m.faces.map(\f: f.name).join(" ")).to_equal("blank.top blank.bottom blank.side0 trim.side0 blank.side1 trim.side1 blank.side2 trim.side2 blank.side3 trim.side3 bore.wall")
+
+    it "has slanted planes with unit normals in STEP":
+        val out = part_step("Cut", solid_of("cut_corners.partdown.sdn"))
+        expect(count_of(out, "=ADVANCED_FACE(")).to_equal(11)
+        expect(count_of(out, "ADVANCED_FACE('trim.side")).to_equal(4)
+        val lines = out.split("\n")
+        for want in ["trim.side0:0.707106781186", "trim.side2:-0.707106781186"]:
+            val name = want.split(":")[0]
+            val face = lines.filter(\l: l.contains("ADVANCED_FACE('{name}'"))[0]
+            val refs = face.split("#")
+            val plane = line_of_id(lines, refs[refs.len() - 1])
+            val place = line_of_id(lines, plane.split("#")[2])
+            expect(line_of_id(lines, place.split("#")[3])).to_contain("DIRECTION('',(" + want.split(":")[1])
+
+    it "is drawn in every view":
+        val m = model_of("cut_corners.partdown.sdn")
+        for v in [View.Sketch(""), View.ThreeViews, View.Section(SectionPlane.AtY(ExactLength(nm: 17000000)))]: expect(make_drawing(m, v).is_ok()).to_equal(true)
+        val svg = drawing_svg(m, make_drawing(m, View.ThreeViews).unwrap())
+        # From the left in the front view: 3 and 61 of 64; in the right view 3 and 33 of 36.
+        for size in ["61", "33"]: expect(svg).to_contain(">{size}<")
+
+# The record that a reference such as "12," or "12)" names.
+fn line_of_id(lines: [text], reference: text) -> text:
+    val id = reference.split(",")[0].split(")")[0]
+    val found = lines.filter(\l: l.starts_with("#{id}="))
+    if found.len() == 0: "" else: found[0]
 
 describe "written bodies":
     it "are exact in STEP":
