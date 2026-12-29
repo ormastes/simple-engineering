@@ -1,0 +1,191 @@
+# Exact dimensioned values for part parameters.
+#
+# A value is a whole fraction. Lengths count nanometres and angles count
+# microdegrees, so 64 mm / 4 is exact, and 64 mm / 3 stays a fraction until
+# something needs it on the whole-nanometre grid. `bare` marks a number that
+# was written without a unit; it takes the unit of the place it is used in.
+
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, LENGTH_LIMIT_NM, MICRODEG, unit_nm, format_decimal, is_digits}
+use engineering.core.geom.{scale_nearest}
+use engineering.core.slices.{part}
+
+struct Quantity:
+    num: i64
+    den: i64
+    length: i64
+    angle: i64
+    bare: bool
+
+# How a value that is not a whole nanometre is treated. `nearest` is chosen
+# by the caller by name and is never the default.
+struct Grid:
+    unit: LengthUnit
+    nearest: bool
+
+val PRODUCT_LIMIT = 9000000000000000000
+
+fn magnitude(n: i64) -> i64: if n < 0: 0 - n else: n
+
+fn quantity_divisor(a: i64, b: i64) -> i64:
+    var x = magnitude(a)
+    var y = magnitude(b)
+    while y != 0:
+        val rest = x % y
+        x = y
+        y = rest
+    if x == 0: 1 else: x
+
+fn times(a: i64, b: i64) -> Result<i64, text>:
+    if a != 0 and b != 0 and magnitude(a) > PRODUCT_LIMIT / magnitude(b): return Err("the value is out of range")
+    Ok(a * b)
+
+fn plus(a: i64, b: i64) -> Result<i64, text>:
+    if magnitude(a) > PRODUCT_LIMIT / 2 or magnitude(b) > PRODUCT_LIMIT / 2: return Err("the value is out of range")
+    Ok(a + b)
+
+fn reduced(num: i64, den: i64, length: i64, angle: i64, bare: bool) -> Quantity:
+    val d = quantity_divisor(num, den)
+    val sign = if den < 0: -1 else: 1
+    Quantity(num: sign * num / d, den: sign * den / d, length: length, angle: angle, bare: bare)
+
+# Digits with an optional fraction and exponent, as written.
+pub fn parse_number(source: text) -> Result<Quantity, text>:
+    val pieces = source.replace("E", "e").split("e")
+    val sides = pieces[0].split(".")
+    if pieces.len() > 2 or sides.len() > 2: return Err("not a number: {source}")
+    val fraction = if sides.len() == 2: sides[1] else: ""
+    val digits = sides[0] + fraction
+    if not is_digits(digits) or sides[0] == "" or (sides.len() == 2 and fraction == ""): return Err("not a number: {source}")
+    var shift = 0 - fraction.len()
+    if pieces.len() == 2:
+        val negative = pieces[1].starts_with("-")
+        val body = pieces[1].replace("-", "").replace("+", "")
+        if not is_digits(body) or body.len() > 3: return Err("not a number: {source}")
+        val e = body.to_i64()
+        shift = if negative: shift - e else: shift + e
+    if digits.len() > 18 or shift > 18 or shift < -18: return Err("too many digits: {source}")
+    var num = digits.to_i64()
+    var den = 1
+    for _i in 0..magnitude(shift):
+        if shift > 0:
+            num = times(num, 10)?
+        else:
+            den = den * 10
+    Ok(reduced(num, den, 0, 0, true))
+
+pub fn with_unit(q: Quantity, name: text) -> Result<Quantity, text>:
+    if name == "deg": return Ok(reduced(times(q.num, MICRODEG)?, q.den, 0, 1, false))
+    var scale = 0
+    if name == "mm":
+        scale = unit_nm(LengthUnit.Millimetre)
+    elif name == "cm":
+        scale = unit_nm(LengthUnit.Centimetre)
+    elif name == "m":
+        scale = unit_nm(LengthUnit.Metre)
+    elif name == "in":
+        scale = unit_nm(LengthUnit.Inch)
+    elif name == "ft":
+        scale = unit_nm(LengthUnit.Foot)
+    else: return Err("unknown unit {name}")
+    val d = quantity_divisor(scale, q.den)
+    Ok(reduced(times(q.num, scale / d)?, q.den / d, 1, 0, false))
+
+pub fn dimension_name(q: Quantity) -> text:
+    if q.length == 0 and q.angle == 0: return if q.bare: "a number" else: "a ratio"
+    if q.length == 1 and q.angle == 0: return "a length"
+    if q.length == 0 and q.angle == 1: return "an angle"
+    "a value of dimension length^{q.length} angle^{q.angle}"
+
+fn adopt(q: Quantity, like: Quantity, unit: LengthUnit) -> Result<Quantity, text>:
+    if not q.bare or (like.length == 0 and like.angle == 0): return Ok(q)
+    if like.length == 1 and like.angle == 0: return Ok(reduced(times(q.num, unit_nm(unit))?, q.den, 1, 0, false))
+    if like.length == 0 and like.angle == 1: return Ok(reduced(times(q.num, MICRODEG)?, q.den, 0, 1, false))
+    Ok(q)
+
+struct Pair:
+    a: Quantity
+    b: Quantity
+
+fn alike(a: Quantity, b: Quantity, unit: LengthUnit) -> Result<Pair, text>:
+    val left = adopt(a, b, unit)?
+    val right = adopt(b, a, unit)?
+    if left.length != right.length or left.angle != right.angle: return Err("{dimension_name(left)} and {dimension_name(right)} do not combine")
+    Ok(Pair(a: left, b: right))
+
+pub fn negated(q: Quantity) -> Quantity:
+    Quantity(num: 0 - q.num, den: q.den, length: q.length, angle: q.angle, bare: q.bare)
+
+pub fn sum(a: Quantity, b: Quantity, unit: LengthUnit) -> Result<Quantity, text>:
+    val p = alike(a, b, unit)?
+    val d = quantity_divisor(p.a.den, p.b.den)
+    val left = times(p.a.num, p.b.den / d)?
+    val right = times(p.b.num, p.a.den / d)?
+    Ok(reduced(plus(left, right)?, times(p.a.den / d, p.b.den)?, p.a.length, p.a.angle, p.a.bare and p.b.bare))
+
+pub fn product(a: Quantity, b: Quantity) -> Result<Quantity, text>:
+    val c = quantity_divisor(a.num, b.den)
+    val d = quantity_divisor(b.num, a.den)
+    val num = times(a.num / c, b.num / d)?
+    val den = times(a.den / d, b.den / c)?
+    Ok(reduced(num, den, a.length + b.length, a.angle + b.angle, a.bare and b.bare))
+
+pub fn quotient(a: Quantity, b: Quantity) -> Result<Quantity, text>:
+    if b.num == 0: return Err("division by zero")
+    product(a, reduced(b.den, b.num, 0 - b.length, 0 - b.angle, b.bare))
+
+# -1, 0 or 1.
+pub fn compare(a: Quantity, b: Quantity, unit: LengthUnit) -> Result<i64, text>:
+    val d = sum(a, negated(b), unit)?
+    Ok(if d.num < 0: -1 elif d.num > 0: 1 else: 0)
+
+pub fn floored(q: Quantity) -> Result<Quantity, text>:
+    if q.length != 0 or q.angle != 0: return Err("floor needs a plain number, not {dimension_name(q)}")
+    val down = q.num / q.den
+    val n = if q.num < 0 and down * q.den != q.num: down - 1 else: down
+    Ok(Quantity(num: n, den: 1, length: 0, angle: 0, bare: q.bare))
+
+fn on_grid(q: Quantity, grid: Grid, step: text) -> Result<i64, text>:
+    if q.den == 1: return Ok(q.num)
+    if grid.nearest: return Ok(scale_nearest(q.num, 1, q.den))
+    Err("finer than {step}: exactly {q.num}/{q.den}; use --quantize nearest-nm to round it")
+
+pub fn as_length(q: Quantity, grid: Grid) -> Result<ExactLength, text>:
+    val like = Quantity(num: 1, den: 1, length: 1, angle: 0, bare: false)
+    val l = adopt(q, like, grid.unit)?
+    if l.length != 1 or l.angle != 0: return Err("expected a length, got {dimension_name(q)}")
+    val nm = on_grid(l, grid, "1 nm")?
+    if magnitude(nm) > LENGTH_LIMIT_NM: return Err("longer than 1000 km")
+    Ok(ExactLength(nm: nm))
+
+pub fn as_angle(q: Quantity, grid: Grid) -> Result<ExactAngle, text>:
+    val like = Quantity(num: 1, den: 1, length: 0, angle: 1, bare: false)
+    val a = adopt(q, like, grid.unit)?
+    if a.length != 0 or a.angle != 1: return Err("expected an angle, got {dimension_name(q)}")
+    val udeg = on_grid(a, grid, "1 microdegree")?
+    if magnitude(udeg) > 360000 * MICRODEG: return Err("more than 1000 turns")
+    Ok(ExactAngle(udeg: udeg))
+
+# The value a parameter of one declared type gives to later steps.
+pub fn as_declared(q: Quantity, type_name: text, unit: LengthUnit) -> Result<Quantity, text>:
+    if type_name == "length" or type_name == "angle":
+        val length = if type_name == "length": 1 else: 0
+        val out = adopt(q, Quantity(num: 1, den: 1, length: length, angle: 1 - length, bare: false), unit)?
+        if out.length != length or out.angle != 1 - length: return Err("expected {type_name}, got {dimension_name(q)}")
+        return Ok(out)
+    if q.length != 0 or q.angle != 0: return Err("expected {type_name}, got {dimension_name(q)}")
+    if type_name == "count" and (q.den != 1 or q.num < 0 or q.num > 1000000): return Err("a count is a whole number from 0 to 1000000")
+    Ok(Quantity(num: q.num, den: q.den, length: 0, angle: 0, bare: false))
+
+# Decimal text in the document unit, for reports only.
+pub fn quantity_text(q: Quantity, unit: LengthUnit) -> text:
+    var scale = 1
+    if q.length == 1 and q.angle == 0:
+        scale = unit_nm(unit)
+    elif q.length == 0 and q.angle == 1:
+        scale = MICRODEG
+    val whole = q.num / q.den
+    if q.den != 1 and scale == 1: return if magnitude(q.num) < PRODUCT_LIMIT / 10 and q.den < PRODUCT_LIMIT / 10: format_decimal(q.num, q.den, 9) else: "{whole}"
+    format_decimal(scale_nearest_or(q.num, q.den), scale, 12)
+
+fn scale_nearest_or(num: i64, den: i64) -> i64:
+    if den == 1: num else: scale_nearest(num, 1, den)

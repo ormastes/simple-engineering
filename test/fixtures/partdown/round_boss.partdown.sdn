@@ -1,0 +1,18 @@
+format: "partdown"
+version: 1
+units: {length: "mm", angle: "deg"}
+part:
+  name: "Bride Ø40"
+  steps:
+    - id: outline
+      sketch:
+        on: "yz(-3)"
+        shapes:
+          - id: rim
+            circle: {center: [5, 2], d: 40}
+    - id: disc
+      extrude: {profile: "outline", height: 6}
+    - id: middle
+      hole: {face: "disc.end", at: [5, 2], d: 10}
+    - id: bolt
+      hole: {face: "disc.end", at: [17, 2], d: 5}

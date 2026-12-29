@@ -1,0 +1,11 @@
+partdown 2
+part "Gauge plate" {
+  material "PLA"
+  param width: length = 64 in 50..80 "Width"
+  let pitch = width / 4
+  sketch outline on xy {
+    boundary = rect(width, 36, center: [0, 0])
+  }
+  blank = extrude(outline, 5)
+  bore = hole(blank.top, at: [pitch, -7], d: 6)
+}

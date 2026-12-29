@@ -1,0 +1,67 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/edit.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.partdown.edit.{EditSession, edited_value, renamed_step}
+
+val NATIVE = "test/fixtures/partdown/gauge.partdown.sdn"
+val SOURCE = "test/fixtures/partdown/gauge.part"
+
+fn changed(source: text, target: text, value: text) -> text:
+    val got = edited_value(source, target, value)
+    if got.is_err(): "refused: {got.unwrap_err()}" else: got.unwrap()
+
+describe "an edit of the source":
+    it "changes one value and no other byte":
+        val native = "# made by hand\n" + file_read_text(NATIVE).replace("d: 6\}", "d: 6\}   # reamed").replace("value: 64", "value: 64 # nominal")
+        expect(changed(native, "width", "72")).to_equal(native.replace("value: 64", "value: 72"))
+        expect(changed(native, "pitch", "width / 5")).to_equal(native.replace("width / 4", "width / 5"))
+        expect(changed(native, "bore.d", "7")).to_equal(native.replace("d: 6\}", "d: 7\}"))
+        expect(changed(native, "bore.at", "[pitch, 4]")).to_equal(native.replace("-7]", "4]"))
+        expect(changed(native, "outline.boundary.height", "40")).to_equal(native.replace("height: 36", "height: 40"))
+        val source = file_read_text(SOURCE).replace("d: 6)", "d: 6) // reamed")
+        expect(changed(source, "width", "72")).to_equal(source.replace("= 64", "= 72"))
+        expect(changed(source, "bore.d", "7")).to_equal(source.replace("d: 6)", "d: 7)"))
+
+    it "keeps line ends":
+        val dos = file_read_text(NATIVE).replace("\n", "\r\n")
+        expect(changed(dos, "width", "72")).to_equal(dos.replace("value: 64", "value: 72"))
+
+    it "refuses what it cannot place":
+        val native = file_read_text(NATIVE)
+        expect(changed(native, "nothing", "1")).to_start_with("refused: ")
+        expect(changed(native, "bore", "1")).to_start_with("refused: ")
+        expect(changed(native, "bore.depth", "1")).to_start_with("refused: ")
+        expect(changed(native, "width", "72, in: [0, 1]")).to_start_with("refused: ")
+        expect(changed(native, "width", "7 +")).to_start_with("refused: ")
+        expect(changed(native, "bore.at", "3")).to_start_with("refused: ")
+
+    it "renames a step with its uses":
+        val native = file_read_text(NATIVE) + "# width is a word here\n"
+        val got = renamed_step(native, "width", "span").unwrap()
+        expect(got).to_contain("- id: span\n")
+        expect(got).to_contain("let: \"span / 4\"")
+        # the argument name and the comment stay
+        expect(got).to_contain("rect: \{width: \"span\", height: 36")
+        expect(got).to_contain("# width is a word here")
+        expect(renamed_step(native, "blank", "body").unwrap()).to_contain("face: \"body.top\"")
+        expect(renamed_step(native, "blank", "bore").is_err()).to_equal(true)
+        expect(renamed_step(native, "blank", "a b").is_err()).to_equal(true)
+        val source = renamed_step(file_read_text(SOURCE), "width", "span").unwrap()
+        expect(source).to_contain("param span: length = 64")
+        expect(source).to_contain("rect(span, 36, center: [0, 0])")
+
+describe "an open document":
+    it "refuses an edit planned against an old revision":
+        val s = EditSession.open(file_read_text(NATIVE))
+        val first = s.revision()
+        val second = s.set_value(first, "width", "72").unwrap()
+        expect(s.set_value(first, "width", "60").is_err()).to_equal(true)
+        expect(s.source).to_contain("value: 72")
+        expect(s.undo().unwrap()).to_equal(first)
+        expect(s.source).to_equal(file_read_text(NATIVE))
+        expect(s.redo().unwrap()).to_equal(second)
+        expect(s.redo().is_err()).to_equal(true)
+        expect(s.undo().unwrap()).to_equal(first)
+        s.set_value(first, "width", "61").unwrap()
+        expect(s.redo().is_err()).to_equal(true)

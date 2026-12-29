@@ -3,11 +3,13 @@
 #   simple run src/main.spl replay <script>...
 #   simple run src/main.spl workflow <input> <output folder> <change command>
 #   simple run src/main.spl capabilities
+#   simple run src/main.spl partdown <command> <file> [options]
 
 use std.nogc_sync_mut.sffi.cli_args.{get_cli_args}
 use engineering.app.replay.{replay_files}
 use engineering.app.workflow.{run_workflow}
 use engineering.app.capabilities.{capability_report}
+use engineering.partdown.commands.{run_partdown}
 
 fn main() -> i64:
     val args = get_cli_args()
@@ -27,5 +29,9 @@ fn main() -> i64:
     if args.len() == 1 and args[0] == "capabilities":
         print capability_report()
         return 0
-    print "usage: replay <script>... | workflow <input> <output folder> <change command> | capabilities"
+    if args.len() >= 1 and args[0] == "partdown":
+        val done = run_partdown(args.slice(1, args.len()))
+        print done.output
+        return done.code
+    print "usage: partdown <command> <file> | replay <script>... | workflow <input> <output folder> <change command> | capabilities"
     2

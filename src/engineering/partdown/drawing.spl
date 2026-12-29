@@ -1,0 +1,172 @@
+# Sketch, three-view and section drawings of a part, as SVG or DXF.
+#
+# Curves stay analytic: a circle is a circle in both formats. Coordinates are
+# millimetres of the part; an SVG prints at the scale of the sheet.
+
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_decimal}
+use engineering.core.geom.{Point2, point_nm, round_nm, radians}
+use engineering.core.model.{Document, DocumentId, Revision, FeatureId, Record}
+use engineering.drafting.entities.{Entity, Shape, Layout, entity_record, layer_record, layout_record}
+use engineering.drafting.hatch.{HatchLoop, hatch_lines}
+use engineering.drafting.render.{dimension_shapes}
+use engineering.drafting.dxf_write.{write_dxf}
+use engineering.mech.views.{VISIBLE, SIZES, plate_views}
+use engineering.mech.section.{SectionPlane, plate_section, section_layers}
+use engineering.partdown.model.{PartModel, SketchModel, Solid, solid_plate, outline_box}
+use std.common.math.special.{sin_f64, cos_f64}
+
+enum View:
+    Sketch(id: text)
+    ThreeViews
+    Section(plane: SectionPlane)
+
+# Paper millimetres to model millimetres.
+struct DrawingScale:
+    paper: i64
+    model: i64
+
+struct Drawing:
+    entities: [Entity]
+    scale: DrawingScale
+    height: ExactLength
+    low: Point2
+    high: Point2
+
+val SCALES = [[10, 1], [5, 1], [2, 1], [1, 1], [1, 2], [1, 5], [1, 10], [1, 20], [1, 50], [1, 100], [1, 1000], [1, 10000], [1, 100000]]
+# A3 landscape with a 10 mm border.
+val PAPER_W = 420000000
+val PAPER_H = 297000000
+val BORDER = 10000000
+
+fn drawing_entity(layer: text, origin: text, shape: Shape) -> Entity:
+    Entity(id: FeatureId(n: 0), layer: layer, block: "", origin: origin, shape: shape)
+
+fn sketch_entities(s: SketchModel, solids: [Solid], step: i64) -> [Entity]:
+    var out: [Entity] = []
+    var box: [i64] = []
+    for o in s.outlines:
+        val b = outline_box(o.edge)
+        if box.len() == 0:
+            box = b
+        else:
+            box = [smaller_of(box[0], b[0]), smaller_of(box[1], b[1]), larger_of(box[2], b[2]), larger_of(box[3], b[3])]
+        val shape = match o.edge:
+            case HatchLoop.Ring(points): Shape.Polyline(points, true)
+            case HatchLoop.Disc(c, r): Shape.Circle(c, r)
+        out.push(drawing_entity(VISIBLE, "{s.id}.{o.id}", shape))
+    for body in solids:
+        if body.sketch != s.id: continue
+        for i in 0..body.holes.len():
+            val h = body.holes[i]
+            out.push(drawing_entity(VISIBLE, h.name, Shape.Circle(h.center, ExactLength(nm: h.diameter.nm / 2))))
+            if h.center.x.nm != box[0]: out.push(drawing_entity(SIZES, h.name, Shape.Dimension(point_nm(box[0], box[3]), h.center, point_nm(0, box[3] + step * (i + 1)), false)))
+            if h.center.y.nm != box[1]: out.push(drawing_entity(SIZES, h.name, Shape.Dimension(point_nm(box[0], box[1]), h.center, point_nm(box[0] - step * (i + 1), 0), true)))
+    out.push(drawing_entity(SIZES, s.id, Shape.Dimension(point_nm(box[0], box[1]), point_nm(box[2], box[1]), point_nm(0, box[1] - step), false)))
+    out.push(drawing_entity(SIZES, s.id, Shape.Dimension(point_nm(box[2], box[1]), point_nm(box[2], box[3]), point_nm(box[2] + step, 0), true)))
+    out
+
+fn smaller_of(a: i64, b: i64) -> i64: if a < b: a else: b
+fn larger_of(a: i64, b: i64) -> i64: if a > b: a else: b
+
+# The named sketch, or the one the body stands on, or the last one.
+fn pick_sketch(m: PartModel, id: text) -> Result<SketchModel, text>:
+    if m.sketches.len() == 0: return Err("there is no sketch to draw")
+    val wanted = if id == "" and m.solids.len() > 0: m.solids[0].sketch else: id
+    for s in m.sketches:
+        if s.id == wanted: return Ok(s)
+    if id != "": return Err("there is no sketch {id}")
+    Ok(m.sketches[m.sketches.len() - 1])
+
+fn view_entities(m: PartModel, view: View, height: ExactLength) -> Result<[Entity], text>:
+    match view:
+        case View.Sketch(id): Ok(sketch_entities(pick_sketch(m, id)?, m.solids, height.nm * 3))
+        case View.ThreeViews:
+            if m.solids.len() == 0: return Err("the part has no solid")
+            plate_views(solid_plate(m.solids[0], m.material)?, point_nm(0, 0), m.solids[0].feature, height, m.unit)
+        case View.Section(plane):
+            if m.solids.len() == 0: return Err("the part has no solid")
+            plate_section(solid_plate(m.solids[0], m.material)?, "A", plane, point_nm(0, 0), m.solids[0].feature, height, m.unit)
+
+# Dimensions as the lines and text they are drawn with, hatches as lines.
+fn plain_shapes(e: Entity, height: ExactLength, unit: LengthUnit) -> [Shape]:
+    match e.shape:
+        case Shape.Dimension(a, b, at, vertical): dimension_shapes(a, b, at, vertical, height, unit)
+        case Shape.Hatch(fill): hatch_lines(fill).map(\s: Shape.Line(s.a, s.b))
+        case _: [e.shape]
+
+fn shape_points(s: Shape) -> [Point2]:
+    match s:
+        case Shape.Line(a, b): [a, b]
+        case Shape.Polyline(points, _): points
+        case Shape.Circle(c, r): [point_nm(c.x.nm - r.nm, c.y.nm - r.nm), point_nm(c.x.nm + r.nm, c.y.nm + r.nm)]
+        case Shape.Arc(c, r, _, _): [point_nm(c.x.nm - r.nm, c.y.nm - r.nm), point_nm(c.x.nm + r.nm, c.y.nm + r.nm)]
+        case Shape.Label(at, h, value): [at, point_nm(at.x.nm + h.nm * value.len(), at.y.nm + h.nm)]
+        case _: []
+
+pub fn make_drawing(m: PartModel, view: View) -> Result<Drawing, text>:
+    for s in SCALES:
+        val height = ExactLength(nm: 2500000 * s[1] / s[0])
+        val entities = view_entities(m, view, height)?
+        var points: [Point2] = []
+        for e in entities:
+            for shape in plain_shapes(e, height, m.unit): points = points + shape_points(shape)
+        var low = points[0]
+        var high = points[0]
+        for p in points:
+            low = point_nm(smaller_of(low.x.nm, p.x.nm), smaller_of(low.y.nm, p.y.nm))
+            high = point_nm(larger_of(high.x.nm, p.x.nm), larger_of(high.y.nm, p.y.nm))
+        val room_w = (PAPER_W - 2 * BORDER) / s[0] * s[1]
+        val room_h = (PAPER_H - 2 * BORDER) / s[0] * s[1]
+        if high.x.nm - low.x.nm <= room_w and high.y.nm - low.y.nm <= room_h: return Ok(Drawing(entities: entities, scale: DrawingScale(paper: s[0], model: s[1]), height: height, low: low, high: high))
+    Err("the part does not fit on A3 at 1:100000")
+
+pub fn drawing_dxf(m: PartModel, d: Drawing) -> Result<text, text>:
+    var records: [Record] = []
+    for l in section_layers(): records.push(layer_record(FeatureId(n: records.len() + 1), l))
+    val inside = ExactLength(nm: BORDER)
+    val center = point_nm((d.low.x.nm + d.high.x.nm) / 2, (d.low.y.nm + d.high.y.nm) / 2)
+    records.push(layout_record(FeatureId(n: records.len() + 1), Layout(name: "A3", paper_w: ExactLength(nm: PAPER_W), paper_h: ExactLength(nm: PAPER_H), scale_paper: d.scale.paper, scale_model: d.scale.model, view_at: Point2(x: inside, y: inside), view_w: ExactLength(nm: PAPER_W - 2 * BORDER), view_h: ExactLength(nm: PAPER_H - 2 * BORDER), center: center)))
+    for e in d.entities: records.push(entity_record(Entity(id: FeatureId(n: records.len() + 1), layer: e.layer, block: "", origin: e.origin, shape: e.shape)))
+    write_dxf(Document(id: DocumentId(name: m.name), unit: m.unit, revision: Revision(n: 1), next_id: records.len() + 1, records: records))
+
+fn svg_mm(nm: i64) -> text: format_decimal(nm, 1000000, 6)
+
+pub fn markup_text(raw: text) -> text:
+    raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+# SVG counts Y downwards, so every Y is negated.
+fn svg_shape(s: Shape) -> text:
+    match s:
+        case Shape.Line(a, b): "<line x1=\"{svg_mm(a.x.nm)}\" y1=\"{svg_mm(0 - a.y.nm)}\" x2=\"{svg_mm(b.x.nm)}\" y2=\"{svg_mm(0 - b.y.nm)}\"/>"
+        case Shape.Circle(c, r): "<circle cx=\"{svg_mm(c.x.nm)}\" cy=\"{svg_mm(0 - c.y.nm)}\" r=\"{svg_mm(r.nm)}\"/>"
+        case Shape.Polyline(points, closed):
+            val joined = points.map(\p: "{svg_mm(p.x.nm)},{svg_mm(0 - p.y.nm)}").join(" ")
+            val tag = if closed: "polygon" else: "polyline"
+            "<{tag} points=\"{joined}\"/>"
+        case Shape.Arc(c, r, start, end):
+            val a = point_on_circle(c, r, start)
+            val b = point_on_circle(c, r, end)
+            val sweep = ((end.udeg - start.udeg) % 360000000 + 360000000) % 360000000
+            val large = if sweep > 180000000: 1 else: 0
+            "<path d=\"M {svg_mm(a.x.nm)} {svg_mm(0 - a.y.nm)} A {svg_mm(r.nm)} {svg_mm(r.nm)} 0 {large} 0 {svg_mm(b.x.nm)} {svg_mm(0 - b.y.nm)}\"/>"
+        case Shape.Label(at, h, value): "<text x=\"{svg_mm(at.x.nm)}\" y=\"{svg_mm(0 - at.y.nm)}\" font-size=\"{svg_mm(h.nm)}\">{markup_text(value)}</text>"
+        case _: ""
+
+fn point_on_circle(c: Point2, r: ExactLength, angle: ExactAngle) -> Point2:
+    val size = r.nm as f64
+    point_nm(c.x.nm + round_nm(size * cos_f64(radians(angle))), c.y.nm + round_nm(size * sin_f64(radians(angle))))
+
+pub fn drawing_svg(m: PartModel, d: Drawing) -> text:
+    val margin = d.height.nm
+    val w = d.high.x.nm - d.low.x.nm + 2 * margin
+    val h = d.high.y.nm - d.low.y.nm + 2 * margin
+    val thin = svg_mm(d.height.nm / 10)
+    var out = ["<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{svg_mm(w * d.scale.paper / d.scale.model)}mm\" height=\"{svg_mm(h * d.scale.paper / d.scale.model)}mm\" viewBox=\"{svg_mm(d.low.x.nm - margin)} {svg_mm(0 - d.high.y.nm - margin)} {svg_mm(w)} {svg_mm(h)}\">"]
+    out.push("<title>{markup_text(m.name)}</title>")
+    out.push("<style>g\{fill:none;stroke:#1b2733;stroke-width:{thin}\} .PART-DIMENSIONS,.PART-HATCH\{stroke:#2f6f9f\} .PART-HIDDEN\{stroke-dasharray:{svg_mm(d.height.nm / 2)}\} text\{fill:#2f6f9f;stroke:none;font-family:sans-serif\}</style>")
+    out.push("<rect x=\"{svg_mm(d.low.x.nm - margin)}\" y=\"{svg_mm(0 - d.high.y.nm - margin)}\" width=\"{svg_mm(w)}\" height=\"{svg_mm(h)}\" fill=\"#ffffff\"/>")
+    for e in d.entities:
+        val inner = plain_shapes(e, d.height, m.unit).map(\s: svg_shape(s)).join("")
+        out.push("<g class=\"{e.layer}\" data-feature=\"{markup_text(e.origin)}\">{inner}</g>")
+    out.push("</svg>")
+    out.join("\n") + "\n"

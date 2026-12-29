@@ -17,6 +17,7 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 | Part | One plate with through holes and rounded pockets, driven by parameters; volume, mass and box | Closed-form plate model, not a solid model |
 | Assembly | Planar and concentric mates between plates, BOM | |
 | Part drawings | Top, front and right view, and full sections at an X or Y position with the cut material hatched; both follow the part | Views need a rectangular outline. A section shows only what the plane cuts: no edges behind it and no cutting line in the other views |
+| Partdown | A text format for parts and assemblies: parameters with ranges, one extruded rectangle or disc on XY, XZ or YZ with through holes, frames, fixed and revolute joints. Two spellings, native SDN and a subset of Partdown 2, are read, written and edited as one graph. Writes exact STEP AP242, STL, 3MF, GLB, SVG and DXF | Every other feature is refused by name and line, never skipped. See [docs/partdown.md](docs/partdown.md) |
 | CAM | Facing, pocket, profile and drilling on one virtual three-axis mill; height-map replay; refuses tool or holder collision, travel violation, moves below the stock without `through=`, stale geometry and unsupported commands | Simulation only; see below |
 | Release | Dependency graph, manifest with SHA-256 hashes, review bound to those hashes, offline bundle; a part change makes only its own artifacts stale and blocks the release | The review names a person but does not authenticate them |
 | Surfaces | Non-rational B-spline curve and surface evaluation; position, normal and curvature gap at a seam | Sampled maxima, no trimming or editing |
@@ -35,8 +36,8 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 
 | Capability | Reason |
 |---|---|
-| B-rep solids, booleans, fillets, chamfers | Needs a geometry provider; none is connected |
-| STEP import and export | Needs a geometry provider |
+| General B-rep solids, booleans, fillets, chamfers | Needs a geometry provider; none is connected |
+| STEP import, and STEP export of plate parts and scripts | Needs a geometry provider. `partdown` writes STEP for its own prisms and cylinders only |
 | DWG | Needs a licensed DWG library; use DXF |
 | Graphical editor, selection, grips | Not built; `snap` is a query only |
 | Machine programs | Deliberately absent |
@@ -85,6 +86,17 @@ It loads the input, applies one change, rebuilds the drawings and the parts list
 - Only files of an earlier run for a document of the same name are replaced; running the original script again therefore replaces later revisions in that folder. The files are replaced one after another, `document.sdn` first: after a crash in between, the others may show an older design hash.
 - The scale and the unit of the DXF example are checked by a second reader inside the spec, not by another CAD program. The DXF fixture was written by hand for this repository.
 
+## Parts as text
+
+```sh
+simple run src/main.spl partdown check test/fixtures/partdown/gauge.part
+simple run src/main.spl partdown preview test/fixtures/partdown/gauge.part --out build/sketch.svg
+simple run src/main.spl partdown build test/fixtures/partdown/gauge.part --set width=72 --out build/gauge.step --out build/gauge.scene.sdn
+simple model3d render build/gauge.scene.sdn --out build/gauge.ppm   # needs an SDK whose model3d reads meshes
+```
+
+The format, its limits and the evidence behind each construct are in [docs/partdown.md](docs/partdown.md).
+
 ## Layout
 
 | Path | Holds |
@@ -93,6 +105,7 @@ It loads the input, applies one change, rebuilds the drawings and the parts list
 | `src/engineering/core` | Units, document model, session, storage; shared by all workspaces |
 | `src/engineering/app` | Command parsing, replay, workflow, capability list |
 | `src/engineering/drafting`, `mech`, `surface`, `cam` | The workspaces |
+| `src/engineering/partdown` | Text format for parts and assemblies, exact bodies and exports |
 | `src/engineering/release` | Derived artifacts, review and bundle |
 | `test/fixtures` | Original scripts and one DXF file written for this repository |
 

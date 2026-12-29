@@ -1,0 +1,198 @@
+# Mesh files: STL, 3MF and GLB for exchange, and a scene for
+# `simple model3d`. All of them approximate round faces by chords.
+#
+# The body is Z up in millimetres. STL and 3MF keep that; GLB and the scene
+# are Y up, and the turn from one to the other happens only in this file.
+
+use std.common.binary_io.{f32_to_bits}
+use std.nogc_sync_mut.archive.zip.{zip_text_file, zip_write_stored}
+use std.common.json.serializer.{json_escape_string}
+use engineering.core.units.{format_decimal}
+use engineering.core.geom.{round_nm}
+use engineering.partdown.mesh.{Mesh, triangle_normal}
+use engineering.partdown.drawing.{markup_text}
+use engineering.partdown.assembly.{Pose, move_point, identity_pose}
+
+# One mesh for each distinct part, and where it is used.
+struct Placed3:
+    id: text
+    mesh: i64
+    pose: Pose
+
+struct MeshSet:
+    name: text
+    names: [text]
+    meshes: [Mesh]
+    placed: [Placed3]
+
+pub fn single_mesh(name: text, mesh: Mesh) -> MeshSet:
+    MeshSet(name: name, names: [name], meshes: [mesh], placed: [Placed3(id: "", mesh: 0, pose: identity_pose())])
+
+# Millimetres to a millionth.
+fn number(v: f64) -> text: format_decimal(round_nm(v * 1000000.0), 1000000, 6)
+
+fn ratio(v: f64) -> text: format_decimal(round_nm(v * 1000000000000.0), 1000000000000, 12)
+
+fn xyz(p: [f64]) -> text: "{number(p[0])} {number(p[1])} {number(p[2])}"
+
+# STL has no unit; the first line says which one was meant.
+pub fn write_stl(set: MeshSet) -> text:
+    var out = ["solid partdown unit=mm"]
+    for item in set.placed:
+        val mesh = set.meshes[item.mesh]
+        val points = mesh.points.map(\p: move_point(item.pose, p))
+        for f in mesh.faces:
+            var i = 0
+            while i < f.corners.len():
+                val a = points[f.corners[i]]
+                val b = points[f.corners[i + 1]]
+                val c = points[f.corners[i + 2]]
+                val n = triangle_normal(a, b, c)
+                out.push("facet normal {ratio(n[0])} {ratio(n[1])} {ratio(n[2])}\nouter loop\nvertex {xyz(a)}\nvertex {xyz(b)}\nvertex {xyz(c)}\nendloop\nendfacet")
+                i = i + 3
+    out.push("endsolid partdown")
+    out.join("\n") + "\n"
+
+pub fn write_3mf(set: MeshSet) -> [u8]:
+    var out = ["<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">", "<metadata name=\"Title\">{markup_text(set.name)}</metadata>", "<resources>"]
+    for i in 0..set.meshes.len():
+        out.push("<object id=\"{i + 1}\" type=\"model\" name=\"{markup_text(set.names[i])}\"><mesh><vertices>")
+        for p in set.meshes[i].points: out.push("<vertex x=\"{number(p[0])}\" y=\"{number(p[1])}\" z=\"{number(p[2])}\"/>")
+        out.push("</vertices><triangles>")
+        for f in set.meshes[i].faces:
+            var k = 0
+            while k < f.corners.len():
+                out.push("<triangle v1=\"{f.corners[k]}\" v2=\"{f.corners[k + 1]}\" v3=\"{f.corners[k + 2]}\"/>")
+                k = k + 3
+        out.push("</triangles></mesh></object>")
+    out.push("</resources><build>")
+    for item in set.placed:
+        val p = item.pose
+        val turned = [p.x, p.y, p.z].map(\r: "{ratio(r[0])} {ratio(r[1])} {ratio(r[2])}").join(" ")
+        out.push("<item objectid=\"{item.mesh + 1}\" transform=\"{turned} {xyz(p.at)}\"/>")
+    out.push("</build></model>")
+    val types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>\n"
+    val links = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>\n"
+    zip_write_stored([zip_text_file("[Content_Types].xml", types), zip_text_file("_rels/.rels", links), zip_text_file("3D/3dmodel.model", out.join("\n") + "\n")])
+
+class Bytes:
+    data: [u8]
+
+    me word(n: i64):
+        self.data.push((n % 256).to_u8())
+        self.data.push(((n / 256) % 256).to_u8())
+        self.data.push(((n / 65536) % 256).to_u8())
+        self.data.push(((n / 16777216) % 256).to_u8())
+
+    me real(v: f64): self.word(f32_to_bits(v as f32).to_i64())
+
+    me ascii(raw: text, fill: i64):
+        for b in raw.bytes(): self.data.push(b)
+        while self.data.len() % 4 != 0: self.data.push(fill.to_u8())
+
+# glTF is Y up and in metres; the root node turns and scales the whole model.
+pub fn write_glb(set: MeshSet) -> [u8]:
+    val body = Bytes(data: [])
+    var views: [text] = []
+    var accessors: [text] = []
+    var meshes: [text] = []
+    for i in 0..set.meshes.len():
+        val m = set.meshes[i]
+        var least = [m.points[0][0], m.points[0][1], m.points[0][2]]
+        var most = [m.points[0][0], m.points[0][1], m.points[0][2]]
+        val at = body.data.len()
+        for p in m.points:
+            for k in 0..3:
+                body.real(p[k])
+                if p[k] < least[k]:
+                    least[k] = p[k]
+                if p[k] > most[k]:
+                    most[k] = p[k]
+        val after = body.data.len()
+        var count = 0
+        for f in m.faces:
+            for c in f.corners: body.word(c)
+            count = count + f.corners.len()
+        views.push("\{\"buffer\":0,\"byteOffset\":{at},\"byteLength\":{after - at},\"target\":34962\}")
+        views.push("\{\"buffer\":0,\"byteOffset\":{after},\"byteLength\":{body.data.len() - after},\"target\":34963\}")
+        accessors.push("\{\"bufferView\":{2 * i},\"componentType\":5126,\"count\":{m.points.len()},\"type\":\"VEC3\",\"min\":{json_numbers(least)},\"max\":{json_numbers(most)}\}")
+        accessors.push("\{\"bufferView\":{2 * i + 1},\"componentType\":5125,\"count\":{count},\"type\":\"SCALAR\"\}")
+        meshes.push("\{\"name\":\"{json_escape_string(set.names[i])}\",\"primitives\":[\{\"attributes\":\{\"POSITION\":{2 * i}\},\"indices\":{2 * i + 1},\"material\":0\}]\}")
+    var nodes: [text] = []
+    var children: [text] = []
+    for item in set.placed:
+        children.push("{nodes.len() + 1}")
+        val p = item.pose
+        val m = [p.x[0], p.x[1], p.x[2], 0.0, p.y[0], p.y[1], p.y[2], 0.0, p.z[0], p.z[1], p.z[2], 0.0, p.at[0], p.at[1], p.at[2], 1.0]
+        val label = if item.id == "": set.name else: item.id
+        nodes.push("\{\"name\":\"{json_escape_string(label)}\",\"mesh\":{item.mesh},\"matrix\":{json_numbers(m)}\}")
+    val root = "\{\"name\":\"{json_escape_string(set.name)}\",\"children\":[" + children.join(",") + "],\"matrix\":[0.001,0,0,0,0,0,-0.001,0,0,0.001,0,0,0,0,0,1]\}"
+    val material = "\{\"name\":\"plain\",\"pbrMetallicRoughness\":\{\"baseColorFactor\":[0.7,0.72,0.75,1],\"metallicFactor\":0,\"roughnessFactor\":0.8\}\}"
+    val json = "\{\"asset\":\{\"version\":\"2.0\",\"generator\":\"simple-engineering partdown\"\},\"scene\":0,\"scenes\":[\{\"nodes\":[0]\}],\"nodes\":[" + ([root] + nodes).join(",") + "],\"meshes\":[" + meshes.join(",") + "],\"materials\":[" + material + "],\"accessors\":[" + accessors.join(",") + "],\"bufferViews\":[" + views.join(",") + "],\"buffers\":[\{\"byteLength\":{body.data.len()}\}]\}"
+    val head = Bytes(data: [])
+    head.ascii(json, 32)
+    val out = Bytes(data: [])
+    out.word(1179937895)
+    out.word(2)
+    out.word(12 + 8 + head.data.len() + 8 + body.data.len())
+    out.word(head.data.len())
+    out.word(1313821514)
+    out.data = out.data + head.data
+    out.word(body.data.len())
+    out.word(5130562)
+    out.data + body.data
+
+fn json_numbers(values: [f64]) -> text:
+    val joined = values.map(\v: ratio(v)).join(",")
+    "[{joined}]"
+
+val COLORS = ["8FA9C4", "C9A36A", "8DB58A", "B58AA5", "A9A9B5", "C48F8F"]
+
+# CAD Z up to scene Y up.
+fn scene_point(p: [f64]) -> [f64]: [p[0], p[2], 0.0 - p[1]]
+
+fn scene_triple(p: [f64]) -> text: "[{number(p[0])}, {number(p[1])}, {number(p[2])}]"
+
+# One scene node for each face, named "part/feature.face", so that a picked
+# node leads back to the feature that made it.
+pub fn write_scene(set: MeshSet) -> text:
+    var nodes: [text] = []
+    var least: [f64] = []
+    var most: [f64] = []
+    for at in 0..set.placed.len():
+        val item = set.placed[at]
+        val mesh = set.meshes[item.mesh]
+        val points = mesh.points.map(\p: scene_point(move_point(item.pose, p)))
+        if least.len() == 0:
+            least = [points[0][0], points[0][1], points[0][2]]
+            most = [points[0][0], points[0][1], points[0][2]]
+        for p in points:
+            for k in 0..3:
+                if p[k] < least[k]:
+                    least[k] = p[k]
+                if p[k] > most[k]:
+                    most[k] = p[k]
+        for f in mesh.faces:
+            # Only the points of this face, numbered from zero.
+            var used: [i64] = []
+            var number_of: [i64] = []
+            for _p in points: number_of.push(-1)
+            var triangles: [text] = []
+            var i = 0
+            while i < f.corners.len():
+                for k in 0..3:
+                    val c = f.corners[i + k]
+                    if number_of[c] < 0:
+                        number_of[c] = used.len()
+                        used.push(c)
+                triangles.push("[{number_of[f.corners[i]]}, {number_of[f.corners[i + 1]]}, {number_of[f.corners[i + 2]]}]")
+                i = i + 3
+            val listed = used.map(\c: scene_triple(points[c])).join(", ")
+            val cut = triangles.join(", ")
+            val name = if item.id == "": f.name else: "{item.id}/{f.name}"
+            nodes.push("\{name: \"{name}\", shape: \"mesh\", color: \"{COLORS[at % COLORS.len()]}\", vertices: [{listed}], triangles: [{cut}]\}")
+    val middle = [(least[0] + most[0]) / 2.0, (least[1] + most[1]) / 2.0, (least[2] + most[2]) / 2.0]
+    val size = (most[0] - least[0]) + (most[1] - least[1]) + (most[2] - least[2])
+    val eye = [middle[0] + size * 0.5, middle[1] + size * 0.6, middle[2] + size * 0.8]
+    val title = set.name.replace("\\", " ").replace("\"", "'")
+    "scene:\n  name: \"{title}\"\n  unit: \"mm\"\n  background: \"203040\"\n  camera: \{eye: {scene_triple(eye)}, target: {scene_triple(middle)}, fov_deg: 40.0\}\n  nodes: [" + nodes.join(", ") + "]\n"

@@ -158,7 +158,7 @@ fn high(a: i64, b: i64) -> i64: if a > b: a else: b
 
 # The closed-form volume holds only for a simple outline with separate holes
 # and pockets that lie wholly inside it, so anything else is refused.
-fn plate_error(plate: Plate) -> text?:
+pub fn plate_error(plate: Plate) -> text?:
     val n = plate.outline.len()
     val fault = outline_error(plate.outline)
     if val why = fault: return Some(why)

@@ -1,0 +1,62 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/expression.spl 0%
+# @cover src/engineering/partdown/quantity.spl 0%
+# @cover src/engineering/partdown/tokens.spl 0%
+use std.spec
+use engineering.core.units.{LengthUnit}
+use engineering.partdown.quantity.{Grid, as_length, quantity_text}
+use engineering.partdown.expression.{Binding, NATIVE_UNITS, read_expression, evaluate}
+
+fn worked(source: text) -> text:
+    val width = evaluate(read_expression("64", 1, NATIVE_UNITS).unwrap(), [], LengthUnit.Millimetre).unwrap()
+    val e = read_expression(source, 1, NATIVE_UNITS)
+    if e.is_err(): return "syntax: {e.unwrap_err().message}"
+    val q = evaluate(e.unwrap(), [Binding(name: "width", value: width)], LengthUnit.Millimetre)
+    if q.is_err(): return "value: {q.unwrap_err()}"
+    quantity_text(q.unwrap(), LengthUnit.Millimetre)
+
+fn length_of(source: text, unit: LengthUnit, nearest: bool) -> text:
+    val q = evaluate(read_expression(source, 1, NATIVE_UNITS).unwrap(), [], unit)
+    if q.is_err(): return q.unwrap_err()
+    val got = as_length(q.unwrap(), Grid(unit: unit, nearest: nearest))
+    if got.is_err(): return got.unwrap_err()
+    "{got.unwrap().nm}"
+
+describe "partdown expressions":
+    it "keeps values exact":
+        expect(worked("width / 4")).to_start_with("16")
+        expect(worked("2 + 3 * 4")).to_start_with("14")
+        expect(worked("-(1 + 2) * 2")).to_start_with("-6")
+        expect(worked("0.1 + 0.2")).to_start_with("0.3")
+        expect(worked("max(1, max(width / 8, 3))")).to_start_with("8")
+        expect(worked("floor(7 / 2)")).to_start_with("3")
+        expect(worked("floor(-7 / 2)")).to_start_with("-4")
+        # a third times three is one again, which binary fractions would miss
+        expect(length_of("1 / 3 * 3", LengthUnit.Millimetre, false)).to_equal("1000000")
+
+    it "reads bare numbers in the unit of the document":
+        expect(length_of("1", LengthUnit.Inch, false)).to_equal("25400000")
+        expect(length_of("25.4 mm", LengthUnit.Inch, false)).to_equal("25400000")
+        expect(length_of("1 cm + 1", LengthUnit.Millimetre, false)).to_equal("11000000")
+
+    it "asks before it rounds a length":
+        expect(length_of("10 / 3", LengthUnit.Millimetre, false)).to_start_with("finer than 1 nm")
+        expect(length_of("10 / 3", LengthUnit.Millimetre, true)).to_equal("3333333")
+        expect(length_of("-10 / 3", LengthUnit.Millimetre, true)).to_equal("-3333333")
+
+    it "refuses what has no meaning":
+        expect(worked("1 / 0")).to_start_with("value: ")
+        expect(worked("1 / (width - width)")).to_start_with("value: ")
+        expect(worked("2 mm + 3 deg")).to_start_with("value: ")
+        expect(worked("missing + 1")).to_start_with("value: ")
+        expect(worked("900000000000 * 900000000000")).to_start_with("value: ")
+
+    it "is arithmetic only":
+        expect(worked("file(\"/etc/passwd\")")).to_start_with("syntax: ")
+        expect(worked("width = 3")).to_start_with("syntax: ")
+        expect(worked("width; 1")).to_start_with("syntax: ")
+        expect(worked("1 +")).to_start_with("syntax: ")
+        expect(worked("(1")).to_start_with("syntax: ")
+        var deep = "1"
+        for i in 0..5000: deep = "(" + deep + ")"
+        expect(worked(deep)).to_start_with("syntax: ")

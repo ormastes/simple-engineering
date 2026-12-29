@@ -1,0 +1,21 @@
+format: "partdown"
+version: 1
+units: {length: "mm", angle: "deg"}
+assembly:
+  name: "Plate and lever"
+  steps:
+    - id: base
+      use: {part: "base.partdown.sdn"}
+    - id: lever
+      use: {part: "lever.partdown.sdn"}
+    - id: anchor
+      joint:
+        fixed: {parent: "world", child: "base.foot", same_way: true}
+    - id: pivot
+      joint:
+        revolute:
+          parent: "base.mount"
+          child: "lever.pivot"
+          same_way: true
+          at: 20
+          limit: [0, 90]

@@ -39,7 +39,7 @@ describe "headless replay":
 
     it "names each capability that has no provider":
         val out = replay_script("capabilities").output
-        expect(out).to_contain("step-exchange: unavailable (needs a geometry provider)")
+        expect(out).to_contain("step-exchange: unavailable (needs a geometry provider;")
         expect(out).to_contain("solid-boolean: unavailable (needs a geometry provider)")
 
     it "runs the shop-floor job from drawing to DXF, PDF and re-import":

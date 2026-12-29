@@ -1,0 +1,188 @@
+# The typed feature graph that both source formats are read into.
+#
+# A design is one part or one assembly: named steps in authored order. The
+# schema below is the only list of supported steps and arguments; the SDN
+# reader, the Partdown 2 reader and both writers all follow it.
+
+use std.common.crypto.sha256.{sha256_text}
+use engineering.core.slices.{part}
+use engineering.core.units.{LengthUnit, unit_name}
+use engineering.partdown.expression.{Expr, whole_expression, canonical_expression}
+
+# Error: the design cannot be built. Warning: it can, but something in the
+# file has no meaning here and would be lost in a conversion.
+enum Severity:
+    Error
+    Warning
+
+struct Diagnostic:
+    id: text
+    severity: Severity
+    message: text
+    line: i64
+    column: i64
+    step: text
+
+struct Arg:
+    key: text
+    word: text
+    exprs: [Expr]
+
+struct ShapeStep:
+    id: text
+    op: text
+    args: [Arg]
+    line: i64
+
+# `op` is "opaque" for a step this version cannot carry out; `source` keeps
+# its text so that nothing is silently dropped.
+struct Step:
+    id: text
+    op: text
+    args: [Arg]
+    shapes: [ShapeStep]
+    line: i64
+    source: text
+
+struct Design:
+    format: text
+    kind: text
+    name: text
+    material: text
+    unit: LengthUnit
+    steps: [Step]
+    notes: [Diagnostic]
+
+# expr: one expression; pair, triple: that many; word: a name or selector;
+# text: plain text.
+struct ArgRule:
+    key: text
+    kind: text
+    required: bool
+
+val NATIVE_FORMAT = "partdown"
+val SOURCE_FORMAT = "partdown-2"
+val STEP_LIMIT = 20000
+
+fn need_arg(key: text, kind: text) -> ArgRule: ArgRule(key: key, kind: kind, required: true)
+fn may_arg(key: text, kind: text) -> ArgRule: ArgRule(key: key, kind: kind, required: false)
+
+# Rules in the order in which positional source arguments are written.
+pub fn rules_for(op: text) -> [ArgRule]:
+    if op == "param": return [need_arg("type", "word"), need_arg("value", "expr"), may_arg("low", "expr"), may_arg("high", "expr"), may_arg("label", "text")]
+    if op == "let": return [need_arg("value", "expr")]
+    if op == "sketch": return [need_arg("on", "word"), may_arg("offset", "expr")]
+    if op == "rect": return [need_arg("width", "expr"), need_arg("height", "expr"), may_arg("center", "pair")]
+    if op == "circle": return [may_arg("d", "expr"), may_arg("r", "expr"), may_arg("center", "pair")]
+    if op == "extrude": return [need_arg("profile", "word"), need_arg("height", "expr")]
+    if op == "hole": return [need_arg("face", "word"), need_arg("at", "pair"), need_arg("d", "expr")]
+    if op == "frame": return [need_arg("origin", "triple"), need_arg("z", "triple"), may_arg("x", "triple")]
+    if op == "use": return [need_arg("part", "text")]
+    if op == "fixed": return [need_arg("parent", "word"), need_arg("child", "word"), may_arg("same_way", "word")]
+    if op == "revolute": return [need_arg("parent", "word"), need_arg("child", "word"), may_arg("same_way", "word"), may_arg("at", "expr"), may_arg("low", "expr"), may_arg("high", "expr")]
+    []
+
+pub fn step_allowed(kind: text, op: text) -> bool:
+    if op == "param" or op == "let" or op == "frame": return true
+    if kind == "part": return op == "sketch" or op == "extrude" or op == "hole"
+    op == "use" or op == "fixed" or op == "revolute"
+
+pub fn arity(kind: text) -> i64:
+    if kind == "pair": 2 elif kind == "triple": 3 elif kind == "expr": 1 else: 0
+
+pub fn word_arg(key: text, word: text) -> Arg: Arg(key: key, word: word, exprs: [])
+pub fn expr_arg(key: text, exprs: [Expr]) -> Arg: Arg(key: key, word: "", exprs: exprs)
+
+pub fn find_arg(args: [Arg], key: text) -> Arg?:
+    for a in args:
+        if a.key == key: return Some(a)
+    None
+
+pub fn arg_word(args: [Arg], key: text) -> text:
+    for a in args:
+        if a.key == key: return a.word
+    ""
+
+pub fn arg_exprs(args: [Arg], key: text) -> [Expr]:
+    for a in args:
+        if a.key == key: return a.exprs
+    []
+
+pub fn find_step(design: Design, id: text) -> Step?:
+    for s in design.steps:
+        if s.id == id: return Some(s)
+    None
+
+# Why the arguments do not fit the schema, or the arguments in schema order
+# with written-out defaults, so that a default and its explicit form are one.
+pub fn checked_args(op: text, given: [Arg]) -> Result<[Arg], text>:
+    val rules = rules_for(op)
+    for a in given:
+        if a.key.starts_with("set.") and op == "use": continue
+        var known = false
+        for r in rules:
+            if r.key == a.key:
+                known = true
+        if not known: return Err("{op} does not support {a.key}")
+    var out: [Arg] = []
+    for r in rules:
+        var count = 0
+        for a in given:
+            if a.key != r.key: continue
+            count = count + 1
+            if a.exprs.len() != arity(r.kind): return Err("{op}: {r.key} needs {arity_text(r.kind)}")
+            out.push(a)
+        if count > 1: return Err("{op}: {r.key} is given twice")
+        if count == 0 and r.required: return Err("{op}: {r.key} is missing")
+        if count == 0 and r.key == "center": out.push(expr_arg("center", [whole_expression(0), whole_expression(0)]))
+        if count == 0 and r.key == "same_way": out.push(word_arg("same_way", "false"))
+    for a in given:
+        if a.key.starts_with("set."): out.push(a)
+    if op == "circle" and arg_exprs(out, "d").len() + arg_exprs(out, "r").len() != 1: return Err("circle needs either d or r")
+    if arg_exprs(out, "low").len() != arg_exprs(out, "high").len(): return Err("{op}: a range needs both ends")
+    val way = arg_word(out, "same_way")
+    if way != "" and way != "true" and way != "false": return Err("{op}: same_way is true or false")
+    Ok(out)
+
+fn arity_text(kind: text) -> text:
+    if kind == "pair": "a pair of values" elif kind == "triple": "three values" elif kind == "expr": "one value" else: "a word"
+
+pub fn failure(id: text, message: text, line: i64, column: i64, step: text) -> Diagnostic:
+    Diagnostic(id: id, severity: Severity.Error, message: message, line: line, column: column, step: step)
+
+pub fn notice(id: text, message: text, line: i64, step: text) -> Diagnostic:
+    Diagnostic(id: id, severity: Severity.Warning, message: message, line: line, column: 1, step: step)
+
+pub fn is_error(d: Diagnostic) -> bool:
+    match d.severity:
+        case Severity.Error: true
+        case Severity.Warning: false
+
+pub fn has_errors(list: [Diagnostic]) -> bool:
+    for d in list:
+        if is_error(d): return true
+    false
+
+fn args_text(args: [Arg]) -> text:
+    var out: [text] = []
+    for a in args:
+        var values: [text] = []
+        for e in a.exprs: values.push(canonical_expression(e))
+        val joined = values.join(",")
+        out.push("{a.key}={a.word.len()}:{a.word}[{joined}]")
+    out.join(";")
+
+# Meaning only: no positions, no format, no spelling of numbers.
+pub fn graph_text(design: Design) -> text:
+    var out = ["{design.kind} {design.name.len()}:{design.name} {design.material.len()}:{design.material} {unit_name(design.unit)}"]
+    for s in design.steps:
+        out.push("{s.id} {s.op} {args_text(s.args)}{s.source}")
+        for shape in s.shapes: out.push(". {shape.id} {shape.op} {args_text(shape.args)}")
+    out.join("\n")
+
+pub fn graph_digest(design: Design) -> text:
+    part(sha256_text(graph_text(design)), 0, 16)
+
+# Identity of the exact source text.
+pub fn source_revision(source: text) -> text:
+    part(sha256_text(source), 0, 16)

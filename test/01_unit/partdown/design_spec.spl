@@ -1,0 +1,116 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/read_sdn.spl 0%
+# @cover src/engineering/partdown/read_source.spl 0%
+# @cover src/engineering/partdown/graph.spl 0%
+# @cover src/engineering/partdown/model.spl 0%
+# @cover src/engineering/partdown/write.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.core.units.{ExactLength, length_mm}
+use engineering.core.geom.{six_places}
+use engineering.partdown.graph.{graph_text, graph_digest, is_error}
+use engineering.partdown.assembly.{read_design}
+use engineering.partdown.model.{Override, bind_part, finished_solid, solid_volume, solid_box, geometry_digest}
+use engineering.partdown.write.{write_sdn, write_source, conversion_losses}
+
+val NATIVE = "test/fixtures/partdown/gauge.partdown.sdn"
+val SOURCE = "test/fixtures/partdown/gauge.part"
+
+# The first error of a design, or "none".
+fn first_problem(source: text) -> text:
+    val read = read_design(source)
+    if read.is_err(): return read.unwrap_err().id
+    for d in bind_part(read.unwrap(), [], false).diagnostics:
+        if is_error(d): return "{d.id}@{d.line}"
+    "none"
+
+fn native_with(old: text, new_text: text) -> text: file_read_text(NATIVE).replace(old, new_text)
+
+fn body_line(source: text, width: text) -> text:
+    var sets: [Override] = []
+    if width != "": sets.push(Override(name: "width", value: width, exact: None))
+    val m = bind_part(read_design(source).unwrap(), sets, false)
+    val s = finished_solid(m)
+    if s.is_err(): return s.unwrap_err()
+    val body = s.unwrap()
+    val hole = body.holes[0]
+    val box = solid_box(body)
+    "{six_places(length_mm(ExactLength(nm: box.high_x)))} {six_places(length_mm(hole.center.x))} {six_places(length_mm(hole.center.y))} {six_places(solid_volume(body))}"
+
+describe "the plate of the plan":
+    it "means the same in both formats":
+        val a = read_design(file_read_text(NATIVE)).unwrap()
+        val b = read_design(file_read_text(SOURCE)).unwrap()
+        expect(graph_text(a)).to_equal(graph_text(b))
+        expect(write_sdn(b)).to_equal(file_read_text(NATIVE))
+        expect(write_source(a)).to_equal(file_read_text(SOURCE))
+
+    it "follows its width":
+        # 64 x 36 x 5 less a bore of 6; the bore stands at a quarter
+        expect(body_line(file_read_text(NATIVE), "")).to_equal("32 16 -7 11378.628331")
+        expect(body_line(file_read_text(SOURCE), "72")).to_equal("36 18 -7 12818.628331")
+        expect(body_line(file_read_text(SOURCE), "50")).to_start_with("25 12.5 -7 ")
+        expect(body_line(file_read_text(SOURCE), "80")).to_start_with("40 20 -7 ")
+        expect(body_line(file_read_text(SOURCE), "80.000001")).to_equal("the part is incomplete")
+        expect(body_line(file_read_text(SOURCE), "49")).to_equal("the part is incomplete")
+        expect(body_line(file_read_text(SOURCE), "60 deg")).to_equal("the part is incomplete")
+
+    it "ties its digests to what changed":
+        val base = file_read_text(NATIVE)
+        val commented = "# a note\n" + base
+        val moved = base.replace("-7", "-8")
+        expect(graph_digest(read_design(commented).unwrap())).to_equal(graph_digest(read_design(base).unwrap()))
+        val s0 = finished_solid(bind_part(read_design(base).unwrap(), [], false)).unwrap()
+        val s1 = finished_solid(bind_part(read_design(commented.replace("Gauge plate", "Other")).unwrap(), [], false)).unwrap()
+        val s2 = finished_solid(bind_part(read_design(moved).unwrap(), [], false)).unwrap()
+        expect(geometry_digest(s1)).to_equal(geometry_digest(s0))
+        expect(geometry_digest(s2) == geometry_digest(s0)).to_equal(false)
+
+describe "a design that cannot be built":
+    it "names the reason and the line":
+        expect(first_problem(file_read_text(NATIVE))).to_equal("none")
+        expect(first_problem(native_with("profile: \"outline\"", "profile: \"missing\""))).to_start_with("PD-REFERENCE@")
+        expect(first_problem(native_with("width / 4", "width / 0"))).to_start_with("PD-VALUE@")
+        expect(first_problem(native_with("width / 4", "bore / 4"))).to_start_with("PD-ORDER@")
+        expect(first_problem(native_with("width / 4", "pitch / 4"))).to_start_with("PD-CYCLE@")
+        expect(first_problem(native_with("width / 4", "nothing / 4"))).to_start_with("PD-NAME@")
+        expect(first_problem(native_with("id: pitch", "id: width"))).to_start_with("PD-DUPLICATE@")
+        expect(first_problem(native_with("value: 64", "value: 90"))).to_start_with("PD-RANGE@")
+        expect(first_problem(native_with("height: 5", "height: 0"))).to_start_with("PD-SIZE@")
+        expect(first_problem(native_with("height: 5", "height: -5"))).to_start_with("PD-SIZE@")
+        expect(first_problem(native_with("width / 4", "width / 3"))).to_start_with("PD-PRECISION@")
+
+    it "refuses holes that leave the body or meet":
+        expect(first_problem(native_with("-7]", "-15]"))).to_start_with("PD-GEOMETRY@")
+        expect(first_problem(native_with("-7]", "-40]"))).to_start_with("PD-GEOMETRY@")
+        val second = "    - id: twin\n      hole: \{face: \"blank.top\", at: [\"pitch + 5\", -7], d: 6\}\n"
+        expect(first_problem(file_read_text(NATIVE) + second)).to_start_with("PD-GEOMETRY@")
+        expect(first_problem(file_read_text(NATIVE) + second.replace("pitch + 5", "pitch - 20"))).to_equal("none")
+
+    it "refuses features it does not have":
+        expect(first_problem(file_read_text(NATIVE) + "    - id: soft\n      fillet: \{edges: \"blank\", r: 1\}\n")).to_start_with("PD-UNSUPPORTED@")
+        expect(first_problem(native_with("blank.top", "blank.bottom"))).to_start_with("PD-UNSUPPORTED@")
+        expect(first_problem(native_with("d: 6\}", "d: 6, depth: 2\}"))).to_start_with("PD-")
+        expect(first_problem(file_read_text(SOURCE).replace("  bore =", "  copies(bore, 3)\n  bore ="))).to_start_with("PD-")
+
+    it "refuses files it does not know":
+        expect(first_problem("")).to_start_with("PD-")
+        expect(first_problem("part:\n  name: \"x\"\n")).to_start_with("PD-")
+        expect(first_problem(native_with("version: 1", "version: 2"))).to_equal("PD-VERSION")
+        expect(first_problem(native_with("\"mm\"", "\"furlong\""))).to_equal("PD-UNITS")
+        expect(first_problem(native_with("  name: \"Gauge plate\"", "  name: \"a\"\n  name: \"b\""))).to_equal("PD-SYNTAX")
+        expect(first_problem(file_read_text(SOURCE).replace("partdown 2", "partdown 3"))).to_equal("PD-VERSION")
+
+    it "does not guess the unit of half a range":
+        expect(first_problem(file_read_text(SOURCE).replace("50..80", "5..8 cm"))).to_equal("PD-SYNTAX")
+        expect(first_problem(file_read_text(SOURCE).replace("50..80", "5 cm..8 cm"))).to_equal("none")
+
+describe "a conversion":
+    it "refuses to lose content":
+        val plain = read_design(file_read_text(NATIVE)).unwrap()
+        expect(conversion_losses(plain, true).len()).to_equal(0)
+        val noted = read_design(native_with("  material: \"PLA\"", "  material: \"PLA\"\n  x_vendor: \"kept by hand\"")).unwrap()
+        expect(conversion_losses(noted, true).len()).to_equal(1)
+        val inches = read_design(file_read_text("test/fixtures/partdown/inch_block.partdown.sdn")).unwrap()
+        expect(conversion_losses(inches, true).len()).to_be_greater_than(0)
+        expect(conversion_losses(inches, false).len()).to_equal(0)

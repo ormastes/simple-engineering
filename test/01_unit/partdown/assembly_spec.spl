@@ -1,0 +1,90 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/assembly.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.core.geom.{six_places}
+use engineering.partdown.graph.{is_error}
+use engineering.partdown.model.{Override}
+use engineering.partdown.assembly.{AssemblyModel, bind_assembly, read_design, read_inside, move_point, exploded}
+use engineering.partdown.step_file.{assembly_step}
+
+val FOLDER = "test/fixtures/partdown/linkage"
+
+fn source_text() -> text: file_read_text("{FOLDER}/plate_and_lever.partdown.sdn")
+
+fn posed(source: text, angle: text) -> AssemblyModel:
+    var poses: [Override] = []
+    if angle != "": poses.push(Override(name: "pivot", value: angle, exact: None))
+    bind_assembly(read_design(source).unwrap(), FOLDER, "plate_and_lever.partdown.sdn", [], poses, false)
+
+fn problem(source: text) -> text:
+    val read = read_design(source)
+    if read.is_err(): return read.unwrap_err().id
+    for d in posed(source, "").diagnostics:
+        if is_error(d): return d.id
+    "none"
+
+# Where the far hole of the lever ends up.
+fn grip(m: AssemblyModel) -> text:
+    val p = move_point(m.occurrences[1].pose, [40.0, 0.0, 0.0])
+    "{six_places(p[0])} {six_places(p[1])} {six_places(p[2])}"
+
+fn joint(id: text, body: text) -> text: "    - id: {id}\n      joint:\n        {body}\n"
+
+describe "a plate with a lever":
+    it "turns the lever about the bore":
+        expect(problem(source_text())).to_equal("none")
+        # the bore is at (16, -7) and the plate is 5 thick
+        expect(grip(posed(source_text(), "0"))).to_equal("56 -7 5")
+        expect(grip(posed(source_text(), "90"))).to_equal("16 33 5")
+        expect(grip(posed(source_text(), ""))).to_equal("53.587705 6.680806 5")
+
+    it "keeps within the limit":
+        expect(posed(source_text(), "90.000001").diagnostics[0].id).to_equal("PD-POSE")
+        expect(posed(source_text(), "-1").diagnostics[0].id).to_equal("PD-POSE")
+        expect(problem(source_text().replace("limit: [0, 90]", "limit: [90, 0]"))).to_equal("PD-RANGE")
+
+    it "turns a facing child over":
+        val m = posed(source_text().replace("same_way: true\n          at: 20", "same_way: false\n          at: 0"), "")
+        expect(grip(m)).to_equal("56 -7 5")
+        val p = move_point(m.occurrences[1].pose, [0.0, 1.0, 4.0])
+        expect("{six_places(p[0])} {six_places(p[1])} {six_places(p[2])}").to_equal("16 -8 1")
+
+    it "gives a part its own values":
+        val wide = source_text().replace("part: \"base.partdown.sdn\"", "part: \"base.partdown.sdn\", set: \{width: 80\}")
+        expect(grip(posed(wide, "0"))).to_equal("60 -7 5")
+        expect(problem(source_text().replace("part: \"base.partdown.sdn\"", "part: \"base.partdown.sdn\", set: \{width: 90\}"))).to_equal("PD-RANGE")
+        expect(problem(source_text().replace("part: \"base.partdown.sdn\"", "part: \"base.partdown.sdn\", set: \{height: 9\}"))).to_equal("PD-OVERRIDE")
+
+    it "shares the body of equal parts":
+        val spare = "    - id: spare\n      use: \{part: \"lever.partdown.sdn\"\}\n" + joint("hold", "fixed: \{parent: \"lever.pivot\", child: \"spare.pivot\", same_way: true\}")
+        val m = posed(source_text() + spare, "")
+        expect(m.diagnostics.len()).to_equal(0)
+        expect(m.occurrences.len()).to_equal(3)
+        expect(m.components.len()).to_equal(2)
+        val step = assembly_step("x", m.components, m.occurrences)
+        expect(step.split("=MANIFOLD_SOLID_BREP(").len()).to_equal(3)
+        expect(step.split("=NEXT_ASSEMBLY_USAGE_OCCURRENCE(").len()).to_equal(4)
+
+    it "moves apart only for viewing":
+        val m = posed(source_text(), "0")
+        expect(exploded(m.occurrences, 10.0)[1].pose.at[2]).to_equal(15.0)
+        expect(m.occurrences[1].pose.at[2]).to_equal(5.0)
+
+describe "an assembly that cannot be placed":
+    it "names the joint at fault":
+        expect(problem(source_text() + joint("again", "fixed: \{parent: \"world\", child: \"lever.pivot\"\}"))).to_equal("PD-OVERCONSTRAINED")
+        expect(problem(source_text() + joint("back", "fixed: \{parent: \"lever.pivot\", child: \"base.mount\"\}"))).to_equal("PD-OVERCONSTRAINED")
+        expect(problem(source_text().replace("parent: \"world\"", "parent: \"lever.pivot\""))).to_equal("PD-JOINT")
+        expect(problem(source_text() + "    - id: loose\n      use: \{part: \"lever.partdown.sdn\"\}\n")).to_equal("PD-UNPLACED")
+        expect(problem(source_text().replace("base.mount", "base.peg"))).to_equal("PD-REFERENCE")
+
+describe "parts named by an assembly":
+    it "stay inside its folder":
+        expect(problem(source_text().replace("lever.partdown.sdn", "../gauge.partdown.sdn"))).to_equal("PD-IMPORT")
+        expect(problem(source_text().replace("lever.partdown.sdn", "/etc/hosts"))).to_equal("PD-IMPORT")
+        expect(problem(source_text().replace("lever.partdown.sdn", "C:/lever.partdown.sdn"))).to_equal("PD-IMPORT")
+        expect(problem(source_text().replace("lever.partdown.sdn", "absent.partdown.sdn"))).to_equal("PD-IMPORT")
+        expect(problem(source_text().replace("lever.partdown.sdn", "plate_and_lever.partdown.sdn"))).to_equal("PD-CYCLE")
+        expect(read_inside(FOLDER, "a//b").is_err()).to_equal(true)
+        expect(read_inside(FOLDER, "lever.partdown.sdn").is_ok()).to_equal(true)

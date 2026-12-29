@@ -1,0 +1,154 @@
+# Writes a design as native SDN or as Partdown 2 source.
+#
+# Both refuse a design that holds anything the target cannot carry; the
+# caller gets the list instead of a file with parts missing.
+
+use engineering.core.units.{LengthUnit, unit_name}
+use engineering.partdown.expression.{Expr, expression_text, is_plain_number}
+use engineering.partdown.graph.{Design, Step, Arg, Diagnostic, find_arg, arg_word, arg_exprs, failure}
+
+fn quoted_word(raw: text) -> text:
+    "\"" + raw.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+# Every reason why a conversion would lose something.
+pub fn conversion_losses(design: Design, to_source: bool) -> [Diagnostic]:
+    var out: [Diagnostic] = []
+    for note in design.notes: out.push(failure("PD-LOSS", "cannot convert: {note.message}", note.line, note.column, note.step))
+    if not to_source: return out
+    match design.unit:
+        case LengthUnit.Millimetre: pass_do_nothing
+        case _: out.push(failure("PD-LOSS", "cannot convert: Partdown 2 numbers are millimetres and this document uses {unit_name(design.unit)}", 1, 1, ""))
+    for s in design.steps:
+        if s.op != "use": continue
+        if not arg_word(s.args, "part").ends_with(".part"): out.push(failure("PD-LOSS", "cannot convert: {arg_word(s.args, "part")} is not a .part file", s.line, 1, s.id))
+    for s in design.steps:
+        var exprs: [Expr] = []
+        for a in s.args: exprs = exprs + a.exprs
+        for shape in s.shapes:
+            for a in shape.args: exprs = exprs + a.exprs
+        for e in exprs:
+            for op in e.ops:
+                if op.unit == "in" or op.unit == "ft": out.push(failure("PD-LOSS", "cannot convert: Partdown 2 has no unit {op.unit}", s.line, 1, s.id))
+    out
+
+# ---- native SDN ----
+
+pub fn sdn_value(e: Expr) -> text:
+    val written = expression_text(e)
+    if is_plain_number(e) and not written.contains("e") and not written.contains("E"): return written
+    quoted_word(written)
+
+pub fn sdn_list(exprs: [Expr]) -> text:
+    var out: [text] = []
+    for e in exprs: out.push(sdn_value(e))
+    val joined = out.join(", ")
+    "[{joined}]"
+
+fn sdn_args(args: [Arg]) -> text:
+    var out: [text] = []
+    var sets: [text] = []
+    for a in args:
+        if a.key == "low": out.push("limit: " + sdn_list(a.exprs + arg_exprs(args, "high")))
+        elif a.key == "high": continue
+        elif a.key.starts_with("set."): sets.push(a.key.replace("set.", "") + ": " + sdn_value(a.exprs[0]))
+        elif a.key == "same_way": out.push("same_way: {a.word}")
+        elif a.exprs.len() == 0: out.push("{a.key}: {quoted_word(a.word)}")
+        elif a.exprs.len() == 1: out.push("{a.key}: {sdn_value(a.exprs[0])}")
+        else: out.push("{a.key}: {sdn_list(a.exprs)}")
+    if sets.len() > 0: out.push("set: \{" + sets.join(", ") + "\}")
+    "\{" + out.join(", ") + "\}"
+
+fn sdn_step(s: Step) -> [text]:
+    var out = ["    - id: {s.id}"]
+    if s.op == "param":
+        out.push("      param:")
+        out.push("        type: {quoted_word(arg_word(s.args, "type"))}")
+        out.push("        value: {sdn_value(arg_exprs(s.args, "value")[0])}")
+        val ends = arg_exprs(s.args, "low") + arg_exprs(s.args, "high")
+        if ends.len() == 2: out.push("        in: {sdn_list(ends)}")
+        if find_arg(s.args, "label").is_some(): out.push("        label: {quoted_word(arg_word(s.args, "label"))}")
+    elif s.op == "let": out.push("      let: {sdn_value(arg_exprs(s.args, "value")[0])}")
+    elif s.op == "sketch":
+        out.push("      sketch:")
+        val offset = arg_exprs(s.args, "offset")
+        val plane = arg_word(s.args, "on")
+        out.push("        on: " + quoted_word(if offset.len() == 1: "{plane}({expression_text(offset[0])})" else: plane))
+        out.push("        shapes:")
+        for shape in s.shapes:
+            out.push("          - id: {shape.id}")
+            out.push("            {shape.op}: {sdn_args(shape.args)}")
+    elif s.op == "fixed" or s.op == "revolute":
+        out.push("      joint:")
+        out.push("        {s.op}: {sdn_args(s.args)}")
+    else: out.push("      {s.op}: {sdn_args(s.args)}")
+    out
+
+pub fn write_sdn(design: Design) -> text:
+    var out = ["format: \"partdown\"", "version: 1", "units: \{length: {quoted_word(unit_name(design.unit))}, angle: \"deg\"\}", "{design.kind}:", "  name: {quoted_word(design.name)}"]
+    if design.material != "": out.push("  material: {quoted_word(design.material)}")
+    out.push("  steps:")
+    for s in design.steps: out = out + sdn_step(s)
+    out.join("\n") + "\n"
+
+# ---- Partdown 2 source ----
+
+fn source_list(exprs: [Expr]) -> text:
+    var out: [text] = []
+    for e in exprs: out.push(expression_text(e))
+    val joined = out.join(", ")
+    "[{joined}]"
+
+fn source_range(args: [Arg]) -> text:
+    "{expression_text(arg_exprs(args, "low")[0])}..{expression_text(arg_exprs(args, "high")[0])}"
+
+# `leading` arguments are written without their names.
+fn source_call(name: text, args: [Arg], leading: i64) -> text:
+    var out: [text] = []
+    for i in 0..args.len():
+        val a = args[i]
+        if a.key == "high": continue
+        var value = a.word
+        if a.key == "low":
+            value = source_range(args)
+        elif a.exprs.len() == 1:
+            value = expression_text(a.exprs[0])
+        elif a.exprs.len() > 1:
+            value = source_list(a.exprs)
+        val label = if a.key == "low": "limit" else: a.key
+        out.push(if i < leading: value else: "{label}: {value}")
+    val joined = out.join(", ")
+    "{name}({joined})"
+
+fn source_step(s: Step) -> [text]:
+    if s.op == "param":
+        var line = "  param {s.id}: {arg_word(s.args, "type")} = {expression_text(arg_exprs(s.args, "value")[0])}"
+        if find_arg(s.args, "low").is_some():
+            line = line + " in " + source_range(s.args)
+        if find_arg(s.args, "label").is_some():
+            line = line + " " + quoted_word(arg_word(s.args, "label"))
+        return [line]
+    if s.op == "let": return ["  let {s.id} = {expression_text(arg_exprs(s.args, "value")[0])}"]
+    if s.op == "sketch":
+        val offset = arg_exprs(s.args, "offset")
+        val plane = arg_word(s.args, "on")
+        val on = if offset.len() == 1: "{plane}({expression_text(offset[0])})" else: plane
+        var out = ["  sketch {s.id} on {on} \{"]
+        for shape in s.shapes: out.push("    {shape.id} = " + source_call(shape.op, shape.args, if shape.op == "rect": 2 else: 0))
+        out.push("  \}")
+        return out
+    if s.op == "frame": return ["  frame {s.id} = " + source_call("place", s.args, 0)]
+    if s.op == "use":
+        var given = [quoted_word(arg_word(s.args, "part"))]
+        for a in s.args:
+            if a.key.starts_with("set."): given.push(a.key.replace("set.", "") + ": " + expression_text(a.exprs[0]))
+        val joined = given.join(", ")
+        return ["  use {s.id} = part({joined})"]
+    if s.op == "fixed" or s.op == "revolute": return ["  joint {s.id} = " + source_call(s.op, s.args, 2)]
+    ["  {s.id} = " + source_call(s.op, s.args, if s.op == "extrude": 2 else: 1)]
+
+pub fn write_source(design: Design) -> text:
+    var out = ["partdown 2", "{design.kind} {quoted_word(design.name)} \{"]
+    if design.material != "": out.push("  material {quoted_word(design.material)}")
+    for s in design.steps: out = out + source_step(s)
+    out.push("\}")
+    out.join("\n") + "\n"

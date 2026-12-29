@@ -1,0 +1,478 @@
+# Binds a part design to values: parameters, sketches, one solid and frames.
+#
+# A step sees only the steps before it. The solid is one prism, a rectangle or
+# a disc along the sketch normal, with round holes through its whole height.
+# Its volume, box and faces are computed in closed form from exact sizes.
+
+use std.common.math.special.{sqrt_f64}
+use std.common.crypto.sha256.{sha256_text}
+use engineering.core.slices.{part}
+use engineering.core.units.{ExactLength, LengthUnit, length_mm}
+use engineering.core.geom.{Point2, point_nm, doubled_area}
+use engineering.core.model.{BodyId, FeatureId}
+use engineering.drafting.hatch.{HatchLoop}
+use engineering.mech.part.{Plate, Hole, Box3, PI, plate_error}
+use engineering.partdown.quantity.{Quantity, Grid, as_length, as_declared, compare, quantity_text}
+use engineering.partdown.expression.{Expr, Binding, NATIVE_UNITS, read_expression, evaluate, expression_names, is_constant}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors}
+
+# One `--set name=value` for a single run.
+struct Override:
+    name: text
+    value: text
+    exact: Quantity?
+
+struct ParamValue:
+    id: text
+    type_name: text
+    label: text
+    value: Quantity
+    low: Quantity?
+    high: Quantity?
+
+# Directions of the sketch axes and the normal, as whole numbers.
+struct Basis:
+    name: text
+    offset: i64
+
+struct Outline:
+    id: text
+    edge: HatchLoop
+
+struct SketchModel:
+    id: text
+    basis: Basis
+    outlines: [Outline]
+
+struct Solid:
+    feature: text
+    sketch: text
+    outline: Outline
+    basis: Basis
+    height: ExactLength
+    holes: [Hole]
+
+# A right-handed frame in millimetres.
+struct Frame3:
+    origin: [f64]
+    x: [f64]
+    y: [f64]
+    z: [f64]
+
+struct NamedFrame:
+    id: text
+    frame: Frame3
+
+struct PartModel:
+    name: text
+    material: text
+    unit: LengthUnit
+    params: [ParamValue]
+    sketches: [SketchModel]
+    solids: [Solid]
+    frames: [NamedFrame]
+    diagnostics: [Diagnostic]
+
+val PARAM_TYPES = ["length", "angle", "count", "ratio"]
+
+# XY = (X, Y, +Z), XZ = (X, Z, -Y), YZ = (Y, Z, +X); offsets follow the normal.
+pub fn to_world(b: Basis, u: i64, v: i64, w: i64) -> [i64]:
+    val n = b.offset + w
+    if b.name == "xz": return [u, 0 - n, v]
+    if b.name == "yz": return [n, u, v]
+    [u, v, n]
+
+pub fn world_mm(b: Basis, u: f64, v: f64, w: f64) -> [f64]:
+    val n = (b.offset as f64) / 1000000.0 + w
+    if b.name == "xz": return [u, 0.0 - n, v]
+    if b.name == "yz": return [n, u, v]
+    [u, v, n]
+
+# A direction in sketch axes, without the offset.
+pub fn world_direction(b: Basis, u: f64, v: f64, w: f64) -> [f64]:
+    world_mm(Basis(name: b.name, offset: 0), u, v, w)
+
+fn unit_vector(v: [f64]) -> [f64]:
+    val size = sqrt_f64(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    [v[0] / size, v[1] / size, v[2] / size]
+
+fn dot3(a: [f64], b: [f64]) -> f64: a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+pub fn cross(a: [f64], b: [f64]) -> [f64]:
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+pub fn world_frame() -> Frame3:
+    Frame3(origin: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0])
+
+# Z is scaled to one; X loses its part along Z. Without X, global X is used
+# unless Z is close to it, then global Y.
+fn make_frame(origin: [f64], z_given: [f64], x_given: [f64]) -> Result<Frame3, text>:
+    if dot3(z_given, z_given) == 0.0: return Err("the z direction of a frame cannot be zero")
+    val z = unit_vector(z_given)
+    var x = x_given
+    if x.len() == 0:
+        x = if z[0] < 0.9 and z[0] > -0.9: [1.0, 0.0, 0.0] else: [0.0, 1.0, 0.0]
+    val along = dot3(x, z)
+    val flat = [x[0] - along * z[0], x[1] - along * z[1], x[2] - along * z[2]]
+    if dot3(flat, flat) < 0.000000000001 * dot3(x, x) or dot3(x, x) == 0.0: return Err("the x direction of a frame cannot be zero or parallel to z")
+    val ux = unit_vector(flat)
+    Ok(Frame3(origin: origin, x: ux, y: cross(z, ux), z: z))
+
+# Names and values known so far, and what went wrong.
+class Binder:
+    design: Design
+    grid: Grid
+    scope: [Binding]
+    seen: [text]
+    diagnostics: [Diagnostic]
+
+    me report(id: text, message: text, step: Step):
+        self.diagnostics.push(failure(id, message, step.line, 1, step.id))
+
+    me value(e: Expr, step: Step) -> Quantity?:
+        val got = evaluate(e, self.scope, self.grid.unit)
+        if got.is_ok(): return Some(got.unwrap())
+        for name in expression_names(e):
+            var known = false
+            for b in self.scope:
+                if b.name == name:
+                    known = true
+            if known: continue
+            var later = false
+            for s in self.design.steps:
+                if s.id == name:
+                    later = true
+            if name == step.id: self.report("PD-CYCLE", "{name} refers to itself", step)
+            elif later: self.report("PD-ORDER", "{name} has no value before this step", step)
+            else: self.report("PD-NAME", "there is no value named {name}", step)
+            return None
+        self.report("PD-VALUE", got.unwrap_err(), step)
+        None
+
+    me length(e: Expr, step: Step) -> ExactLength?:
+        val q = self.value(e, step)
+        if q.is_none(): return None
+        val got = as_length(q.unwrap(), self.grid)
+        if got.is_ok():
+            if q.unwrap().den != 1 and self.grid.nearest and q.unwrap().length == 1: self.diagnostics.push(notice("PD-QUANTIZED", "a length was rounded to the nearest nanometre", step.line, step.id))
+            return Some(got.unwrap())
+        val why = got.unwrap_err()
+        self.report(if why.starts_with("finer"): "PD-PRECISION" else: "PD-VALUE", why, step)
+        None
+
+    me size(args: [Arg], key: text, step: Step) -> ExactLength?:
+        val exprs = arg_exprs(args, key)
+        val got = self.length(exprs[0], step)
+        if got.is_none(): return None
+        if got.unwrap().nm <= 0:
+            self.report("PD-SIZE", "{key} must be greater than zero", step)
+            return None
+        got
+
+    me point(args: [Arg], key: text, step: Step) -> Point2?:
+        val exprs = arg_exprs(args, key)
+        val x = self.length(exprs[0], step)
+        val y = self.length(exprs[1], step)
+        if x.is_none() or y.is_none(): return None
+        Some(Point2(x: x.unwrap(), y: y.unwrap()))
+
+    me declare(name: text, step: Step) -> bool:
+        if self.seen.contains(name) or name == "world":
+            self.report("PD-DUPLICATE", "the name {name} is already used", step)
+            return false
+        self.seen.push(name)
+        true
+
+    me param(step: Step, overrides: [Override]) -> ParamValue?:
+        val type_name = arg_word(step.args, "type")
+        if not PARAM_TYPES.contains(type_name):
+            self.report("PD-ARGUMENT", "unknown parameter type {type_name}", step)
+            return None
+        val low = self.declared(arg_exprs(step.args, "low"), type_name, step)
+        val high = self.declared(arg_exprs(step.args, "high"), type_name, step)
+        var value = self.declared(arg_exprs(step.args, "value"), type_name, step)
+        if value.is_none(): return None
+        if not self.within(value.unwrap(), low, high, step): return None
+        for o in overrides:
+            if o.name != step.id: continue
+            value = self.overriding(o, type_name, step)
+            if value.is_none() or not self.within(value.unwrap(), low, high, step): return None
+        self.scope.push(Binding(name: step.id, value: value.unwrap()))
+        Some(ParamValue(id: step.id, type_name: type_name, label: arg_word(step.args, "label"), value: value.unwrap(), low: low, high: high))
+
+    # Text from the command line, or the exact value an assembly computed.
+    me overriding(o: Override, type_name: text, step: Step) -> Quantity?:
+        if val q = o.exact:
+            val got = as_declared(q, type_name, self.grid.unit)
+            if got.is_ok(): return Some(got.unwrap())
+            self.report("PD-OVERRIDE", "{o.name}: {got.unwrap_err()}", step)
+            return None
+        val source = read_expression(o.value, 0, NATIVE_UNITS)
+        if source.is_ok() and is_constant(source.unwrap()): return self.declared([source.unwrap()], type_name, step)
+        self.report("PD-OVERRIDE", "--set {o.name}: expected a number with an optional unit, got {o.value}", step)
+        None
+
+    me declared(exprs: [Expr], type_name: text, step: Step) -> Quantity?:
+        if exprs.len() == 0: return None
+        val q = self.value(exprs[0], step)
+        if q.is_none(): return None
+        val got = as_declared(q.unwrap(), type_name, self.grid.unit)
+        if got.is_ok(): return Some(got.unwrap())
+        self.report("PD-VALUE", got.unwrap_err(), step)
+        None
+
+    # Both ends belong to the range.
+    me within(value: Quantity, low: Quantity?, high: Quantity?, step: Step) -> bool:
+        val unit = self.grid.unit
+        if low.is_none() or high.is_none(): return true
+        val under = compare(value, low.unwrap(), unit)
+        val over = compare(value, high.unwrap(), unit)
+        val order = compare(low.unwrap(), high.unwrap(), unit)
+        if under.is_err() or over.is_err() or order.is_err():
+            self.report("PD-VALUE", "the range does not fit the value", step)
+            return false
+        if order.unwrap() > 0:
+            self.report("PD-RANGE", "the range is empty", step)
+            return false
+        if under.unwrap() < 0 or over.unwrap() > 0:
+            self.report("PD-RANGE", "{quantity_text(value, unit)} is outside {quantity_text(low.unwrap(), unit)}..{quantity_text(high.unwrap(), unit)}", step)
+            return false
+        true
+
+    me frame(step: Step) -> NamedFrame?:
+        val origin = self.triple(arg_exprs(step.args, "origin"), true, step)
+        val z = self.triple(arg_exprs(step.args, "z"), false, step)
+        val x = self.triple(arg_exprs(step.args, "x"), false, step)
+        if origin.len() != 3 or z.len() != 3 or (x.len() != 3 and arg_exprs(step.args, "x").len() == 3): return None
+        val made = make_frame(origin, z, x)
+        if made.is_err():
+            self.report("PD-FRAME", made.unwrap_err(), step)
+            return None
+        Some(NamedFrame(id: step.id, frame: made.unwrap()))
+
+    # Millimetres for a position, plain numbers for a direction.
+    me triple(exprs: [Expr], position: bool, step: Step) -> [f64]:
+        var out: [f64] = []
+        for e in exprs:
+            if position:
+                val at = self.length(e, step)
+                if at.is_none(): return []
+                out.push(length_mm(at.unwrap()))
+            else:
+                val q = self.value(e, step)
+                if q.is_none(): return []
+                out.push((q.unwrap().num as f64) / (q.unwrap().den as f64))
+        out
+
+fn start_binder(design: Design, nearest: bool) -> Binder:
+    Binder(design: design, grid: Grid(unit: design.unit, nearest: nearest), scope: [], seen: [], diagnostics: design.notes)
+
+# Shared by parts and assemblies: every override must name a parameter.
+pub fn begin(design: Design, overrides: [Override], nearest: bool) -> Binder:
+    val b = start_binder(design, nearest)
+    for o in overrides:
+        var known = false
+        for s in design.steps:
+            if s.id == o.name and s.op == "param":
+                known = true
+        if not known: b.diagnostics.push(failure("PD-OVERRIDE", "--set {o.name}: there is no such parameter", 0, 1, o.name))
+    b
+
+pub fn bind_value(b: Binder, step: Step):
+    val got = b.value(arg_exprs(step.args, "value")[0], step)
+    if val q = got: b.scope.push(Binding(name: step.id, value: q))
+
+fn bind_shape(b: Binder, step: Step, shape: ShapeStep) -> Outline?:
+    val center = b.point(shape.args, "center", step)
+    if shape.op == "rect":
+        val width = b.size(shape.args, "width", step)
+        val height = b.size(shape.args, "height", step)
+        if center.is_none() or width.is_none() or height.is_none(): return None
+        val c = center.unwrap()
+        val w = width.unwrap().nm
+        val h = height.unwrap().nm
+        if w % 2 != 0 or h % 2 != 0:
+            b.report("PD-PRECISION", "half of a side of {shape.id} is finer than 1 nm", step)
+            return None
+        val x0 = c.x.nm - w / 2
+        val y0 = c.y.nm - h / 2
+        return Some(Outline(id: shape.id, edge: HatchLoop.Ring([point_nm(x0, y0), point_nm(x0 + w, y0), point_nm(x0 + w, y0 + h), point_nm(x0, y0 + h)])))
+    val by_radius = arg_exprs(shape.args, "r").len() == 1
+    val given = b.size(shape.args, if by_radius: "r" else: "d", step)
+    if center.is_none() or given.is_none(): return None
+    val nm = given.unwrap().nm
+    if not by_radius and nm % 2 != 0:
+        b.report("PD-PRECISION", "the radius of {shape.id} is finer than 1 nm", step)
+        return None
+    Some(Outline(id: shape.id, edge: HatchLoop.Disc(center.unwrap(), ExactLength(nm: if by_radius: nm else: nm / 2))))
+
+fn bind_sketch(b: Binder, step: Step) -> SketchModel?:
+    val plane = arg_word(step.args, "on")
+    if not ["xy", "xz", "yz"].contains(plane):
+        b.report("PD-UNSUPPORTED", "a sketch on {plane} is not supported; use xy, xz or yz with an optional offset", step)
+        return None
+    var offset = 0
+    val given = arg_exprs(step.args, "offset")
+    if given.len() == 1:
+        val got = b.length(given[0], step)
+        if got.is_none(): return None
+        offset = got.unwrap().nm
+    var outlines: [Outline] = []
+    var names: [text] = []
+    for shape in step.shapes:
+        if names.contains(shape.id):
+            b.report("PD-DUPLICATE", "the shape name {shape.id} is already used in this sketch", step)
+            return None
+        names.push(shape.id)
+        val made = bind_shape(b, step, shape)
+        if made.is_none(): return None
+        outlines.push(made.unwrap())
+    if outlines.len() == 0:
+        b.report("PD-SHAPE", "the sketch has no shape", step)
+        return None
+    Some(SketchModel(id: step.id, basis: Basis(name: plane, offset: offset), outlines: outlines))
+
+# Why a name cannot be used here: it stands later, or it does not exist.
+fn missing(b: Binder, name: text, wanted: text, step: Step):
+    var later = false
+    for s in b.design.steps:
+        if s.id == name: later = true
+    if b.seen.contains(name): b.report("PD-REFERENCE", "{name} is not {wanted} that could be built", step)
+    elif later: b.report("PD-ORDER", "{name} is defined after this step", step)
+    else: b.report("PD-REFERENCE", "there is no {name}", step)
+
+fn bind_extrude(b: Binder, step: Step, sketches: [SketchModel], solids: [Solid]) -> Solid?:
+    val profile = arg_word(step.args, "profile")
+    val height = b.size(step.args, "height", step)
+    if solids.len() > 0:
+        b.report("PD-UNSUPPORTED", "one part holds one extrusion; {solids[0].feature} is already the body", step)
+        return None
+    for s in sketches:
+        if s.id != profile: continue
+        if s.outlines.len() != 1:
+            b.report("PD-UNSUPPORTED", "extruding a sketch with more than one shape is not supported", step)
+            return None
+        if height.is_none(): return None
+        return Some(Solid(feature: step.id, sketch: s.id, outline: s.outlines[0], basis: s.basis, height: height.unwrap(), holes: []))
+    missing(b, profile, "a sketch", step)
+    None
+
+fn bind_hole(b: Binder, step: Step, solids: [Solid]) -> Hole?:
+    val face = arg_word(step.args, "face").split(".")
+    val center = b.point(step.args, "at", step)
+    val diameter = b.size(step.args, "d", step)
+    if solids.len() == 0 or solids[0].feature != face[0]:
+        missing(b, face[0], "a body", step)
+        return None
+    val body = solids[0]
+    # The end cap keeps the sketch axes. `top` means the same cap only while
+    # the sketch normal points up.
+    val is_end = face.len() == 2 and (face[1] == "end" or (face[1] == "top" and body.basis.name == "xy"))
+    if not is_end:
+        b.report("PD-UNSUPPORTED", "a hole starts at {body.feature}.end" + (if body.basis.name == "xy": " or {body.feature}.top" else: "") + "; {arg_word(step.args, "face")} is not supported", step)
+        return None
+    if center.is_none() or diameter.is_none(): return None
+    if diameter.unwrap().nm % 2 != 0:
+        b.report("PD-PRECISION", "the radius is finer than 1 nm", step)
+        return None
+    val hole = Hole(name: step.id, center: center.unwrap(), diameter: diameter.unwrap())
+    val problem = hole_error(Solid(feature: body.feature, sketch: body.sketch, outline: body.outline, basis: body.basis, height: body.height, holes: body.holes + [hole]))
+    if val why = problem:
+        b.report("PD-GEOMETRY", why, step)
+        return None
+    Some(hole)
+
+# The plate rules of the workbench decide for polygons; a disc has its own.
+fn hole_error(s: Solid) -> text?:
+    match s.outline.edge:
+        case HatchLoop.Ring(_): plate_error(solid_plate(s, "").unwrap())
+        case HatchLoop.Disc(center, radius):
+            for i in 0..s.holes.len():
+                val h = s.holes[i]
+                val r = length_mm(h.diameter) / 2.0
+                if separation(h.center, center) + r >= length_mm(radius): return Some("hole {h.name} cuts the outline")
+                for j in (i + 1)..s.holes.len():
+                    if separation(h.center, s.holes[j].center) <= r + length_mm(s.holes[j].diameter) / 2.0: return Some("holes {h.name} and {s.holes[j].name} overlap")
+            None
+
+fn separation(a: Point2, b: Point2) -> f64:
+    val dx = length_mm(a.x) - length_mm(b.x)
+    val dy = length_mm(a.y) - length_mm(b.y)
+    sqrt_f64(dx * dx + dy * dy)
+
+# The same body as a workbench plate, for its drawings and sections.
+pub fn solid_plate(s: Solid, material: text) -> Result<Plate, text>:
+    match s.outline.edge:
+        case HatchLoop.Ring(points): Ok(Plate(name: s.feature, body: BodyId(feature: FeatureId(n: 1), index: 0), material: material, density: 0, outline: points, thickness: s.height, holes: s.holes, pockets: []))
+        case HatchLoop.Disc(_, _): Err("this view needs a body with straight sides")
+
+pub fn bind_part(design: Design, overrides: [Override], nearest: bool) -> PartModel:
+    val b = begin(design, overrides, nearest)
+    var params: [ParamValue] = []
+    var sketches: [SketchModel] = []
+    var solids: [Solid] = []
+    var frames: [NamedFrame] = []
+    for step in design.steps:
+        if not b.declare(step.id, step) or step.op == "opaque": continue
+        if step.op == "param":
+            if val p = b.param(step, overrides): params.push(p)
+        elif step.op == "let": bind_value(b, step)
+        elif step.op == "sketch":
+            if val s = bind_sketch(b, step): sketches.push(s)
+        elif step.op == "extrude":
+            if val s = bind_extrude(b, step, sketches, solids): solids.push(s)
+        elif step.op == "hole":
+            if val h = bind_hole(b, step, solids):
+                val old = solids[0]
+                solids = [Solid(feature: old.feature, sketch: old.sketch, outline: old.outline, basis: old.basis, height: old.height, holes: old.holes + [h])]
+        elif step.op == "frame":
+            if val f = b.frame(step): frames.push(f)
+    PartModel(name: design.name, material: design.material, unit: design.unit, params: params, sketches: sketches, solids: solids, frames: frames, diagnostics: b.diagnostics)
+
+# The finished body, or why there is none. An incomplete design never gives
+# one, even when an earlier step produced a shape.
+pub fn finished_solid(m: PartModel) -> Result<Solid, text>:
+    if has_errors(m.diagnostics): return Err("the part is incomplete")
+    if m.solids.len() == 0: return Err("the part has no solid")
+    Ok(m.solids[0])
+
+pub fn solid_volume(s: Solid) -> f64:
+    var area = 0.0
+    match s.outline.edge:
+        case HatchLoop.Ring(points): area = doubled_area(points) / 2.0
+        case HatchLoop.Disc(_, radius): area = PI * length_mm(radius) * length_mm(radius)
+    for h in s.holes:
+        val d = length_mm(h.diameter)
+        area = area - PI * d * d / 4.0
+    area * length_mm(s.height)
+
+pub fn outline_box(edge: HatchLoop) -> [i64]:
+    match edge:
+        case HatchLoop.Disc(c, r): [c.x.nm - r.nm, c.y.nm - r.nm, c.x.nm + r.nm, c.y.nm + r.nm]
+        case HatchLoop.Ring(points):
+            var out = [points[0].x.nm, points[0].y.nm, points[0].x.nm, points[0].y.nm]
+            for p in points:
+                if p.x.nm < out[0]: out[0] = p.x.nm
+                if p.y.nm < out[1]: out[1] = p.y.nm
+                if p.x.nm > out[2]: out[2] = p.x.nm
+                if p.y.nm > out[3]: out[3] = p.y.nm
+            out
+
+fn lower_nm(a: i64, b: i64) -> i64: if a < b: a else: b
+fn upper_nm(a: i64, b: i64) -> i64: if a > b: a else: b
+
+pub fn solid_box(s: Solid) -> Box3:
+    val flat = outline_box(s.outline.edge)
+    val a = to_world(s.basis, flat[0], flat[1], 0)
+    val b = to_world(s.basis, flat[2], flat[3], s.height.nm)
+    Box3(low_x: lower_nm(a[0], b[0]), low_y: lower_nm(a[1], b[1]), low_z: lower_nm(a[2], b[2]), high_x: upper_nm(a[0], b[0]), high_y: upper_nm(a[1], b[1]), high_z: upper_nm(a[2], b[2]))
+
+# Changes only when the shape does: not with names, comments or views.
+pub fn geometry_digest(s: Solid) -> text:
+    var out = "{s.basis.name};{s.basis.offset};{s.height.nm}"
+    match s.outline.edge:
+        case HatchLoop.Ring(points):
+            for p in points: out = out + ";{p.x.nm},{p.y.nm}"
+        case HatchLoop.Disc(c, r): out = out + ";{c.x.nm},{c.y.nm},{r.nm}"
+    for h in s.holes: out = out + ";{h.center.x.nm},{h.center.y.nm},{h.diameter.nm}"
+    part(sha256_text(out), 0, 16)
