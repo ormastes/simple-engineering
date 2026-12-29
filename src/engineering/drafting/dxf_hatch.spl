@@ -50,7 +50,7 @@ class HatchReader:
     me number(code: i64) -> Result<f64, text>:
         val raw = self.take(code)?
         scale_decimal(raw, 1)?
-        Ok(raw.to_f64() * (unit_nm(self.unit) as f64))
+        Ok(raw.to_float() * (unit_nm(self.unit) as f64))
 
     me skip_to(codes: [i64]):
         while self.next < self.groups.len() and not codes.contains(self.peek()): self.next = self.next + 1
