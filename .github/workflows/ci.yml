@@ -101,7 +101,9 @@ jobs:
           ./build/workbench replay test/fixtures/foundation.cmds
           ./build/workbench replay test/fixtures/bracket.cmds test/fixtures/bracket_change.cmds
           ./build/workbench workflow test/fixtures/bracket.cmds build/ci-part set W 150
-          if ./build/workbench workflow build/ci-part/document.sdn build/ci-part set W 38; then echo "::error::an impossible size passed"; exit 1; fi
+          code=0; ./build/workbench workflow build/ci-part/document.sdn build/ci-part set W 38 > build/refused.txt || code=$?
+          cat build/refused.txt
+          [ "$code" = 1 ] && grep -q overlap build/refused.txt || { echo "::error::an impossible size was not refused as such (exit $code)"; exit 1; }
           ./build/workbench workflow test/fixtures/gusset_inch.dxf build/ci-dxf "stretch window=5,-1;7,5 by=2,0"
 
           # A spec with one wrong expectation must fail and name its line.
