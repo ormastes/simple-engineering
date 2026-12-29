@@ -21,6 +21,7 @@ fn split_quoted(line: text) -> Result<[text], text>:
     var any = false
     for c in line.chars():
         val ch = c.to_text()
+        if ch < " ": return Err("a command cannot hold control characters")
         if ch == "\"":
             inside = not inside
             any = true

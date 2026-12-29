@@ -144,6 +144,10 @@ fn write_bundle(s: Session, folder: text) -> Result<text, text>:
     val manifest = manifest_text(s.doc, files)?
     val taken = "{folder}/{MANIFEST_NAME}"
     if file_exists(taken) and not file_read_text(taken).starts_with(manifest + "review:\n"): return Err("{folder} already holds another release")
+    # The manifest is written last, so without it nothing here is known to be ours.
+    if not file_exists(taken):
+        for name in files.map(\f: f.name) + ["document.sdn"]:
+            if file_exists("{folder}/{name}"): return Err("will not replace {folder}/{name}: no release wrote it")
     if not dir_create_all(folder): return Err("cannot create {folder}")
     for f in files: replace_file("{folder}/{f.name}", f.content)?
     val review = latest_review(s.doc).unwrap()

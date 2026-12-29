@@ -87,6 +87,7 @@ describe "simulation-only program":
         expect(read_program(program.replace("operation holes", "G1 X0 Y0 Z-5")).unwrap_err()).to_contain("unsupported command G1 X0 Y0 Z-5")
         expect(read_program(program.replace("operation holes", "simulate-arc-to 1 2 3")).unwrap_err()).to_contain("unsupported command simulate-arc-to")
         expect(read_program("G21\n" + program).unwrap_err()).to_contain("banner is missing")
+        expect(read_program(program.replace("operation holes", "simulate-rapid-to 90000000000000000 0 0")).unwrap_err()).to_contain("90000000000000000 is not a position")
         val lines = program.split("\n")
         expect(read_program(lines.slice(0, 40).join("\n") + "\n").unwrap_err()).to_contain("truncated")
         val short = lines.slice(0, 20) + lines.slice(21, lines.len())

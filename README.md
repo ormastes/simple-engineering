@@ -57,7 +57,7 @@ simple run src/main.spl replay test/fixtures/fixture_plate.cmds test/fixtures/re
 simple test test/01_unit/cam/cam_spec.spl    # one spec file at a time
 ```
 
-Several scripts run as one session. A line starting with `refuse` must fail. Output goes to `build/`. On Windows remove the link with `rmdir src\lib`, never with a recursive delete, which would empty the SDK.
+Several scripts run as one session. A line starting with `refuse` must fail. The examples write to `build/`; a script may name any path, so run only scripts you trust. On Windows remove the link with `rmdir src\lib`, never with a recursive delete, which would empty the SDK.
 
 Interpreted, several specs need more than 16 GB with the released compiler. It builds them natively after a small conversion that keeps every assertion:
 

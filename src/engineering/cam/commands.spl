@@ -165,4 +165,4 @@ pub fn run_cam(s: Session, args: Args) -> Result<text, text>:
     if verb == "simulate": return Ok(report_text((check_job(s.doc, "job")?).report))
     if verb == "write-simulation": return write_simulation(s, name, word(args, 2))
     val report = replay_program(s.doc, read_program(read_text(name)?)?)?
-    Ok("{name} matches the present job; {report_text(report)}")
+    Ok("{name} belongs to the present job and passes the check; {report_text(report)}")
