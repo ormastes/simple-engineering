@@ -1,7 +1,7 @@
 use std.spec
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_exists}
-use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use engineering.core.units.{LengthUnit}
 use engineering.core.session.{Session}
 use engineering.app.replay.{run_command}
@@ -98,6 +98,14 @@ describe "manufacturing release":
         said(s, "text layer=0 at=0,0 height=5 value=LATE")
         expect(said(s, "release-status")).to_contain("release: blocked, the review is for another manifest")
         said(s, "undo")
+
+    it "does not replace a file that no release wrote":
+        dir_remove_all("build/test-release-3")
+        assert_true(dir_create_all("build/test-release-3"))
+        file_write("build/test-release-3/drawing.dxf", "someone else")
+        expect(said(s, "release build/test-release-3")).to_equal("REFUSED will not replace build/test-release-3/drawing.dxf: no release wrote it")
+        expect(file_read_text("build/test-release-3/drawing.dxf")).to_equal("someone else")
+        expect(file_exists("build/test-release-3/manifest.sdn")).to_equal(false)
 
     it "does not replace another release":
         said(s, "text layer=0 at=0,0 height=5 value=NEXT")

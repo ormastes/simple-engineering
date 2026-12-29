@@ -29,6 +29,7 @@ describe "headless replay":
         expect(word(args, 1)).to_equal("two words")
         expect(option_or(args, "value", "")).to_equal("a = b")
         expect(parse_args("text \"open", LengthUnit.Millimetre).is_err()).to_equal(true)
+        expect(parse_args("tool a\rM3", LengthUnit.Millimetre).unwrap_err()).to_equal("a command cannot hold control characters")
 
     it "reports a missing or malformed option instead of accepting the command":
         for line in ["polyline closed=yes", "polyline points=0,0;x,1", "layout A paper=1,1 scale=1:1 center=0,0", "param P 1/x", "fixture f low=1,2 high=3,4,5", "fixture f low=1,2,q high=3,4,5", "line from=0,0"]:

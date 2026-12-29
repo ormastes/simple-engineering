@@ -33,7 +33,8 @@ fn read_number(raw: text) -> i64?:
             if decimals >= 0: decimals = decimals + 1
         else: return None
         first = false
-    if digits == 0 or digits > 17 or decimals > 6: return None
+    # 12 whole digits and 6 decimals fit an i64.
+    if digits == 0 or decimals > 6 or digits - (if decimals < 0: 0 else: decimals) > 12: return None
     var missing = 6 - (if decimals < 0: 0 else: decimals)
     while missing > 0:
         whole = whole * 10
