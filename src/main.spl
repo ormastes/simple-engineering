@@ -1,10 +1,12 @@
 # Simple Engineering Workbench: the one command-line entry.
 #
 #   simple run src/main.spl replay <script>...
+#   simple run src/main.spl workflow <input> <output folder> <change command>
 #   simple run src/main.spl capabilities
 
 use std.nogc_sync_mut.sffi.cli_args.{get_cli_args}
 use engineering.app.replay.{replay_files}
+use engineering.app.workflow.{run_workflow}
 use engineering.app.capabilities.{capability_report}
 
 fn main() -> i64:
@@ -14,8 +16,16 @@ fn main() -> i64:
         print result.output
         if result.ok: return 0
         return 1
+    if args.len() >= 4 and args[0] == "workflow":
+        match run_workflow(args[1], args[2], args.slice(3, args.len()).join(" ")):
+            case Ok(report):
+                print report
+                return 0
+            case Err(why):
+                print "error: {why}"
+                return 1
     if args.len() == 1 and args[0] == "capabilities":
         print capability_report()
         return 0
-    print "usage: replay <script>... | capabilities"
+    print "usage: replay <script>... | workflow <input> <output folder> <change command> | capabilities"
     2

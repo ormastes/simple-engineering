@@ -1,0 +1,194 @@
+999
+Original fixture, written by hand: a 6 by 4 inch gusset plate at 1:2 on A4
+  0
+SECTION
+  2
+HEADER
+  9
+$ACADVER
+  1
+AC1015
+  9
+$INSUNITS
+ 70
+     1
+  0
+ENDSEC
+  0
+SECTION
+  2
+TABLES
+  0
+TABLE
+  2
+LAYER
+ 70
+     2
+  0
+LAYER
+  2
+PLATE
+ 70
+     0
+ 62
+     5
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+SIZES
+ 70
+     0
+ 62
+     3
+  6
+CONTINUOUS
+  0
+ENDTAB
+  0
+ENDSEC
+  0
+SECTION
+  2
+ENTITIES
+  0
+LINE
+  8
+PLATE
+ 10
+0.0
+ 20
+0.0
+ 11
+6.0
+ 21
+0.0
+  0
+LINE
+  8
+PLATE
+ 10
+6.0
+ 20
+0.0
+ 11
+6.0
+ 21
+4.0
+  0
+LINE
+  8
+PLATE
+ 10
+6.0
+ 20
+4.0
+ 11
+0.0
+ 21
+4.0
+  0
+LINE
+  8
+PLATE
+ 10
+0.0
+ 20
+4.0
+ 11
+0.0
+ 21
+0.0
+  0
+CIRCLE
+  8
+PLATE
+ 10
+1.0
+ 20
+2.0
+ 40
+0.25
+  0
+DIMENSION
+  8
+SIZES
+ 10
+0.0
+ 20
+-1.0
+ 70
+     0
+ 13
+0.0
+ 23
+0.0
+ 14
+6.0
+ 24
+0.0
+  0
+DIMENSION
+  8
+SIZES
+ 10
+-1.0
+ 20
+0.0
+ 70
+     0
+ 13
+0.0
+ 23
+0.0
+ 14
+0.0
+ 24
+4.0
+ 50
+90.0
+  0
+VIEWPORT
+ 67
+     1
+  8
+0
+ 10
+148.5
+ 20
+105.0
+ 40
+254.0
+ 41
+127.0
+ 69
+     2
+ 12
+4.0
+ 22
+2.0
+ 45
+10.0
+  0
+ENDSEC
+  0
+SECTION
+  2
+OBJECTS
+  0
+LAYOUT
+100
+AcDbPlotSettings
+ 44
+297.0
+ 45
+210.0
+100
+AcDbLayout
+  1
+A4
+  0
+ENDSEC
+  0
+EOF
