@@ -140,7 +140,18 @@ A new process for each command, on an Apple M5 Max with macOS, 2026-12-30, from 
 
 In the linked view, one step of a drag recomputes sketch and body in about 1 ms, and drawing 1440x860 points takes about 90 ms (mean of ten, on the same machine under load). That is inside the 120 ms for an edit, but not within one frame of a 60 Hz screen. CI prints the times of `check` on its shared Linux x86-64 machine for comparison.
 
-Labels and comments in other scripts take the same time. The table is older than the present word scanner. With it, `check` at 1,000 steps takes 80 ms instead of 94 ms (medians, both measured side by side on 2026-12-30 with other work running). The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on a named Linux x86-64 machine. The nearest there is: the package of 2026-12-30 in a container on a shared build machine (AMD EPYC 7763) takes 15.8 ms for `check` at 100 steps and 155.8 ms at 1,000 steps (medians of 40 runs, 95th percentile 16.1 ms and 159.4 ms). Such a machine is not a fixed reference.
+Labels and comments in other scripts take the same time. The table is older than the present word scanner. With it, `check` at 1,000 steps takes 80 ms instead of 94 ms (medians, both measured side by side on 2026-12-30 with other work running). The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on a named Linux x86-64 machine. Each build measures its package on a shared build machine with `scripts/measure_package.shs`. This is 2026-12-30, Intel Xeon Platinum 8370C, 4 processors, Linux 7.0, 40 runs each. "First" is one run after the file cache was dropped.
+
+| Command | First | Median | 95th percentile | Memory |
+|---|---|---|---|---|
+| `check`, 100 steps | 24 ms | 14 ms | 14 ms | 5 MiB |
+| `check`, 1,000 steps | 150 ms | 137 ms | 144 ms | 22 MiB |
+| `build` of the plate with a new width, STEP and scene | 19 ms | 8 ms | 8 ms | 5 MiB |
+| The same with a fillet and two bevels, in the geometry program | 206 ms | 98 ms | 99 ms | 39 MiB |
+| `check --geometry` of the plate | 138 ms | 42 ms | 43 ms | 36 MiB |
+| The geometry program alone, `version` | 75 ms | 17 ms | 18 ms | 25 MiB |
+
+Such a machine is not a fixed reference. Most of the time of `check` goes to the bookkeeping of the Simple runtime for arrays and allocations, not to one function of this program.
 
 ## Limits
 

@@ -17,7 +17,8 @@ measure() { # measure <label> <command>...
   label=$1; shift
   sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
   cold=$(once "$@")
-  i=0; while [ "$i" -lt "$runs" ]; do once "$@"; i=$((i + 1)); done | sort -n > "$dir/runs"
+  : > "$dir/all"; i=0; while [ "$i" -lt "$runs" ]; do once "$@" >> "$dir/all"; i=$((i + 1)); done
+  sort -n "$dir/all" > "$dir/runs"
   awk -v l="$label" -v c="${cold%% *}" '{ t[NR] = $1 / 10; if ($2 > m) m = $2 }
     END { printf "| %s | %.1f ms | %.1f ms | %.1f ms | %.1f MiB | %d |\n", l, c / 10, t[int((NR + 1) / 2)], t[int(NR * 0.95 + 0.999)], m / 1024, NR }' "$dir/runs"
 }
