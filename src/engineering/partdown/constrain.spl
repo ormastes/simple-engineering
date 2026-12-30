@@ -37,7 +37,7 @@ struct Link:
     delta: i64
 
 fn kind_of(op: text) -> ConstraintKind:
-    if op == "horizontal": ConstraintKind.Horizontal elif op == "vertical": ConstraintKind.Vertical else: ConstraintKind.Distance
+    if op == "horizontal": ConstraintKind.Horizontal elif op == "vertical": ConstraintKind.Vertical elif op == "coincident": ConstraintKind.Coincident else: ConstraintKind.Distance
 
 pub fn hold(names: [text], ring: [Point2], rules: [Rule]) -> Result<Held, Broken>:
     if names.len() > HELD_CORNERS or rules.len() > HELD_RULES: return Err(Broken(rule: rules[0].id, why: "constraints work on up to {HELD_CORNERS} corners and {HELD_RULES} rules"))
@@ -74,6 +74,9 @@ pub fn hold(names: [text], ring: [Point2], rules: [Rule]) -> Result<Held, Broken
         val dy = ys[b] - ys[a]
         if r.op == "horizontal": up.push(Link(a: a, b: b, delta: 0))
         elif r.op == "vertical": across.push(Link(a: a, b: b, delta: 0))
+        elif r.op == "coincident":
+            across.push(Link(a: a, b: b, delta: 0))
+            up.push(Link(a: a, b: b, delta: 0))
         elif dx.abs() < STRAIGHT_MM: up.push(Link(a: a, b: b, delta: if dy < 0.0: 0 - r.value_nm else: r.value_nm))
         elif dy.abs() < STRAIGHT_MM: across.push(Link(a: a, b: b, delta: if dx < 0.0: 0 - r.value_nm else: r.value_nm))
     val x = settled(xs, across)
@@ -83,7 +86,7 @@ pub fn hold(names: [text], ring: [Point2], rules: [Rule]) -> Result<Held, Broken
         val b = all.index_of(r.b) ?? 0
         val dx = (x[b] - x[a]) as f64
         val dy = (y[b] - y[a]) as f64
-        val off: f64 = if r.op == "horizontal": dy elif r.op == "vertical": dx else: sqrt_f64(dx * dx + dy * dy) - (r.value_nm as f64)
+        val off: f64 = if r.op == "horizontal": dy elif r.op == "vertical": dx elif r.op == "coincident": dx.abs() + dy.abs() else: sqrt_f64(dx * dx + dy * dy) - (r.value_nm as f64)
         if off.abs() > (if r.op == "distance": SLANTED_NM else: 0.0): return Err(Broken(rule: r.id, why: "it holds only to {off.abs()} nm"))
     var out: [Point2] = []
     for i in 0..names.len(): out.push(point_nm(x[i], y[i]))

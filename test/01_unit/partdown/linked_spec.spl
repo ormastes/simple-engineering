@@ -3,14 +3,16 @@
 use std.spec
 use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_delete}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{env_get_or, env_set, process_run_bounded}
 use engineering.core.units.{LengthUnit, unit_nm, format_decimal, parse_length}
 use engineering.partdown.linked.{LinkedView, linked_step}
+use engineering.partdown.geometry.{STOPPED}
 use engineering.partdown.commands.{run_partdown}
 use engineering.core.geom.{point_nm}
 use engineering.partdown.model.{Override, bind_part, solid_volume, solid_box}
 use engineering.partdown.assembly.{read_design}
 use engineering.partdown.graph.{graph_digest, find_step}
-use engineering.partdown.insert.{insert_constraint, remove_constraint}
+use engineering.partdown.insert.{insert_constraint, remove_constraint, bend_edge}
 use engineering.partdown.write.{write_sdn, conversion_losses}
 use engineering.partdown.constrain.{Rule, hold}
 
@@ -30,6 +32,31 @@ fn told(v: LinkedView, word: text) -> text:
     if got.is_err(): "refused: {got.unwrap_err()}" else: got.unwrap()
 
 fn listed(lines: [i64]) -> text: lines.map(\n: "{n}").join(",")
+
+describe "a geometry program that takes long":
+    it "is stopped on request, and the last picture and the text stay":
+        dir_create_all(OUT)
+        val before = env_get_or("PARTDOWN_GEOMETRY", "")
+        env_set("PARTDOWN_GEOMETRY", "{OUT}/absent")
+        val slow = "{OUT}/slow.sh"
+        file_write(slow, "#!/bin/sh\nexec sleep 60\n")
+        expect(process_run_bounded("/bin/chmod", ["755", slow], 5000, 1000).2).to_equal(0)
+        file_write("{OUT}/slow.partdown.sdn", file_read_text("test/fixtures/partdown/rounded.partdown.sdn"))
+        val v = LinkedView.open("{OUT}/slow.partdown.sdn", 1440, 860).unwrap()
+        val source = v.session.source
+        val digest = v.picture.digest
+        v.watch_with(\: false)
+        env_set("PARTDOWN_GEOMETRY", slow)
+        expect(told(v, "set:{v.value_ids()[0]}=60")).to_equal("refused: " + STOPPED)
+        expect(v.session.source).to_equal(source)
+        expect(v.picture.digest).to_equal(digest)
+        # R tries again.
+        expect(v.refresh("again").is_err()).to_equal(true)
+        expect(v.problem).to_equal(STOPPED)
+        env_set("PARTDOWN_GEOMETRY", "{OUT}/absent")
+        v.key(82, false, false)
+        expect(v.problem).to_equal("")
+        env_set("PARTDOWN_GEOMETRY", before)
 
 describe "source, sketch and part of one text":
     it "leads from a face to its edge and its lines":
@@ -461,6 +488,49 @@ describe "constraints on an outline":
         val bad = bind_part(read_design(two).unwrap(), [], false).diagnostics
         expect(bad[0].id).to_equal("PD-CONSTRAINT")
         expect(bad[0].line > 20).to_equal(true)
+
+    it "stand beside an edge that is bent and straightened":
+        val v = nothing("bent.partdown.sdn")
+        told(v, "draw:corners")
+        for p in [[0, 0], [30, 0], [30, 20], [0, 20]]: told(v, "click:" + spot(v, p[0], p[1]))
+        told(v, "finish")
+        expect(told(v, "bend:5")).to_contain("select an edge between two corners to bend it")
+        v.select("body1.side1")
+        # Half a circle of radius 10 on the right.
+        expect(told(v, "bend:10")).to_equal("body1.side1 is an arc")
+        expect(v.session.source).to_contain("corner: \{at: [30, 0], through: [40, 10]\}")
+        expect(solid_box(v.picture.stands[0].model.solids[0]).high_x).to_equal(40000000)
+        # The arc itself can be clicked, its chord cannot.
+        expect(told(v, "click:" + spot(v, 40, 10))).to_start_with("body1.side1")
+        expect(told(v, "click:" + spot(v, 30, 10)).contains("side1")).to_equal(false)
+        v.select("outline1.p0")
+        expect(told(v, "coincident")).to_equal("origin and p0: coincident; 6 degrees of freedom")
+        v.select("body1.side1")
+        # E asks for the depth; a minus goes in.
+        v.key(69, false, false)
+        v.enter("-4")
+        v.key(13, false, false)
+        expect(v.session.source).to_contain("corner: \{at: [30, 0], through: [26, 10]\}")
+        expect(solid_box(v.picture.stands[0].model.solids[0]).high_x).to_equal(30000000)
+        v.key(69, false, false)
+        v.key(13, false, false)
+        expect(v.status).to_equal("body1.side1 is straight")
+        expect(v.session.source.contains("through")).to_equal(false)
+        # One that would cross the other side is refused and changes nothing.
+        expect(told(v, "bend:-31").contains("is an arc")).to_equal(false)
+        expect(v.session.source.contains("through")).to_equal(false)
+
+    it "replaces the bend of a corner however it is written":
+        for held in ["at: [30, 0], through: [40, 10]", "at: [30, 0],   through: [40, 10] ", "through: [40, 10], at: [30, 0]", " through: [40, 10] ,  at: [30, 0]"]:
+            val source = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Bent\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: p0\n            corner: \{at: [0, 0]\}\n          - id: p1\n            corner: \{" + held + "\}\n          - id: p2\n            corner: \{at: [30, 20]\}\n          - id: p3\n            corner: \{at: [0, 20]\}\n    - id: plate\n      extrude: \{profile: \"outline\", height: 6\}\n"
+            val d = read_design(source).unwrap()
+            val deeper = bend_edge(source, d, "outline", "p1", Some(point_nm(35000000, 10000000)), LengthUnit.Millimetre).unwrap()
+            expect(deeper.split("through:").len()).to_equal(2)
+            expect(deeper).to_contain("through: [35, 10]")
+            expect(bind_part(read_design(deeper).unwrap(), [], false).diagnostics.len()).to_equal(0)
+            val straight = bend_edge(source, d, "outline", "p1", None, LengthUnit.Millimetre).unwrap()
+            expect(straight.contains("through")).to_equal(false)
+            expect(bind_part(read_design(straight).unwrap(), [], false).diagnostics.len()).to_equal(0)
 
     it "work when constraints precede shapes in SDN":
         val source = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Before\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"xy\"\n        constraints:\n\n          # held corners\n          - id: c1\n            horizontal: \{a: \"origin\", b: \"p0\"\}\n          - id: c2\n            vertical: \{a: \"origin\", b: \"p0\"\}\n        shapes:\n          - id: p0\n            corner: \{at: [1, 2]\}\n          - id: p1\n            corner: \{at: [30, 2]\}\n          - id: p2\n            corner: \{at: [30, 20]\}\n          - id: p3\n            corner: \{at: [1, 20]\}\n    - id: plate\n      extrude: \{profile: \"outline\", height: 6\}\n"

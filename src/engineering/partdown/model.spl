@@ -1,7 +1,7 @@
 # Binds a part design to values: parameters, sketches, one solid and frames.
 #
-# A step sees only the steps before it. The solid is one prism, a rectangle or
-# a disc along the sketch normal, with round holes through its whole height.
+# A step sees only the steps before it. The solid is one prism, a disc or an
+# outline of lines and arcs along the sketch normal, with round holes through its whole height.
 # Its volume, box and faces are computed in closed form from exact sizes.
 
 use std.common.math.special.{sqrt_f64}
@@ -14,8 +14,9 @@ use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.part.{Plate, Hole, Box3, PI, plate_error}
 use engineering.partdown.quantity.{Quantity, Grid, as_length, as_declared, compare, quantity_text}
 use engineering.partdown.expression.{Expr, Scope, empty_scope, NATIVE_UNITS, read_expression, evaluate, expression_names, is_constant}
-use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors, is_constraint, is_finish}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, arg_word, arg_exprs, find_arg, failure, notice, has_errors, is_constraint, is_finish}
 use engineering.partdown.constrain.{Rule, hold}
+use engineering.partdown.arc.{Outline, has_arcs, arc_at, arc_through, arc_distance, arcs_area, flat_ring, outline_box}
 
 # One `--set name=value` for a single run.
 struct Override:
@@ -35,10 +36,6 @@ struct ParamValue:
 struct Basis:
     name: text
     offset: i64
-
-struct Outline:
-    id: text
-    edge: HatchLoop
 
 struct SketchModel:
     id: text
@@ -313,7 +310,7 @@ fn bind_shape(b: Binder, step: Step, shape: ShapeStep) -> Outline?:
             return None
         val x0 = c.x.nm - w / 2
         val y0 = c.y.nm - h / 2
-        return Some(Outline(id: shape.id, edge: HatchLoop.Ring([point_nm(x0, y0), point_nm(x0 + w, y0), point_nm(x0 + w, y0 + h), point_nm(x0, y0 + h)])))
+        return Some(Outline(id: shape.id, edge: HatchLoop.Ring([point_nm(x0, y0), point_nm(x0 + w, y0), point_nm(x0 + w, y0 + h), point_nm(x0, y0 + h)]), through: []))
     val by_radius = arg_exprs(shape.args, "r").len() == 1
     val given = b.size(shape.args, if by_radius: "r" else: "d", step)
     if center.is_none() or given.is_none(): return None
@@ -321,7 +318,7 @@ fn bind_shape(b: Binder, step: Step, shape: ShapeStep) -> Outline?:
     if not by_radius and nm % 2 != 0:
         b.report("PD-PRECISION", "the radius of {shape.id} is finer than 1 nm", step)
         return None
-    Some(Outline(id: shape.id, edge: HatchLoop.Disc(center.unwrap(), ExactLength(nm: if by_radius: nm else: nm / 2))))
+    Some(Outline(id: shape.id, edge: HatchLoop.Disc(center.unwrap(), ExactLength(nm: if by_radius: nm else: nm / 2)), through: []))
 
 # A loop and no lambda: see `all_edges_face` in mech/views.spl.
 fn all_in_corners(points: [Point2], box: [i64]) -> bool:
@@ -336,9 +333,13 @@ fn rule_line(step: Step, id: text) -> i64:
     step.line
 
 val CORNER_LIMIT = 1000
+# The search for crossings takes the square of the points.
+val ARC_LIMIT = 40
+val FULL_CIRCLE = 256
 
-fn ring_error(ring: [Point2]) -> text:
-    if ring.len() > CORNER_LIMIT: return "an outline has at most {CORNER_LIMIT} corners"
+fn ring_error(o: Outline, corners: [Point2]) -> text:
+    if corners.len() > CORNER_LIMIT: return "an outline has at most {CORNER_LIMIT} corners"
+    val ring = flat_ring(o, corners, FULL_CIRCLE)
     if val why = outline_error(ring): return why
     if doubled_area(ring) < 0.0: "the corners run clockwise; list them counterclockwise" else: ""
 
@@ -358,6 +359,8 @@ fn bind_sketch(b: Binder, step: Step) -> SketchModel?:
     # All corners of a sketch are one outline, named after the first.
     var ring: [Point2] = []
     var corners: [text] = []
+    var through: [Point2] = []
+    var bent: [bool] = []
     var rules: [Rule] = []
     for shape in step.shapes:
         if names.contains(shape.id):
@@ -369,6 +372,13 @@ fn bind_sketch(b: Binder, step: Step) -> SketchModel?:
             if at.is_none(): return None
             corners.push(shape.id)
             ring.push(at.unwrap())
+            val is_arc = find_arg(shape.args, "through").is_some()
+            bent.push(is_arc)
+            if is_arc:
+                val past = b.point(shape.args, "through", step)
+                if past.is_none(): return None
+                through.push(past.unwrap())
+            else: through.push(at.unwrap())
             continue
         if is_constraint(shape.op):
             var nm = 0
@@ -392,11 +402,23 @@ fn bind_sketch(b: Binder, step: Step) -> SketchModel?:
                 freedom = held.freedom
                 for r in held.redundant: b.diagnostics.push(notice("PD-REDUNDANT", "{r} already follows from the constraints before it", rule_line(step, r), step.id))
     if ring.len() > 0:
-        val why = ring_error(ring)
+        for k in 0..ring.len():
+            # The solver may have moved a corner.
+            if not bent[k]:
+                through[k] = ring[k]
+            elif arc_through(ring[k], through[k], ring[(k + 1) % ring.len()]).is_none():
+                b.diagnostics.push(failure("PD-GEOMETRY", "the arc from {corners[k]} needs a point beside the straight line to the next corner", rule_line(step, corners[k]), 1, step.id))
+                return None
+        if not bent.contains(true): through = []
+        if bent.filter(\x: x).len() > ARC_LIMIT:
+            b.report("PD-GEOMETRY", "an outline has at most {ARC_LIMIT} arcs", step)
+            return None
+        val made = Outline(id: corners[0], edge: HatchLoop.Ring(ring), through: through)
+        val why = ring_error(made, ring)
         if why != "":
             b.report("PD-GEOMETRY", why, step)
             return None
-        outlines.push(Outline(id: corners[0], edge: HatchLoop.Ring(ring)))
+        outlines.push(made)
     if outlines.len() == 0:
         b.report("PD-SHAPE", "the sketch has no shape", step)
         return None
@@ -492,8 +514,8 @@ fn bind_chamfer(b: Binder, step: Step, solids: [Solid]) -> Solid?:
             None
         case HatchLoop.Ring(points):
             # ponytail: other outlines need the angle of each corner.
-            val box = outline_box(body.outline.edge)
-            if points.len() != 4 or not all_in_corners(points, box):
+            val box = outline_box(body.outline)
+            if points.len() != 4 or has_arcs(body.outline) or not all_in_corners(points, box):
                 b.report("PD-UNSUPPORTED", "only the corners of a rectangle along the sketch axes can be cut, once", step)
                 return None
             if size.is_none(): return None
@@ -508,7 +530,7 @@ fn bind_chamfer(b: Binder, step: Step, solids: [Solid]) -> Solid?:
                 val q = points[(k + 1) % 4]
                 ring = ring + [toward(p, q, cut), toward(q, p, cut)]
                 sides = sides + [body.sides[k], "{step.id}.side{k}"]
-            val out = Solid(feature: body.feature, sketch: body.sketch, outline: Outline(id: body.outline.id, edge: HatchLoop.Ring(ring)), sides: sides, basis: body.basis, height: body.height, holes: body.holes)
+            val out = Solid(feature: body.feature, sketch: body.sketch, outline: Outline(id: body.outline.id, edge: HatchLoop.Ring(ring), through: []), sides: sides, basis: body.basis, height: body.height, holes: body.holes)
             if val why = hole_error(out):
                 b.report("PD-GEOMETRY", why, step)
                 return None
@@ -542,7 +564,12 @@ fn bind_hole(b: Binder, step: Step, solids: [Solid]) -> Hole?:
 # The plate rules of the workbench decide for polygons; a disc has its own.
 fn hole_error(s: Solid) -> text?:
     match s.outline.edge:
-        case HatchLoop.Ring(_): plate_error(solid_plate(s, "").unwrap())
+        case HatchLoop.Ring(points):
+            for k in 0..points.len():
+                if val a = arc_at(s.outline, points, k):
+                    for h in s.holes:
+                        if arc_distance(a, length_mm(h.center.x), length_mm(h.center.y)) <= length_mm(h.diameter) / 2.0: return Some("hole {h.name} cuts the outline")
+            plate_error(plate_of(s, "", flat_ring(s.outline, points, FULL_CIRCLE)))
         case HatchLoop.Disc(center, radius):
             for i in 0..s.holes.len():
                 val h = s.holes[i]
@@ -557,10 +584,13 @@ fn separation(a: Point2, b: Point2) -> f64:
     val dy = length_mm(a.y) - length_mm(b.y)
     sqrt_f64(dx * dx + dy * dy)
 
+fn plate_of(s: Solid, material: text, ring: [Point2]) -> Plate:
+    Plate(name: s.feature, body: BodyId(feature: FeatureId(n: 1), index: 0), material: material, density: 0, outline: ring, thickness: s.height, holes: s.holes, pockets: [])
+
 # The same body as a workbench plate, for its drawings and sections.
 pub fn solid_plate(s: Solid, material: text) -> Result<Plate, text>:
     match s.outline.edge:
-        case HatchLoop.Ring(points): Ok(Plate(name: s.feature, body: BodyId(feature: FeatureId(n: 1), index: 0), material: material, density: 0, outline: points, thickness: s.height, holes: s.holes, pockets: []))
+        case HatchLoop.Ring(points): if has_arcs(s.outline): Err("this view needs a body with straight sides") else: Ok(plate_of(s, material, points))
         case HatchLoop.Disc(_, _): Err("this view needs a body with straight sides")
 
 pub fn bind_part(design: Design, overrides: [Override], nearest: bool) -> PartModel:
@@ -607,30 +637,18 @@ pub fn finished_solid(m: PartModel) -> Result<Solid, text>:
 pub fn solid_volume(s: Solid) -> f64:
     var area = 0.0
     match s.outline.edge:
-        case HatchLoop.Ring(points): area = doubled_area(points) / 2.0
+        case HatchLoop.Ring(points): area = doubled_area(points) / 2.0 + arcs_area(s.outline, points)
         case HatchLoop.Disc(_, radius): area = PI * length_mm(radius) * length_mm(radius)
     for h in s.holes:
         val d = length_mm(h.diameter)
         area = area - PI * d * d / 4.0
     area * length_mm(s.height)
 
-pub fn outline_box(edge: HatchLoop) -> [i64]:
-    match edge:
-        case HatchLoop.Disc(c, r): [c.x.nm - r.nm, c.y.nm - r.nm, c.x.nm + r.nm, c.y.nm + r.nm]
-        case HatchLoop.Ring(points):
-            var out = [points[0].x.nm, points[0].y.nm, points[0].x.nm, points[0].y.nm]
-            for p in points:
-                if p.x.nm < out[0]: out[0] = p.x.nm
-                if p.y.nm < out[1]: out[1] = p.y.nm
-                if p.x.nm > out[2]: out[2] = p.x.nm
-                if p.y.nm > out[3]: out[3] = p.y.nm
-            out
-
 fn lower_nm(a: i64, b: i64) -> i64: if a < b: a else: b
 fn upper_nm(a: i64, b: i64) -> i64: if a > b: a else: b
 
 pub fn solid_box(s: Solid) -> Box3:
-    val flat = outline_box(s.outline.edge)
+    val flat = outline_box(s.outline)
     val a = to_world(s.basis, flat[0], flat[1], 0)
     val b = to_world(s.basis, flat[2], flat[3], s.height.nm)
     Box3(low_x: lower_nm(a[0], b[0]), low_y: lower_nm(a[1], b[1]), low_z: lower_nm(a[2], b[2]), high_x: upper_nm(a[0], b[0]), high_y: upper_nm(a[1], b[1]), high_z: upper_nm(a[2], b[2]))
@@ -641,6 +659,7 @@ pub fn geometry_digest(s: Solid) -> text:
     match s.outline.edge:
         case HatchLoop.Ring(points):
             for p in points: out = out + ";{p.x.nm},{p.y.nm}"
+            for p in s.outline.through: out = out + ";through {p.x.nm},{p.y.nm}"
         case HatchLoop.Disc(c, r): out = out + ";{c.x.nm},{c.y.nm},{r.nm}"
     for h in s.holes: out = out + ";{h.center.x.nm},{h.center.y.nm},{h.diameter.nm}"
     part(sha256_text(out), 0, 16)

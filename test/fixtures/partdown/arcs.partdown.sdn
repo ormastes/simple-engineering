@@ -1,0 +1,24 @@
+format: "partdown"
+version: 1
+units: {length: "mm", angle: "deg"}
+part:
+  name: "Slotted link"
+  steps:
+    - id: half
+      param: {type: "length", value: 10, in: [5, 15]}
+    - id: outline
+      sketch:
+        on: "xy"
+        shapes:
+          - id: p0
+            corner: {at: [-20, "-half"]}
+          - id: p1
+            corner: {at: [20, "-half"], through: ["20 + half", 0]}
+          - id: p2
+            corner: {at: [20, "half"]}
+          - id: p3
+            corner: {at: [-20, "half"], through: [-14, 0]}
+    - id: link
+      extrude: {profile: "outline", height: 5}
+    - id: bore
+      hole: {face: "link.top", at: [18, 0], d: 8}

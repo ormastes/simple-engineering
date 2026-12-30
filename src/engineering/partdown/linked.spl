@@ -10,10 +10,11 @@
 
 use std.common.math.special.{sqrt_f64, sin_f64, cos_f64}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.sffi.file_hash.{file_hash_sha256}
 use std.gpu.scene_view.view3d.{Part3, ViewState, Camera3, vec3, bounds_of, named_orbit, orbit_camera, shown_parts, pick_part, part_matches, drag_view, zoom_view, apply_view_action, view_key_action}
 use engineering.core.slices.{part}
 use engineering.core.storage.{replace_unchanged}
-use engineering.core.units.{LengthUnit, MICRODEG, unit_nm, unit_name, format_decimal}
+use engineering.core.units.{LengthUnit, MICRODEG, unit_nm, unit_name, format_decimal, parse_length}
 use engineering.core.geom.{Point2, point_nm, round_nm}
 use engineering.drafting.entities.{Shape}
 use engineering.drafting.hatch.{HatchLoop}
@@ -21,11 +22,12 @@ use engineering.mech.views.{VISIBLE}
 use engineering.partdown.quantity.{Quantity, quantity_text}
 use engineering.partdown.graph.{Design, Step, ShapeStep, Diagnostic, is_error, arg_exprs, arg_word, is_constraint, is_finish, find_step}
 use engineering.partdown.expression.{is_plain_number, expression_text}
-use engineering.partdown.insert.{Drawn, insert_shape, insert_constraint, remove_constraint, constraint_between}
+use engineering.partdown.insert.{Drawn, insert_shape, insert_constraint, remove_constraint, constraint_between, bend_edge}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, geometry_digest}
-use engineering.partdown.assembly.{Pose, JointState, read_design, bind_assembly, identity_pose, move_point, folder_of, file_of}
+use engineering.partdown.assembly.{Pose, JointState, read_design, bind_assembly, bytes_inside, identity_pose, move_point, folder_of, file_of}
 use engineering.partdown.mesh.{Mesh, solid_mesh}
-use engineering.partdown.geometry.{geometry_program, finish_text, run_geometry}
+use engineering.partdown.geometry.{STOPPED, IMPORT_LIMIT, geometry_program, finish_text, run_watched}
+use engineering.partdown.arc.{arc_at, arc_points, arc_pieces}
 use engineering.partdown.measure.{Surface, solid_surface, between, alone}
 use engineering.partdown.export_mesh.{scene_point}
 use engineering.partdown.drawing.{View, Drawing, make_drawing, pick_sketch, plain_shapes}
@@ -54,6 +56,8 @@ struct Edge:
     b: Point2
     radius: i64
     corner: text
+    # Points close to the arc between a and b; empty when it is straight.
+    bend: [Point2]
 
 # One body where it stands. `id` is "" for the body of a part file.
 struct Stand:
@@ -84,6 +88,9 @@ struct Picture:
     shaped: [Shaped]
     # What of the design the picture does not show, or "".
     note: text
+    # Asked while the geometry program works: whether to go on. Every picture
+    # hands it to the next one; None waits to the end.
+    going: (fn() -> bool)?
 
 struct Row:
     line: i64
@@ -131,19 +138,22 @@ fn sketch_edges(design: Design, m: PartModel) -> [Edge]:
         match o.edge:
             case HatchLoop.Ring(points):
                 for k in 0..points.len():
-                    out.push(Edge(name: if made: "{m.solids[0].feature}.side{k}" else: "{own}.{k}", line: if free: corners[k].line else: line, a: points[k], b: points[(k + 1) % points.len()], radius: 0, corner: if free: "{sketch.id}.{corners[k].id}" else: ""))
+                    var bend: [Point2] = []
+                    if val a = arc_at(o, points, k):
+                        for p in arc_points(a, arc_pieces(a, 64)): bend.push(point_nm(round_nm(p[0] * 1000000.0), round_nm(p[1] * 1000000.0)))
+                    out.push(Edge(name: if made: "{m.solids[0].feature}.side{k}" else: "{own}.{k}", line: if free: corners[k].line else: line, a: points[k], b: points[(k + 1) % points.len()], radius: 0, corner: if free: "{sketch.id}.{corners[k].id}" else: "", bend: bend))
             case HatchLoop.Disc(c, r):
-                out.push(Edge(name: if made: "{m.solids[0].feature}.side" else: own, line: line, a: c, b: c, radius: r.nm, corner: ""))
+                out.push(Edge(name: if made: "{m.solids[0].feature}.side" else: own, line: line, a: c, b: c, radius: r.nm, corner: "", bend: []))
     if made:
         # The edges that a chamfer made; the sketch has the others.
         val body = m.solids[0]
         match body.outline.edge:
             case HatchLoop.Ring(points):
                 for k in 0..points.len():
-                    if step_of(body.sides[k]) != body.feature: out.push(Edge(name: body.sides[k], line: line_of(design, step_of(body.sides[k])), a: points[k], b: points[(k + 1) % points.len()], radius: 0, corner: ""))
+                    if step_of(body.sides[k]) != body.feature: out.push(Edge(name: body.sides[k], line: line_of(design, step_of(body.sides[k])), a: points[k], b: points[(k + 1) % points.len()], radius: 0, corner: "", bend: []))
             case HatchLoop.Disc(_, _): pass_do_nothing
         for h in m.solids[0].holes:
-            out.push(Edge(name: "{h.name}.wall", line: line_of(design, h.name), a: h.center, b: h.center, radius: h.diameter.nm / 2, corner: ""))
+            out.push(Edge(name: "{h.name}.wall", line: line_of(design, h.name), a: h.center, b: h.center, radius: h.diameter.nm / 2, corner: "", bend: []))
     out
 
 fn line_of(design: Design, id: text) -> i64:
@@ -155,6 +165,7 @@ fn line_of(design: Design, id: text) -> i64:
 # radius of a round one.
 fn edge_measure(e: Edge) -> i64?:
     if e.radius > 0: return Some(e.radius)
+    if e.bend.len() > 0: return None
     if e.a.x.nm == e.b.x.nm: return Some(e.a.x.nm)
     if e.a.y.nm == e.b.y.nm: return Some(e.a.y.nm)
     None
@@ -198,23 +209,24 @@ fn make_picture(path: text, source: text, revision: text, sets: [Override], befo
     for i in 0..stands.len(): digest = digest + "{stands[i].id}:{shapes[i]}:{pose_key(stands[i].pose)};"
     var parts: [Part3] = []
     if val old = before:
-        # An imported file may have changed.
-        if old.digest == digest and not digest.contains("import\t"):
+        if old.digest == digest:
             parts = old.parts
     var note = ""
     for s in stands:
         if s.model.finish.len() > 0 and not able and note == "":
             note = "; {if s.id == "": "" else: "{s.id}/"}{s.model.finish[0].id} is not shown: the geometry program is not installed"
     var known: [Shaped] = []
+    var going: (fn() -> bool)? = None
     if val old = before:
         known = old.shaped
+        going = old.going
     if parts.len() == 0:
-        val made = shaped_bodies(design, stands, shapes, known, able)?
+        val made = shaped_bodies(design, stands, shapes, known, able, going)?
         known = made
         for i in 0..stands.len():
             for k in made:
                 if k.key == shapes[i]: parts = parts + placed_mesh(k.mesh, stands[i].id, stands[i].pose, i)
-    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, shaped: known, note: note))
+    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, shaped: known, note: note, going: going))
 
 fn shape_key(s: Solid) -> text:
     val holes = s.holes.map(\h: h.name).join(",")
@@ -225,11 +237,15 @@ fn pose_key(p: Pose) -> text: (p.x + p.y + p.z + p.at).map(\v: "{v}").join(",")
 # What the mesh of a body depends on, where it stands left out.
 fn body_key(s: Stand) -> text:
     val body = if s.model.solids.len() > 0: shape_key(s.model.solids[0]) else: ""
-    if s.model.finish.len() == 0: body else: "{body}|{s.folder}|{finish_text(s.model)}"
+    if s.model.finish.len() == 0: return body
+    var taken = ""
+    for f in s.model.finish:
+        # The file may change while its name stays.
+        if f.op == "import" and bytes_inside(s.folder, f.file, IMPORT_LIMIT).is_ok(): taken = "|" + (file_hash_sha256("{s.folder}/{f.file}") ?? "")
+    "{body}|{s.folder}|{finish_text(s.model)}{taken}"
 
-# One mesh for each distinct shape. A shape that `known` has is not made
-# again, unless it comes from an imported file, which may have changed.
-fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped], able: bool) -> Result<[Shaped], text>:
+# One mesh for each distinct shape. A shape that `known` has is not made again.
+fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped], able: bool, going: (fn() -> bool)?) -> Result<[Shaped], text>:
     var out: [Shaped] = []
     for i in 0..stands.len():
         var have = false
@@ -240,13 +256,15 @@ fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped
         val m = stands[i].model
         val finishes = able and m.finish.len() > 0
         for k in known:
-            if k.key == shapes[i] and k.finished == finishes and not shapes[i].contains("import\t") and not have:
+            if k.key == shapes[i] and k.finished == finishes and not have:
                 out.push(k)
                 have = true
         if have: continue
         if finishes:
-            match run_geometry(m, stands[i].folder, 0.05):
-                case Err(e): return Err(if stands[i].id == "": "line {line_of(design, e.step)}: {e.why}" elif e.step == "": "line {line_of(design, stands[i].id)}: {e.why}" else: "line {line_of(design, stands[i].id)}: {e.step}: {e.why}")
+            match run_watched(m, stands[i].folder, 0.05, going):
+                case Err(e):
+                    if e.why == STOPPED: return Err(STOPPED)
+                    return Err(if stands[i].id == "": "line {line_of(design, e.step)}: {e.why}" elif e.step == "": "line {line_of(design, stands[i].id)}: {e.why}" else: "line {line_of(design, stands[i].id)}: {e.step}: {e.why}")
                 case Ok(f): out.push(Shaped(key: shapes[i], finished: true, mesh: f.mesh.unwrap()))
         elif m.solids.len() > 0: out.push(Shaped(key: shapes[i], finished: false, mesh: solid_mesh(m.solids[0], 0.05)?))
     Ok(out)
@@ -275,8 +293,9 @@ class LinkedView:
     base: text
     # The selection before this one: two corners in a row can be constrained.
     earlier: text
-    # Enter gives a distance and not a value of the selection.
-    asking: bool
+    # What Enter gives instead of a value of the selection: "distance" or
+    # "bend", or "".
+    asking: text
     # Why the text cannot be shown, "" when it can.
     problem: text
     status: text
@@ -299,7 +318,10 @@ class LinkedView:
         val made = make_picture(path, session.source, session.revision(), [], None)
         if made.is_err(): return Err("{path}: {made.unwrap_err()}")
         val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
-        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: false, problem: "", status: "click a face, an edge, a line or a value" + made.unwrap().note, typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
+        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: "", problem: "", status: "click a face, an edge, a line or a value" + made.unwrap().note, typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
+
+    # `ask` is called while the geometry program works, see Picture.going.
+    me watch_with(ask: fn() -> bool): self.picture.going = Some(ask)
 
     fn unsaved() -> bool: self.session.source != self.disk
     fn seen() -> Picture: self.trial ?? self.picture
@@ -352,7 +374,8 @@ class LinkedView:
 
     # The files of the parts of an assembly can change on their own.
     me parts_changed() -> Result<text, text>:
-        if self.assembly_free(): return Ok("")
+        # What was stopped starts again with the next change, or with R.
+        if self.assembly_free() or self.problem == STOPPED: return Ok("")
         match make_picture(self.path, self.session.source, self.session.revision(), [], Some(self.picture)):
             case Err(why):
                 self.problem = why
@@ -384,7 +407,7 @@ class LinkedView:
 
     me select(name: text):
         self.earlier = self.selected
-        self.asking = false
+        self.asking = ""
         self.selected = name
         self.typing = false
         self.status = if name == "": "nothing there" else: "{name}, line {self.lines().map(\n: "{n}").join(" and ")}"
@@ -512,6 +535,27 @@ class LinkedView:
         val made = make_picture(self.path, next, "", [], Some(self.picture))?
         self.session.commit(self.session.revision(), Ok(next))?
         self.refresh("{on[0]} and {on[1]}: " + (if old != "": "no longer {op}" else: "{op} {value}".trim()) + "; {freedom_text(made)}")
+
+    # Makes the selected edge an arc that stands out by `value` in its middle,
+    # or goes in with a minus; nothing or 0 makes it straight.
+    me bend(value: text) -> Result<text, text>:
+        val on = self.ends()
+        if on.len() != 2: return Err("select an edge between two corners to bend it")
+        val unit = self.picture.model.unit
+        val given = parse_length(if value == "": "0" else: value, unit)?
+        val depth = given.nm
+        val e = self.picture.edges.filter(\r: r.name == self.selected)[0]
+        var past: Point2? = None
+        if depth != 0:
+            # The outline runs counterclockwise: outside is on the right.
+            val dx = (e.b.x.nm - e.a.x.nm) as f64
+            val dy = (e.b.y.nm - e.a.y.nm) as f64
+            val out = (depth as f64) / sqrt_f64(dx * dx + dy * dy)
+            past = Some(point_nm(round_nm(((e.a.x.nm + e.b.x.nm) as f64) / 2.0 + dy * out), round_nm(((e.a.y.nm + e.b.y.nm) as f64) / 2.0 - dx * out)))
+        val next = bend_edge(self.session.source, self.picture.design, self.sketch_name(), on[0], past, unit)?
+        make_picture(self.path, next, "", [], Some(self.picture))?
+        self.session.commit(self.session.revision(), Ok(next))?
+        self.refresh(if depth == 0: "{self.selected} is straight" else: "{self.selected} is an arc")
 
     # ---- drawing ----
 
@@ -844,7 +888,7 @@ class LinkedView:
     # of the body, the size of a chamfer, the angle of a joint, the place of a corner. "key=value" names another value of the same step.
     fn typed_target() -> (text, text):
         val step = step_of(self.selected)
-        if self.asking: return ("distance", self.typed.trim())
+        if self.asking != "": return (self.asking, self.typed.trim())
         val at = self.typed.index_of("=") ?? -1
         if at > 0: return ("{step}.{part(self.typed, 0, at).trim()}", part(self.typed, at + 1, self.typed.len()).trim())
         for e in self.picture.edges:
@@ -869,15 +913,16 @@ class LinkedView:
         if self.typing:
             if code == 27:
                 self.typing = false
-                self.asking = false
+                self.asking = ""
             elif code == 8:
                 self.typed = part(self.typed, 0, if self.typed.len() > 0: self.typed.len() - 1 else: 0)
             elif code == 13:
                 self.typing = false
                 val t = self.typed_target()
-                if self.asking: self.told(self.constrain("distance", t.1))
+                if self.asking == "distance": self.told(self.constrain("distance", t.1))
+                elif self.asking == "bend": self.told(self.bend(t.1))
                 else: self.told(self.change(t.0, t.1))
-                self.asking = false
+                self.asking = ""
             return true
         if command:
             if code == 90 and shift: self.told(self.redo())
@@ -905,17 +950,24 @@ class LinkedView:
                 self.typing = true
                 self.typed = ""
             return true
-        if code == 82: self.told(self.reload())
+        if code == 82: self.told(if self.problem == STOPPED: self.refresh("read again") else: self.reload())
         elif code == 77: self.told(self.measure())
         elif code == 76: self.told(self.constrain("horizontal", ""))
         elif code == 85: self.told(self.constrain("vertical", ""))
+        elif code == 78: self.told(self.constrain("coincident", ""))
         elif code == 68:
             match self.pair():
                 case Err(why): self.status = why
                 case Ok(_):
-                    self.asking = true
+                    self.asking = "distance"
                     self.typing = true
                     self.typed = ""
+        elif code == 69:
+            if self.ends().len() == 2:
+                self.asking = "bend"
+                self.typing = true
+                self.typed = ""
+            else: self.status = "select an edge between two corners to bend it"
         elif code == 66: self.told(self.draw_with("box"))
         elif code == 79: self.told(self.draw_with("circle"))
         elif code == 80: self.told(self.draw_with("corners"))
@@ -997,7 +1049,9 @@ class LinkedView:
         for e in now.edges:
             val on = self.selected != "" and part_matches(e.name, self.selected)
             val color = if on: MARK else: INK
-            if e.radius == 0: put_line(c, f, e.a, e.b, color, if on: 3 else: 2)
+            if e.radius == 0:
+                val along = [e.a] + e.bend + [e.b]
+                for i in 1..along.len(): put_line(c, f, along[i - 1], along[i], color, if on: 3 else: 2)
             else: put_circle(c, f, e, color, if on: 3 else: 2)
         for e in now.edges:
             if e.corner != "": c.fill(Area(x: across(f, e.a) - 3, y: down(f, e.a) - 3, w: 7, h: 7), if e.corner == self.selected: MARK else: INK)
@@ -1019,7 +1073,7 @@ class LinkedView:
                 val p = place_of(now, "{self.sketch_name()}.{end}")
                 x = x + across(f, p)
                 y = y + down(f, p)
-            val sign = if rule.op == "horizontal": "H" elif rule.op == "vertical": "V" else: expression_text(arg_exprs(rule.args, "value")[0])
+            val sign = if rule.op == "horizontal": "H" elif rule.op == "vertical": "V" elif rule.op == "coincident": "O" else: expression_text(arg_exprs(rule.args, "value")[0])
             # Signs of one edge stand on each other, above it and on the inner
             # side: the sizes of the outline are below and on the right.
             val spot = "{x / 2},{y / 2}"
@@ -1042,7 +1096,7 @@ class LinkedView:
             for i in 0..4: put_line(c, f, ring[i], ring[(i + 1) % 4], MARK, 1)
         elif self.tool == "circle":
             val r = round_nm(sqrt_f64(square((b.x.nm - a.x.nm) as f64) + square((b.y.nm - a.y.nm) as f64)))
-            if r > 0: put_circle(c, f, Edge(name: "", line: 0, a: a, b: a, radius: r, corner: ""), MARK, 1)
+            if r > 0: put_circle(c, f, Edge(name: "", line: 0, a: a, b: a, radius: r, corner: "", bend: []), MARK, 1)
         else:
             for i in 0..(all.len() - 1): put_line(c, f, all[i], all[i + 1], MARK, 1)
 
@@ -1095,6 +1149,14 @@ fn edge_distance(e: Edge, f: Fit, x: f64, y: f64) -> f64:
     if e.radius > 0:
         val off = sqrt_f64(square(x - ax) + square(y - ay)) - (e.radius as f64) * f.scale
         return if off < 0.0: 0.0 - off else: off
+    if e.bend.len() > 0:
+        val along = [e.a] + e.bend + [e.b]
+        var least = 1000000000.0
+        for i in 1..along.len():
+            val d = edge_distance(Edge(name: "", line: 0, a: along[i - 1], b: along[i], radius: 0, corner: "", bend: []), f, x, y)
+            if d < least:
+                least = d
+        return least
     val dx = ((e.b.x.nm - e.a.x.nm) as f64) * f.scale
     val dy = 0.0 - ((e.b.y.nm - e.a.y.nm) as f64) * f.scale
     val long = dx * dx + dy * dy
@@ -1159,5 +1221,7 @@ pub fn linked_step(v: LinkedView, word: text) -> Result<text, text>:
         case "finish": v.finish()
         case "horizontal": v.constrain("horizontal", "")
         case "vertical": v.constrain("vertical", "")
+        case "coincident": v.constrain("coincident", "")
         case "distance": v.constrain("distance", rest)
+        case "bend": v.bend(rest)
         case _: v.look(word)

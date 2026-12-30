@@ -1,0 +1,124 @@
+# Outlines whose edges may be arcs. An arc is given by three points: the
+# corner it starts from, a point it runs through and the next corner. All
+# three are whole nanometres; centre and radius follow from them.
+
+use std.common.math.special.{sqrt_f64, sin_f64, cos_f64, atan2_f64}
+use engineering.core.units.{length_mm}
+use engineering.core.geom.{Point2, point_nm, round_nm}
+use engineering.drafting.hatch.{HatchLoop}
+use engineering.mech.part.{PI}
+
+# `through` goes with the points of a ring: where it is the point itself, the
+# edge to the next one is straight. It is empty when every edge is.
+struct Outline:
+    id: text
+    edge: HatchLoop
+    through: [Point2]
+
+# Millimetres and radians; a positive sweep is counterclockwise.
+struct ArcShape:
+    x: f64
+    y: f64
+    radius: f64
+    start: f64
+    sweep: f64
+
+pub fn has_arcs(o: Outline) -> bool: o.through.len() > 0
+
+fn turned(from_angle: f64, to_angle: f64) -> f64:
+    val d = to_angle - from_angle
+    if d >= 2.0 * PI: return d - 2.0 * PI
+    if d < 0.0: d + 2.0 * PI else: d
+
+# None when the three points lie on one line.
+pub fn arc_through(a: Point2, t: Point2, b: Point2) -> ArcShape?:
+    # Measured from `a`, so that nothing is lost far from the origin.
+    val tx = length_mm(t.x) - length_mm(a.x)
+    val ty = length_mm(t.y) - length_mm(a.y)
+    val bx = length_mm(b.x) - length_mm(a.x)
+    val by = length_mm(b.y) - length_mm(a.y)
+    val twice = 2.0 * (tx * by - ty * bx)
+    val tt = tx * tx + ty * ty
+    val bb = bx * bx + by * by
+    # Flatter than one part in a million is a straight line.
+    if twice * twice <= tt * bb * 0.000000000004: return None
+    val x = (by * tt - ty * bb) / twice
+    val y = (tx * bb - bx * tt) / twice
+    val start = atan2_f64(0.0 - y, 0.0 - x)
+    val whole = turned(start, atan2_f64(by - y, bx - x))
+    Some(ArcShape(x: length_mm(a.x) + x, y: length_mm(a.y) + y, radius: sqrt_f64(x * x + y * y), start: start, sweep: if twice > 0.0: whole else: whole - 2.0 * PI))
+
+# The arc from corner k, or None for a straight edge.
+pub fn arc_at(o: Outline, points: [Point2], k: i64) -> ArcShape?:
+    if o.through.len() == 0: return None
+    val a = points[k]
+    val t = o.through[k]
+    if a.x.nm == t.x.nm and a.y.nm == t.y.nm: return None
+    arc_through(a, t, points[(k + 1) % points.len()])
+
+fn arc_point(a: ArcShape, part_of: f64) -> [f64]:
+    val turn = a.start + a.sweep * part_of
+    [a.x + a.radius * cos_f64(turn), a.y + a.radius * sin_f64(turn)]
+
+# The points between the ends in `pieces` equal steps.
+pub fn arc_points(a: ArcShape, pieces: i64) -> [[f64]]:
+    var out: [[f64]] = []
+    for i in 1..pieces: out.push(arc_point(a, (i as f64) / (pieces as f64)))
+    out
+
+fn share_of(a: ArcShape) -> f64: (if a.sweep < 0.0: 0.0 - a.sweep else: a.sweep) / (2.0 * PI)
+
+# Pieces for one arc when a full circle takes `full`.
+pub fn arc_pieces(a: ArcShape, full: i64) -> i64: ((full as f64) * share_of(a)) as i64 + 2
+
+# A polygon close to the outline, for questions about inside and crossing.
+pub fn flat_ring(o: Outline, points: [Point2], full: i64) -> [Point2]:
+    if o.through.len() == 0: return points
+    var out: [Point2] = []
+    for k in 0..points.len():
+        out.push(points[k])
+        if val a = arc_at(o, points, k):
+            for p in arc_points(a, arc_pieces(a, full)): out.push(point_nm(round_nm(p[0] * 1000000.0), round_nm(p[1] * 1000000.0)))
+    out
+
+# What the arcs add to the area of the straight outline; less where they
+# bend inwards.
+pub fn arcs_area(o: Outline, points: [Point2]) -> f64:
+    var sum = 0.0
+    for k in 0..points.len():
+        if val a = arc_at(o, points, k): sum = sum + a.radius * a.radius * (a.sweep - sin_f64(a.sweep)) / 2.0
+    sum
+
+fn reaches(a: ArcShape, angle: f64) -> bool:
+    if a.sweep > 0.0: turned(a.start, angle) <= a.sweep else: turned(angle, a.start) <= 0.0 - a.sweep
+
+# Low x, low y, high x, high y in nanometres.
+pub fn outline_box(o: Outline) -> [i64]:
+    match o.edge:
+        case HatchLoop.Disc(c, r): [c.x.nm - r.nm, c.y.nm - r.nm, c.x.nm + r.nm, c.y.nm + r.nm]
+        case HatchLoop.Ring(points):
+            var out = [points[0].x.nm, points[0].y.nm, points[0].x.nm, points[0].y.nm]
+            for p in points: out = widened(out, p.x.nm, p.y.nm)
+            for k in 0..points.len():
+                if val a = arc_at(o, points, k):
+                    if reaches(a, 0.0): out = widened(out, round_nm((a.x + a.radius) * 1000000.0), out[1])
+                    if reaches(a, PI): out = widened(out, round_nm((a.x - a.radius) * 1000000.0), out[1])
+                    if reaches(a, PI / 2.0): out = widened(out, out[0], round_nm((a.y + a.radius) * 1000000.0))
+                    if reaches(a, 0.0 - PI / 2.0): out = widened(out, out[0], round_nm((a.y - a.radius) * 1000000.0))
+            out
+
+fn widened(box: [i64], x: i64, y: i64) -> [i64]:
+    [if x < box[0]: x else: box[0], if y < box[1]: y else: box[1], if x > box[2]: x else: box[2], if y > box[3]: y else: box[3]]
+
+# From a point to the nearest of the arc.
+pub fn arc_distance(a: ArcShape, x: f64, y: f64) -> f64:
+    val dx = x - a.x
+    val dy = y - a.y
+    if reaches(a, atan2_f64(dy, dx)):
+        val off = sqrt_f64(dx * dx + dy * dy) - a.radius
+        return if off < 0.0: 0.0 - off else: off
+    val p = arc_point(a, 0.0)
+    val q = arc_point(a, 1.0)
+    val to_p = sqrt_f64((x - p[0]) * (x - p[0]) + (y - p[1]) * (y - p[1]))
+    val to_q = sqrt_f64((x - q[0]) * (x - q[0]) + (y - q[1]) * (y - q[1]))
+    if to_p < to_q: to_p else: to_q

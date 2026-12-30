@@ -5,11 +5,12 @@
 # feature history, parameters, constraints, joints, materials and colours.
 
 use std.common.math.special.{sqrt_f64}
-use engineering.core.units.{ExactLength, format_decimal}
+use engineering.core.units.{ExactLength, format_decimal, length_mm}
 use engineering.core.geom.{Point2, round_nm}
 use engineering.core.slices.{part}
 use engineering.drafting.hatch.{HatchLoop}
-use engineering.partdown.model.{Solid, Basis, to_world, world_direction}
+use engineering.partdown.model.{Solid, Basis, to_world, world_mm, world_direction}
+use engineering.partdown.arc.{ArcShape, arc_at}
 use engineering.partdown.assembly.{Pose, Component, Occurrence}
 
 val STEP_SCHEMA = "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"
@@ -98,6 +99,19 @@ class StepOut:
         val place = self.axes(b, center.x.nm, center.y.nm, w, 1.0)
         val circle = self.add("CIRCLE('',#{place},{step_mm(radius.nm)})")
         self.add("EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.)")
+
+    # The centre of an arc is no whole nanometre.
+    me arc_axes(b: Basis, a: ArcShape, w: i64) -> i64:
+        val p = world_mm(b, a.x, a.y, length_mm(ExactLength(nm: w)))
+        val origin = self.point_text(position_text(p[0]), position_text(p[1]), position_text(p[2]))
+        val z = self.direction(world_direction(b, 0.0, 0.0, 1.0))
+        val x = self.direction(world_direction(b, 1.0, 0.0, 0.0))
+        self.add("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})")
+
+    me bent(b: Basis, from_vertex: i64, to_vertex: i64, a: ArcShape, w: i64) -> i64:
+        val place = self.arc_axes(b, a, w)
+        val circle = self.add("CIRCLE('',#{place},{position_text(a.radius)})")
+        self.add("EDGE_CURVE('',#{from_vertex},#{to_vertex},#{circle},{flag(a.sweep > 0.0)})")
 
     me bound(l: Loop3, outer: bool) -> i64:
         var parts: [text] = []
@@ -193,12 +207,23 @@ fn write_solid(out: StepOut, s: Solid) -> i64:
             for i in 0..n:
                 val p = points[i]
                 val q = points[(i + 1) % n]
-                lower.push(out.straight(b, low_vertices[i], low_vertices[(i + 1) % n], [p.x.nm, p.y.nm, 0], [q.x.nm, q.y.nm, 0]))
-                upper.push(out.straight(b, high_vertices[i], high_vertices[(i + 1) % n], [p.x.nm, p.y.nm, h], [q.x.nm, q.y.nm, h]))
+                if val a = arc_at(s.outline, points, i):
+                    lower.push(out.bent(b, low_vertices[i], low_vertices[(i + 1) % n], a, 0))
+                    upper.push(out.bent(b, high_vertices[i], high_vertices[(i + 1) % n], a, h))
+                else:
+                    lower.push(out.straight(b, low_vertices[i], low_vertices[(i + 1) % n], [p.x.nm, p.y.nm, 0], [q.x.nm, q.y.nm, 0]))
+                    upper.push(out.straight(b, high_vertices[i], high_vertices[(i + 1) % n], [p.x.nm, p.y.nm, h], [q.x.nm, q.y.nm, h]))
                 posts.push(out.straight(b, low_vertices[i], high_vertices[i], [p.x.nm, p.y.nm, 0], [p.x.nm, p.y.nm, h]))
             for i in 0..n:
                 val p = points[i]
                 val q = points[(i + 1) % n]
+                if val a = arc_at(s.outline, points, i):
+                    val place = out.arc_axes(b, a, 0)
+                    val surface = out.add("CYLINDRICAL_SURFACE('',#{place},{position_text(a.radius)})")
+                    val edge = out.bound(Loop3(edges: [lower[i], posts[(i + 1) % n], upper[i], posts[i]], forward: [true, true, false, false]), true)
+                    # Where the outline bends inwards the material is outside the cylinder.
+                    faces.push(out.face(s.sides[i], [edge], surface, a.sweep > 0.0))
+                    continue
                 val origin = out.at(b, p.x.nm, p.y.nm, 0)
                 # Outward from a counterclockwise edge.
                 val way = unit_of([p.x.nm, p.y.nm, 0], [q.x.nm, q.y.nm, 0])

@@ -1,0 +1,140 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/arc.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.core.geom.{point_nm, six_places}
+use engineering.core.units.{ExactLength}
+use engineering.partdown.graph.{is_error}
+use engineering.partdown.arc.{arc_through, arc_distance}
+use engineering.partdown.assembly.{read_design}
+use engineering.partdown.model.{PartModel, Solid, bind_part, finished_solid, solid_volume, solid_box}
+use engineering.partdown.mesh.{Mesh, solid_mesh, mesh_volume}
+use engineering.partdown.step_file.{part_step}
+use engineering.partdown.drawing.{View, make_drawing, needs_projection, drawing_svg, drawing_dxf}
+use engineering.partdown.write.{write_sdn}
+use engineering.mech.section.{SectionPlane}
+
+val ARCS = "test/fixtures/partdown/arcs.partdown.sdn"
+
+fn arcs_with(old: text, new_text: text) -> text: file_read_text(ARCS).replace(old, new_text)
+fn model_of(source: text) -> PartModel: bind_part(read_design(source).unwrap(), [], false)
+fn solid_of(source: text) -> Solid: finished_solid(model_of(source)).unwrap()
+
+fn first_problem(source: text) -> text:
+    val read = read_design(source)
+    if read.is_err(): return read.unwrap_err().id
+    for d in bind_part(read.unwrap(), [], false).diagnostics:
+        if is_error(d): return "{d.id}@{d.line} {d.message}"
+    "none"
+
+fn near(a: f64, b: f64, slack: f64) -> bool: a - b < slack and b - a < slack
+fn count_of(source: text, piece: text) -> i64: source.split(piece).len() - 1
+
+# An edge of a closed body is walked once in each direction.
+fn unpaired(m: Mesh) -> i64:
+    var edges: Dict<text, i64> = {}
+    for f in m.faces:
+        for i in 0..f.corners.len():
+            val a = f.corners[i]
+            val b = f.corners[if i % 3 == 2: i - 2 else: i + 1]
+            val key = if a < b: "{a}-{b}" else: "{b}-{a}"
+            val old = if edges.contains_key(key): edges[key] else: 0
+            edges[key] = old + (if a < b: 1 else: -1)
+    var open = 0
+    for key in edges.keys():
+        if edges[key] != 0: open = open + 1
+    open
+
+describe "an arc through three points":
+    it "has the circle of the points and the turn that passes the middle one":
+        val half = arc_through(point_nm(20000000, -10000000), point_nm(30000000, 0), point_nm(20000000, 10000000)).unwrap()
+        expect("{six_places(half.x)} {six_places(half.y)} {six_places(half.radius)} {six_places(half.sweep)}").to_equal("20 0 10 3.141593")
+        # the same ends the other way round, and the long way round
+        expect(arc_through(point_nm(20000000, 10000000), point_nm(30000000, 0), point_nm(20000000, -10000000)).unwrap().sweep < 0.0).to_equal(true)
+        val long = arc_through(point_nm(0, -6000000), point_nm(18000000, 0), point_nm(0, 6000000)).unwrap()
+        expect(long.sweep > 3.2).to_equal(true)
+        expect(six_places(long.radius)).to_equal("10")
+
+    it "is none for points on one line":
+        expect(arc_through(point_nm(0, 0), point_nm(5000000, 5000000), point_nm(10000000, 10000000)).is_none()).to_equal(true)
+        expect(arc_through(point_nm(0, 0), point_nm(5000000, 0), point_nm(0, 0)).is_none()).to_equal(true)
+
+    it "is as far away as its nearest point":
+        val half = arc_through(point_nm(0, -10000000), point_nm(10000000, 0), point_nm(0, 10000000)).unwrap()
+        expect(near(arc_distance(half, 7.0, 0.0), 3.0, 0.000001)).to_equal(true)
+        expect(near(arc_distance(half, -3.0, 14.0), 5.0, 0.000001)).to_equal(true)
+
+describe "a body with arcs":
+    # 40 x 20 with a half disc of radius 10 added, a segment of a circle of
+    # radius 34/3 and depth 6 taken away and a bore of 8, 5 high.
+    val exact = 4106.598592984937
+
+    it "has the volume and the box of its true shape":
+        val s = solid_of(file_read_text(ARCS))
+        expect(near(solid_volume(s), exact, 0.000001)).to_equal(true)
+        val box = solid_box(s)
+        expect("{box.low_x} {box.high_x} {box.low_y} {box.high_y}").to_equal("-20000000 30000000 -10000000 10000000")
+
+    it "gives a closed mesh that nears the true volume and keeps its faces":
+        val s = solid_of(file_read_text(ARCS))
+        var last = 1000.0
+        for tolerance in [0.2, 0.05, 0.005]:
+            val m = solid_mesh(s, tolerance).unwrap()
+            expect(unpaired(m)).to_equal(0)
+            expect(m.deviation <= tolerance).to_equal(true)
+            val off = mesh_volume(m) - exact
+            val size = if off < 0.0: 0.0 - off else: off
+            expect(size < last).to_equal(true)
+            last = size
+            expect(m.faces.map(\f: f.name).join(" ")).to_equal("link.top link.bottom link.side0 link.side1 link.side2 link.side3 bore.wall")
+        expect(last < 0.5).to_equal(true)
+
+    it "has round faces in STEP, turned in where the outline bends in":
+        val step = part_step("Link", solid_of(file_read_text(ARCS)))
+        expect(count_of(step, "CYLINDRICAL_SURFACE(")).to_equal(3)
+        # two sides, top and bottom
+        expect(count_of(step, "=PLANE(")).to_equal(4)
+        # two arcs and one bore, below and above
+        expect(count_of(step, "=CIRCLE(")).to_equal(6)
+
+    it "is drawn with arcs, and leaves the other views to the geometry program":
+        val m = model_of(file_read_text(ARCS))
+        val d = make_drawing(m, View.Sketch("")).unwrap()
+        expect(count_of(drawing_dxf(m, d).unwrap(), "\nARC\n")).to_equal(2)
+        expect(needs_projection(m, View.Sketch(""))).to_equal(false)
+        expect(needs_projection(m, View.Section(SectionPlane.AtX(ExactLength(nm: 0))))).to_equal(true)
+        expect(needs_projection(m, View.ThreeViews)).to_equal(true)
+
+    it "is written with the point the arc runs through":
+        val once = write_sdn(read_design(file_read_text(ARCS)).unwrap())
+        expect(once).to_contain("through: [\"20 + half\", 0]")
+        expect(solid_volume(solid_of(once)) == solid_volume(solid_of(file_read_text(ARCS)))).to_equal(true)
+
+    it "follows its parameters":
+        val s = solid_of(arcs_with("value: 10, in", "value: 8, in"))
+        expect(solid_box(s).high_x).to_equal(28000000)
+
+describe "an arc that cannot be":
+    it "is refused when its three points lie on one line":
+        expect(first_problem(arcs_with("[\"20 + half\", 0]", "[20, 0]"))).to_start_with("PD-GEOMETRY@15 the arc from p1 needs a point beside")
+
+    it "is refused when it crosses the outline":
+        expect(first_problem(arcs_with("at: [-20, \"-half\"]", "at: [-20, \"-half\"], through: [0, 10.5]"))).to_contain("crosses itself")
+
+    it "is refused when a hole reaches over it":
+        expect(first_problem(arcs_with("at: [18, 0], d: 8", "at: [26, 0], d: 8"))).to_contain("bore cuts the outline")
+        # between the chord and the arc there is no material
+        expect(first_problem(arcs_with("at: [18, 0], d: 8", "at: [-17, 0], d: 2"))).to_start_with("PD-GEOMETRY")
+
+    it "takes no chamfer beside it":
+        val source = arcs_with("    - id: bore\n", "    - id: cut\n      chamfer: \{corners: \"link\", size: 1\}\n    - id: bore\n")
+        expect(first_problem(source).starts_with("PD-")).to_equal(true)
+
+describe "a corner tied to a place":
+    it "stands on the origin":
+        val source = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Tied\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: p0\n            corner: \{at: [1, 2]\}\n          - id: p1\n            corner: \{at: [30, 0]\}\n          - id: p2\n            corner: \{at: [30, 20]\}\n        constraints:\n          - id: tie\n            coincident: \{a: \"origin\", b: \"p0\"\}\n    - id: plate\n      extrude: \{profile: \"outline\", height: 6\}\n"
+        val m = model_of(source)
+        expect(m.sketches[0].freedom).to_equal(4)
+        expect(near(solid_volume(finished_solid(m).unwrap()), 1800.0, 0.000001)).to_equal(true)
+        # Two corners of one outline on each other leave no outline.
+        expect(first_problem(source.replace("a: \"origin\"", "a: \"p1\""))).to_start_with("PD-GEOMETRY")
