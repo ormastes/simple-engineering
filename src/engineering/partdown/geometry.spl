@@ -6,6 +6,7 @@
 # One job is one process with a time limit: it reads a job file in a private
 # folder, writes its results there and ends. A crash or a hang is a refusal.
 
+use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_bounded}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, secure_temp_dir_raw, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.sffi.io.{dir_remove, file_write_bytes}
@@ -174,7 +175,9 @@ fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64)
     if not file_write_bytes("{folder}/body.step", body) or not file_write_bytes("{folder}/job", (job.join("\n") + "\n").bytes()): return Err(fault("cannot write the files for the geometry program"))
     val lines = answer_of(program, ["run", "{folder}/job"])?
     val step = file_read_regular_no_follow_bounded_bytes("{folder}/out.step", RESULT_LIMIT)
-    if step.is_err(): return Err(fault("the geometry program left no STEP file"))
+    if step.is_err() or step.unwrap().len() == 0: return Err(fault("the geometry program left no STEP file"))
+    # An assembly takes the file apart as text.
+    if bytes_to_text_checked(step.unwrap()).is_err(): return Err(fault("the STEP file of the geometry program is not UTF-8"))
     var out = Finished(by: "", volume: 0.0, low: [], high: [], faces: [], step: step.unwrap(), mesh: None)
     for line in lines:
         val w = line.split("\t")
@@ -204,6 +207,8 @@ fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64)
 # A body that this program makes itself: nothing was run.
 pub fn own_body() -> Finished: Finished(by: "", volume: 0.0, low: [], high: [], faces: [], step: [], mesh: None)
 
+fn said(e: Fault) -> text: if e.step == "" or e.why.starts_with(e.step): e.why else: "{e.step}: {e.why}"
+
 # One result for each distinct part of an assembly. Parts without steps for
 # the program are only run with `every`.
 pub fn run_parts(m: AssemblyModel, root: text, tolerance: f64, every: bool) -> Result<[Finished], Fault>:
@@ -217,8 +222,8 @@ pub fn run_parts(m: AssemblyModel, root: text, tolerance: f64, every: bool) -> R
             case Ok(f): out.push(f)
             case Err(e):
                 for o in m.occurrences:
-                    if o.component == i: return Err(Fault(step: o.id, why: "{c.file}: " + (if e.step == "" or e.why.starts_with(e.step): e.why else: "{e.step}: {e.why}")))
-                return Err(fault("{c.file}: {e.why}"))
+                    if o.component == i: return Err(Fault(step: o.id, why: "{c.file}: " + said(e)))
+                return Err(fault("{c.file}: " + said(e)))
     Ok(out)
 
 fn all_nm(words: [text], start: i64, count: i64) -> [i64]?:

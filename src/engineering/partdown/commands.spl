@@ -9,7 +9,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded, file_rename, file_delete}
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
 use std.nogc_sync_mut.rt_path_prims.{file_read_bytes}
-use std.common.text_bytes.{bytes_to_text}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 use engineering.core.slices.{part}
 use engineering.core.storage.{replace_unchanged}
 use engineering.core.units.{ExactLength, unit_name, length_mm, format_decimal, parse_length, LengthUnit}
@@ -425,10 +425,10 @@ fn step_body(l: Loaded, made: [Finished]) -> Result<[u8], text>:
         case Bound.Parts(m):
             var files: [text] = []
             for f in made:
-                val held = bytes_to_text(f.step)
-                # An empty text would stand for a body that is written here.
-                if f.by != "" and held == "": return Err("a STEP file of the geometry program is not UTF-8")
-                files.push(held)
+                # An empty text stands for a body that is written here.
+                val held = bytes_to_text_checked(f.step)
+                if held.is_err() or (f.by != "" and f.step.len() == 0): return Err("a STEP file of the geometry program cannot be read")
+                files.push(held.unwrap())
             Ok(text_bytes(assembly_step(m.name, m.components, m.occurrences, files)?))
 
 fn needs_mesh(outs: [text]) -> bool:
