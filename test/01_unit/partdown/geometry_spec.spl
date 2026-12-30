@@ -112,7 +112,7 @@ describe "drawings of the geometry program":
         expect(needs_projection(plain, View.Section(SectionPlane.AtX(ExactLength(nm: 0))))).to_equal(false)
 
     it "refuses an answer it cannot read":
-        for wrong in ["line\tfront\tv\t1\t2\t3", "line\tfront\tv\t1\t2\t3\tnan", "ring\t0\t0\t1\t0\t1\t1", "piece\t1\nring\t0\t0\t1\t0", "blob\t1", ""]:
+        for wrong in ["line\tfront\tv\t1\t2\t3", "line\tback\tv\t1\t2\t3\t4", "line\tfront\tx\t1\t2\t3\t4", "line\tfront\tv\t1\t2\t3\tnan", "ring\t0\t0\t1\t0\t1\t1", "piece\t1\nring\t0\t0\t1\t0", "blob\t1", ""]:
             expect(projection_of((BOX + wrong + "\ndone").split("\n")).is_err()).to_equal(true)
 
 describe "the mesh of the geometry program":

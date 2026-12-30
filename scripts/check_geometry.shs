@@ -125,6 +125,15 @@ said() { grep -qF -- "$1" "$dir/out" || { cat "$dir/out" >&2; bad "the program d
 "$program" draw "$dir/rim.step" views > "$dir/out" || bad "the part cannot be projected"
 said "$(printf 'circle\ttop\tv\t16.000000\t-7.000000\t3.000000')"
 said "$(printf 'line\tfront\th\t13.000000\t0.000000\t13.000000\t5.000000')"
+# On XZ the hole runs along y, so a cut across y shows it as a circle.
+part upright ''
+sed -i.bak -e 's/on: "xy"/on: "xz"/' -e 's/blank.top/blank.end/' "$dir/upright.partdown.sdn"
+"$bench" partdown build "$dir/upright.partdown.sdn" --out "$dir/upright.step" > "$dir/out" || { cat "$dir/out" >&2; bad "a plate on XZ is not built"; }
+middle=$("$program" measure "$dir/upright.step" | awk -F'\t' '$1 == "box" { print ($3 + $6) / 2 }')
+"$program" draw "$dir/upright.step" y "$middle" > "$dir/out" || bad "the plate on XZ cannot be cut"
+said "$(printf 'disc\t16.000000\t-7.000000\t3.000000')"
+[ "$(grep -c '^ring' "$dir/out")" = 1 ] || { cat "$dir/out" >&2; bad "the plate on XZ has not one outline"; }
+checked=$((checked + 1))
 if "$program" draw "$dir/rim.step" x 99 > "$dir/out" 2>&1; then bad "a plane beside the part cuts it"; fi
 checked=$((checked + 3))
 drawn rim views '<circle cx="48" '

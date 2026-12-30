@@ -153,7 +153,7 @@ pub fn projection_of(lines: [text]) -> Result<Projection, Fault>:
             if v.is_none() or piece == 0 or (kind == "disc" and w.len() != 4) or (kind == "ring" and (w.len() < 7 or w.len() % 2 == 0)): return Err(bad)
             out.curves.push(Curve(kind: kind, view: "", hidden: false, piece: piece, body: body, at: v.unwrap()))
         elif kind == "line" or kind == "circle" or kind == "arc" or kind == "path":
-            if w.len() < 6: return Err(bad)
+            if w.len() < 6 or not ["front", "top", "right"].contains(w[1]) or not ["v", "h"].contains(w[2]): return Err(bad)
             val v = all_nm(w, 3, w.len() - 3)
             val count = w.len() - 3
             if v.is_none() or (kind == "line" and count != 4) or (kind == "circle" and count != 3) or (kind == "arc" and count != 5) or (kind == "path" and (count < 4 or count % 2 == 1)): return Err(bad)
@@ -218,6 +218,7 @@ pub fn run_parts(m: AssemblyModel, root: text, tolerance: f64, every: bool) -> R
             case Err(e):
                 for o in m.occurrences:
                     if o.component == i: return Err(Fault(step: o.id, why: "{c.file}: " + (if e.step == "" or e.why.starts_with(e.step): e.why else: "{e.step}: {e.why}")))
+                return Err(fault("{c.file}: {e.why}"))
     Ok(out)
 
 fn all_nm(words: [text], start: i64, count: i64) -> [i64]?:

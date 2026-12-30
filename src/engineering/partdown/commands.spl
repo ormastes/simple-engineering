@@ -424,7 +424,11 @@ fn step_body(l: Loaded, made: [Finished]) -> Result<[u8], text>:
         case Bound.OnePart(m): Ok(if made[0].by == "": text_bytes(part_step(m.name, m.solids[0])) else: made[0].step)
         case Bound.Parts(m):
             var files: [text] = []
-            for f in made: files.push(bytes_to_text(f.step))
+            for f in made:
+                val held = bytes_to_text(f.step)
+                # An empty text would stand for a body that is written here.
+                if f.by != "" and held == "": return Err("a STEP file of the geometry program is not UTF-8")
+                files.push(held)
             Ok(text_bytes(assembly_step(m.name, m.components, m.occurrences, files)?))
 
 fn needs_mesh(outs: [text]) -> bool:
@@ -449,6 +453,7 @@ fn preview_command(l: Loaded, o: Options) -> Outcome:
     val view = read_view(o)
     if view.is_err(): return refuse_outcome(view.unwrap_err())
     if refuses_input(l, path): return refuse_outcome("{path} is an input of this design")
+    if not path.to_lower().ends_with(".svg") and not path.to_lower().ends_with(".dxf"): return refuse_outcome("no drawing writer for {path}; use .svg or .dxf")
     var lines = l.diagnostics.map(\d: diagnostic_line(l.path, d))
     val incomplete = has_errors(l.diagnostics)
     val whole = match l.bound:
@@ -473,11 +478,10 @@ fn preview_command(l: Loaded, o: Options) -> Outcome:
     var body = ""
     if path.to_lower().ends_with(".svg"):
         body = drawing_svg(m, d.unwrap())
-    elif path.to_lower().ends_with(".dxf"):
+    else:
         val got = drawing_dxf(m, d.unwrap())
         if got.is_err(): return refuse_outcome(got.unwrap_err())
         body = got.unwrap()
-    else: return refuse_outcome("no drawing writer for {path}; use .svg or .dxf")
     match publish([Artifact(path: path, data: text_bytes(body))]):
         case Err(why): refuse_outcome(why)
         case Ok(_):

@@ -82,6 +82,11 @@ describe "a plate with a lever":
         expect(step.split("\n").len() - own.split("\n").len()).to_equal(file.split("=(").len() - 1 + 3)
         expect(assembly_step("x", m.components, m.occurrences, ["", "nonsense"]).is_err()).to_equal(true)
         expect(assembly_step("x", m.components, m.occurrences, ["", file.replace("#7=", "#8=")]).is_err()).to_equal(true)
+        # A reference that leads out of the file is a refusal and not a crash.
+        val at = file.index_of("=SHAPE_DEFINITION_REPRESENTATION(") ?? -1
+        expect(at > 0).to_equal(true)
+        val end = file.slice(at, file.len()).index_of(";") ?? 0
+        for wild in ["0", "9999"]: expect(assembly_step("x", m.components, m.occurrences, ["", file.slice(0, at) + "=SHAPE_DEFINITION_REPRESENTATION(#{wild},#{wild})" + file.slice(at + end, file.len())]).is_err()).to_equal(true)
         expect(assembly_step("x", m.components, m.occurrences, ["", file.replace("SHAPE_DEFINITION_REPRESENTATION", "SOMETHING")]).is_err()).to_equal(true)
 
     it "moves apart only for viewing":

@@ -292,6 +292,11 @@ fn entity_is(line: text, kind: text) -> bool:
     val cut = line.index_of("=") ?? -1
     cut > 0 and part(line, cut + 1, line.len()).trim().starts_with(kind + "(")
 
+fn all_within(numbers: [i64], above: i64, last: i64) -> bool:
+    for n in numbers:
+        if n <= above or n > last: return false
+    true
+
 # Takes over the one part of a STEP file of the geometry program. Its entities
 # are numbered from 1 without a gap, so a constant is added to every number.
 fn take_part(out: StepOut, source: text) -> Result<Shown, text>:
@@ -322,10 +327,10 @@ fn take_part(out: StepOut, source: text) -> Result<Shown, text>:
         out.lines.push(line)
     if shown < 0: return Err(bad)
     val both = refs_in(out.lines[shown - 1])
-    if both.len() != 3: return Err(bad)
+    if both.len() != 3 or not all_within(both, shift, out.lines.len()): return Err(bad)
     val shape = refs_in(out.lines[both[1] - 1])
     val held = refs_in(out.lines[both[2] - 1])
-    if shape.len() != 2 or held.len() < 3: return Err(bad)
+    if shape.len() != 2 or held.len() < 3 or not all_within(shape + held, shift, out.lines.len()): return Err(bad)
     if not entity_is(out.lines[shape[1] - 1], "PRODUCT_DEFINITION") or not entity_is(out.lines[held[1] - 1], "AXIS2_PLACEMENT_3D"): return Err(bad)
     Ok(Shown(definition: shape[1], representation: both[2], axes: held[1]))
 

@@ -311,6 +311,7 @@ static std::vector<gp_Pnt> points_of(const TopoDS_Edge& e) {
         if (!d.IsDone()) throw Refusal{"", "a curve could not be drawn"};
         for (int i = 1; i <= d.NbPoints(); i++) out.push_back(d.Value(i));
     }
+    if (out.size() < 2) throw Refusal{"", "a curve could not be drawn"};
     if (e.Orientation() == TopAbs_REVERSED) out.assign(out.rbegin(), out.rend());
     return out;
 }
@@ -400,15 +401,19 @@ static void draw_cut(const TopoDS_Shape& all, bool across_x, double at) {
         for (TopExp_Explorer f(common.Shape(), TopAbs_FACE); f.More(); f.Next()) {
             pieces++; printf("piece\t%d\n", body);
             for (TopExp_Explorer w(f.Current(), TopAbs_WIRE); w.More(); w.Next()) {
-                std::vector<gp_Pnt> loop; int edges = 0; std::string disc;
+                std::vector<gp_Pnt> loop; bool disc = false;
                 for (BRepTools_WireExplorer e(TopoDS::Wire(w.Current()), TopoDS::Face(f.Current())); e.More(); e.Next()) {
-                    edges++;
                     BRepAdaptor_Curve c(e.Current());
-                    if (c.GetType() == GeomAbs_Circle && c.LastParameter() - c.FirstParameter() > 2 * M_PI - 1e-9) { gp_Pnt m = c.Circle().Location(); disc = number(across_x ? m.Y() : m.X()) + number(m.Z()) + number(c.Circle().Radius()); }
+                    // A whole circle closes on itself, so it is the whole outline.
+                    if (c.GetType() == GeomAbs_Circle && c.LastParameter() - c.FirstParameter() > 2 * M_PI - 1e-9) {
+                        gp_Pnt m = c.Circle().Location(); disc = true;
+                        printf("disc%s%s%s\n", number(across_x ? m.Y() : m.X()).c_str(), number(m.Z()).c_str(), number(c.Circle().Radius()).c_str());
+                        break;
+                    }
                     auto points = points_of(e.Current());
                     loop.insert(loop.end(), points.begin(), points.end() - 1);
                 }
-                if (edges == 1 && !disc.empty()) { printf("disc%s\n", disc.c_str()); continue; }
+                if (disc) continue;
                 if (loop.size() < 3) throw Refusal{"", "the cut has an open outline"};
                 printf("ring"); for (auto& p : loop) printf("%s%s", number(across_x ? p.Y() : p.X()).c_str(), number(p.Z()).c_str());
                 printf("\n");

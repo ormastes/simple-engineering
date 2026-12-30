@@ -193,14 +193,14 @@ fn make_picture(path: text, source: text, revision: text, sets: [Override], befo
     if wrong != "": return Err(wrong)
     var shapes: [text] = []
     for s in stands: shapes.push(body_key(s))
-    var digest = ""
+    val able = geometry_program().is_some()
+    var digest = if able: "+" else: "-"
     for i in 0..stands.len(): digest = digest + "{stands[i].id}:{shapes[i]}:{pose_key(stands[i].pose)};"
     var parts: [Part3] = []
     if val old = before:
         # An imported file may have changed.
         if old.digest == digest and not digest.contains("import\t"):
             parts = old.parts
-    val able = geometry_program().is_some()
     var note = ""
     for s in stands:
         if s.model.finish.len() > 0 and not able and note == "":
@@ -246,7 +246,7 @@ fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped
         if have: continue
         if finishes:
             match run_geometry(m, stands[i].folder, 0.05):
-                case Err(e): return Err(if stands[i].id == "": "line {line_of(design, e.step)}: {e.why}" else: "line {line_of(design, stands[i].id)}: {e.step}: {e.why}")
+                case Err(e): return Err(if stands[i].id == "": "line {line_of(design, e.step)}: {e.why}" elif e.step == "": "line {line_of(design, stands[i].id)}: {e.why}" else: "line {line_of(design, stands[i].id)}: {e.step}: {e.why}")
                 case Ok(f): out.push(Shaped(key: shapes[i], finished: true, mesh: f.mesh.unwrap()))
         elif m.solids.len() > 0: out.push(Shaped(key: shapes[i], finished: false, mesh: solid_mesh(m.solids[0], 0.05)?))
     Ok(out)
