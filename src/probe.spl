@@ -1,32 +1,28 @@
-use engineering.core.units.{ExactLength, LengthUnit, length_mm}
-use engineering.core.geom.{Point2, point_nm}
-use engineering.mech.part.{Plate, plate_box}
-use engineering.mech.views.{plate_views}
-use engineering.partdown.model.{bind_part, solid_plate}
-use engineering.partdown.assembly.{read_design}
-use engineering.partdown.drawing.{View, make_drawing}
-use std.nogc_sync_mut.io.file_ops.{file_read_text}
+struct Len:
+    nm: i64
+
+struct Pt:
+    x: Len
+
+struct Box:
+    low: i64
+    high: i64
 
 fn main() -> i64:
-    val m = bind_part(read_design(file_read_text("test/fixtures/partdown/cut_corners.partdown.sdn")).unwrap(), [], false)
-    val plate = solid_plate(m.solids[0], m.material).unwrap()
-    val box = plate_box(plate)
-    print "box {box.low_x} {box.low_y} {box.high_x} {box.high_y}"
-    for p in plate.outline: print "p {p.x.nm} {p.y.nm}"
-    val n = plate.outline.len()
-    for i in 0..n:
-        val a = plate.outline[i]
-        val b = plate.outline[(i + 1) % n]
-        val c = plate.outline[(i + 2) % n]
-        val turn = length_mm(ExactLength(nm: b.x.nm - a.x.nm)) * length_mm(ExactLength(nm: c.y.nm - b.y.nm)) - length_mm(ExactLength(nm: b.y.nm - a.y.nm)) * length_mm(ExactLength(nm: c.x.nm - b.x.nm))
-        print "turn {i} {turn} {turn <= 0.0}"
-    val front = plate.outline.filter(\p: p.y.nm == box.low_y).map(\p: p.x.nm)
-    val right = plate.outline.filter(\p: p.x.nm == box.high_x).map(\p: p.y.nm)
-    print "front {front.len()} right {right.len()}"
-    for v in front: print "f {v}"
-    for p in plate.outline:
-        print "c {front.contains(p.x.nm)} {right.contains(p.y.nm)} {p.x.nm > box.low_x and p.x.nm < box.high_x and not front.contains(p.x.nm)} {p.y.nm > box.low_y and p.y.nm < box.high_y and not right.contains(p.y.nm)}"
-    match make_drawing(m, View.ThreeViews):
-        case Ok(_): print "views ok"
-        case Err(why): print "views: {why}"
+    val pts = [Pt(x: Len(nm: -5)), Pt(x: Len(nm: 7))]
+    val box = Box(low: -5, high: 7)
+    val low = -5
+    val high = 7
+    val plain = [-5, 7]
+    val lens = [Len(nm: -5), Len(nm: 7)]
+    print "nested field == captured field, negative: {pts.filter(\p: p.x.nm == box.low).len()} (1)"
+    print "nested field == captured field, positive: {pts.filter(\p: p.x.nm == box.high).len()} (1)"
+    print "nested field == captured local, negative: {pts.filter(\p: p.x.nm == low).len()} (1)"
+    print "nested field == literal, negative: {pts.filter(\p: p.x.nm == -5).len()} (1)"
+    print "one field == captured local, negative: {lens.filter(\p: p.nm == low).len()} (1)"
+    print "plain == captured local, negative: {plain.filter(\p: p == low).len()} (1)"
+    print "plain == captured local, positive: {plain.filter(\p: p == high).len()} (1)"
+    print "nested field != captured field, negative: {pts.filter(\p: p.x.nm != box.low).len()} (1)"
+    print "nested field < captured local 0: {pts.filter(\p: p.x.nm < low + 5).len()} (1)"
+    print "map minus captured negative: {pts.map(\p: p.x.nm - low)[0]} (0)"
     0
