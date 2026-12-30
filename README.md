@@ -2,7 +2,7 @@
 
 CAD/CAE, electronic design, factory and simulation applications for the [Simple](https://github.com/ormastes/simple) language.
 
-**Status: early.** Commands in a script create drawings, plate parts, assemblies, simulated machining and a hashed release bundle. Parts written as text also have a linked view of text, sketch and solid; there is no other graphical editor. The command line is packed for Linux x86-64 as a [pre-release](https://github.com/ormastes/simple-engineering/releases), and each build packs it for Windows x86-64 too; the window has to be built from source. No output can run a machine.
+**Status: early.** Commands in a script create drawings, plate parts, assemblies, simulated machining and a hashed release bundle. Parts written as text also have a linked view of text, sketch and solid; there is no other graphical editor. The command line is packed for Linux x86-64 and, from 0.1.0-pre.2 on, for Windows x86-64 as a [pre-release](https://github.com/ormastes/simple-engineering/releases); the window has to be built from source. No output can run a machine.
 
 **Evidence level: unit and script tests, and a few checks by hand** (listed in [docs/partdown.md](docs/partdown.md)). CI builds the program and every spec natively with a released Simple compiler on Linux x86-64 and on Windows x86-64 and runs them. CI also runs the packed program in a clean Ubuntu 24.04 container. Nothing has been checked on a real machine tool or printer.
 

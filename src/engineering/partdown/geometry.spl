@@ -45,7 +45,7 @@ val IMPORT_LIMIT = 67108864
 # A shorter job is not worth a word, and the keys pressed meanwhile are kept.
 val PATIENCE_MS = 500
 val STOPPED = "stopped before the geometry program was done"
-val NO_PROGRAM = "needs the geometry program, which is not installed; docs/partdown.md tells how to build it"
+val NO_PROGRAM = "needs the geometry program, which is not installed; docs/partdown.md tells how to get it"
 
 fn fault(why: text) -> Fault: Fault(step: "", why: why)
 
