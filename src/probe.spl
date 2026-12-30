@@ -1,28 +1,50 @@
+use engineering.core.units.{ExactLength}
+use engineering.core.geom.{Point2, point_nm}
+use engineering.mech.part.{Plate, plate_box}
+use engineering.partdown.model.{bind_part, solid_plate}
+use engineering.partdown.assembly.{read_design}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
 struct Len:
     nm: i64
-
 struct Pt:
     x: Len
-
-struct Box:
-    low: i64
-    high: i64
+    y: Len
+struct Bx:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
 
 fn main() -> i64:
-    val pts = [Pt(x: Len(nm: -5)), Pt(x: Len(nm: 7))]
-    val box = Box(low: -5, high: 7)
-    val low = -5
-    val high = 7
-    val plain = [-5, 7]
-    val lens = [Len(nm: -5), Len(nm: 7)]
-    print "nested field == captured field, negative: {pts.filter(\p: p.x.nm == box.low).len()} (1)"
-    print "nested field == captured field, positive: {pts.filter(\p: p.x.nm == box.high).len()} (1)"
-    print "nested field == captured local, negative: {pts.filter(\p: p.x.nm == low).len()} (1)"
-    print "nested field == literal, negative: {pts.filter(\p: p.x.nm == -5).len()} (1)"
-    print "one field == captured local, negative: {lens.filter(\p: p.nm == low).len()} (1)"
-    print "plain == captured local, negative: {plain.filter(\p: p == low).len()} (1)"
-    print "plain == captured local, positive: {plain.filter(\p: p == high).len()} (1)"
-    print "nested field != captured field, negative: {pts.filter(\p: p.x.nm != box.low).len()} (1)"
-    print "nested field < captured local 0: {pts.filter(\p: p.x.nm < low + 5).len()} (1)"
-    print "map minus captured negative: {pts.map(\p: p.x.nm - low)[0]} (0)"
+    val m = bind_part(read_design(file_read_text("test/fixtures/partdown/cut_corners.partdown.sdn")).unwrap(), [], false)
+    val plate = solid_plate(m.solids[0], m.material).unwrap()
+    val box = plate_box(plate)
+    val o = plate.outline
+    val ly = box.low_y
+    val lx = box.low_x
+    val hy = box.high_y
+    print "A plate y==low_y field {plate.outline.filter(\p: p.y.nm == box.low_y).len()} (2)"
+    print "B plate x==low_x field {plate.outline.filter(\p: p.x.nm == box.low_x).len()} (2)"
+    print "C plate y==high_y field {plate.outline.filter(\p: p.y.nm == box.high_y).len()} (2)"
+    print "D plate x==high_x field {plate.outline.filter(\p: p.x.nm == box.high_x).len()} (2)"
+    print "E local list y==local {o.filter(\p: p.y.nm == ly).len()} (2)"
+    print "F local list x==local {o.filter(\p: p.x.nm == lx).len()} (2)"
+    print "G local list y==high local {o.filter(\p: p.y.nm == hy).len()} (2)"
+    print "H y literal {o.filter(\p: p.y.nm == -18000000).len()} (2)"
+    val made = [point_nm(-29000000, -18000000), point_nm(5, 18000000)]
+    print "I made y==local {made.filter(\p: p.y.nm == ly).len()} (1)"
+    print "J made y==high {made.filter(\p: p.y.nm == hy).len()} (1)"
+    val own = [Pt(x: Len(nm: -29000000), y: Len(nm: -18000000)), Pt(x: Len(nm: 5), y: Len(nm: 18000000))]
+    val bx = Bx(a: -32000000, b: -18000000, c: 32000000, d: 18000000)
+    print "K own y==b {own.filter(\p: p.y.nm == bx.b).len()} (1)"
+    print "L own y==d {own.filter(\p: p.y.nm == bx.d).len()} (1)"
+    print "M own x==-29000000 {own.filter(\p: p.x.nm == -29000000).len()} (1)"
+    val first = plate.outline.filter(\p: p.y.nm == box.low_y)
+    val mapped = first.map(\p: p.x.nm)
+    print "N split filter {first.len()} map {mapped.len()} (2 2)"
+    val chain = plate.outline.filter(\p: p.y.nm == box.low_y).map(\p: p.x.nm)
+    print "O chain {chain.len()} (2)"
+    for p in o: print "P y {p.y.nm} eq {p.y.nm == box.low_y} {p.y.nm == ly}"
+    print "Q sees {o.map(\p: p.y.nm)[0]} {o.map(\p: box.low_y)[0]} {o.map(\p: p.y.nm - box.low_y)[0]} (-18000000 -18000000 0)"
     0
