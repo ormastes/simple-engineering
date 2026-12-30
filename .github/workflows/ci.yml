@@ -195,7 +195,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ormastes/simple
-          ref: refs/tags/rc-1.0.0-rc.86
+          ref: refs/tags/${{ env.TAG }}
           path: _rc
           sparse-checkout: |
             src/lib/nogc_sync_mut
@@ -211,7 +211,7 @@ jobs:
         run: |
           set -eu
           cd "$RUNNER_TEMP"
-          gh release download "$TAG" --repo ormastes/simple --pattern '*windows-x86_64.spk*'
+          gh release download "$TAG" --repo ormastes/simple --pattern '*windows-x86_64.spk' --pattern '*windows-x86_64.spk.sha256'
           sha256sum -c ./*.sha256
           mkdir sdk
           tar -xzf ./*.spk -C sdk --strip-components=1 --exclude='*/compiler_rust/vendor/*' --exclude='*/examples/*'
@@ -238,7 +238,7 @@ jobs:
           cp -R _rc/examples/09_embedded examples/
           build() {
             timeout 1800 "$SIMPLE_BINARY" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 || {
-              echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; exit 1; }
+              echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; tail -n 5 "$2.log"; exit 1; }
           }
           build src/main.spl build/workbench.exe
           sh scripts/native_specs.shs native_specs $(find test -name '*_spec.spl' | sort)
@@ -259,7 +259,7 @@ jobs:
           @echo off
           set "PATH=C:\Windows\System32;C:\Windows"
           cd /d "%~dp0try" || exit /b 1
-          for /d %%d in (simple-engineering-*) do cd "%%d"
+          for /d %%d in (simple-engineering-*) do cd "%%d" || exit /b 1
           bin\simple-engineering.exe partdown check examples\gauge.part || exit /b 1
           bin\simple-engineering.exe partdown build examples\gauge.part --set width=72 --out gauge.step --out gauge.3mf --out gauge.stl || exit /b 1
           bin\simple-engineering.exe partdown build examples\linkage\plate_and_lever.partdown.sdn --out linkage.step || exit /b 1

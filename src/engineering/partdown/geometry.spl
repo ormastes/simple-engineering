@@ -7,7 +7,6 @@
 # folder, writes its results there and ends. A crash or a hang is a refusal.
 
 use std.common.encoding.external_text.{bytes_to_text_checked}
-use std.common.text_bytes.{bytes_to_text}
 use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_bounded}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, secure_temp_dir_raw, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_piped_split_result, process_close_stdin_result, process_piped_pump_bytes_v1, process_piped_exit_status_v1, process_close_piped_result}
@@ -157,7 +156,11 @@ fn watch(pid: i64, limit_ms: i64, patience_ms: i64, going: fn() -> bool) -> Resu
         err.extend(s.stderr_chunk)
         if out.len() + err.len() > ANSWER_LIMIT: return Err("the geometry program wrote too much")
         if s.stdout_eof and s.stderr_eof:
-            if val code = process_piped_exit_status_v1(pid)?: return Ok((bytes_to_text(out), bytes_to_text(err), code))
+            if val code = process_piped_exit_status_v1(pid)?:
+                val said = bytes_to_text_checked(out)
+                val told = bytes_to_text_checked(err)
+                if said.is_err() or told.is_err(): return Err("the geometry program wrote something that is not UTF-8")
+                return Ok((said.unwrap(), told.unwrap(), code))
         val taken = (time_now_unix_micros() - began) / 1000
         if taken > limit_ms: return Err("the geometry program took longer than {limit_ms / 1000} s")
         if taken >= patience_ms and not going(): return Err(STOPPED)
