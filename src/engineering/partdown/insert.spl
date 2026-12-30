@@ -130,7 +130,7 @@ pub fn insert_shape(source: text, d: Design, m: PartModel, sketch: text, s: Draw
             said = said + " without its {rules} constraints"
         if at < 0: return Err("the shapes of {sketch} do not stand on lines of their own; change them in the text")
         val stop = list_end(lines, at, end)
-        next = lines.slice(0, at + 1) + indented(body, indent_of(lines[at]) + 2) + without_list(lines, stop, end, "constraints:") + lines.slice(end, lines.len())
+        next = lines.slice(0, first) + without_list(lines, first, at, "constraints:") + [lines[at]] + indented(body, indent_of(lines[at]) + 2) + without_list(lines, stop, end, "constraints:") + lines.slice(end, lines.len())
     val out = next.join("\n") + (if source.ends_with("\n") or source == "": "" else: "\n")
     val after = read_design(out)
     if after.is_err(): return Err("the shape would damage the file: {after.unwrap_err().message}")
@@ -179,7 +179,13 @@ pub fn insert_constraint(source: text, d: Design, sketch: text, op: text, a: tex
             val stop = list_end(lines, i, end)
             val indent = indent_of(lines[i])
             # Entries stand as deep as the ones before them.
-            val deep = if name == "constraints:" and stop > i + 1: indent_of(lines[i + 1]) else: indent + 2
+            var deep = indent + 2
+            if name == "constraints:":
+                for k in (i + 1)..stop:
+                    val body = lines[k].trim()
+                    if body != "" and not body.starts_with("#"):
+                        deep = indent_of(lines[k])
+                        break
             val added = if name == "constraints:": indented(entry, deep) else: [pad(indent) + "constraints:"] + indented(entry, deep)
             return kept_rest((lines.slice(0, stop) + added + lines.slice(stop, lines.len())).join("\n"), d, sketch)
     Err("the shapes of {sketch} do not stand on lines of their own; add the constraint in the text")
@@ -192,7 +198,10 @@ pub fn remove_constraint(source: text, d: Design, sketch: text, id: text) -> Res
         var from_line = r.line - 1
         var stop = block_end(lines, from_line)
         while stop > from_line + 1 and lines[stop - 1].trim() == "": stop = stop - 1
-        if step.shapes.filter(\q: is_constraint(q.op)).len() == 1 and lines[from_line - 1].trim() == "constraints:": from_line = from_line - 1
+        if step.shapes.filter(\q: is_constraint(q.op)).len() == 1:
+            var header = from_line - 1
+            while header >= 0 and (lines[header].trim() == "" or lines[header].trim().starts_with("#")): header = header - 1
+            if header >= 0 and lines[header].trim() == "constraints:": from_line = header
         return kept_rest((lines.slice(0, from_line) + lines.slice(stop, lines.len())).join("\n"), d, sketch)
     Err("{sketch} has no constraint {id}")
 

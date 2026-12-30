@@ -9,7 +9,8 @@ use engineering.partdown.commands.{run_partdown}
 use engineering.core.geom.{point_nm}
 use engineering.partdown.model.{Override, bind_part, solid_volume, solid_box}
 use engineering.partdown.assembly.{read_design}
-use engineering.partdown.graph.{graph_digest}
+use engineering.partdown.graph.{graph_digest, find_step}
+use engineering.partdown.insert.{insert_constraint, remove_constraint}
 use engineering.partdown.write.{write_sdn, conversion_losses}
 use engineering.partdown.constrain.{Rule, hold}
 
@@ -456,3 +457,37 @@ describe "constraints on an outline":
         val bad = bind_part(read_design(two).unwrap(), [], false).diagnostics
         expect(bad[0].id).to_equal("PD-CONSTRAINT")
         expect(bad[0].line > 20).to_equal(true)
+
+    it "work when constraints precede shapes in SDN":
+        val source = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Before\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"xy\"\n        constraints:\n\n          # held corners\n          - id: c1\n            horizontal: \{a: \"origin\", b: \"p0\"\}\n          - id: c2\n            vertical: \{a: \"origin\", b: \"p0\"\}\n        shapes:\n          - id: p0\n            corner: \{at: [1, 2]\}\n          - id: p1\n            corner: \{at: [30, 2]\}\n          - id: p2\n            corner: \{at: [30, 20]\}\n          - id: p3\n            corner: \{at: [1, 20]\}\n    - id: plate\n      extrude: \{profile: \"outline\", height: 6\}\n"
+        val lines = source.split("\n")
+        val design = read_design(source).unwrap()
+        val sketch = find_step(design, "outline").unwrap()
+        val c1 = sketch.shapes.filter(\r: r.id == "c1")[0]
+        val c2 = sketch.shapes.filter(\r: r.id == "c2")[0]
+        val p0 = sketch.shapes.filter(\r: r.id == "p0")[0]
+        expect(lines[c1.line - 1].trim()).to_equal("- id: c1")
+        expect(lines[c2.line - 1].trim()).to_equal("- id: c2")
+        expect(lines[p0.line - 1].trim()).to_equal("- id: p0")
+        expect(lines[find_step(design, "plate").unwrap().line - 1].trim()).to_equal("- id: plate")
+        # Inserting after blank/comment lines keeps the indent of existing entries.
+        val added = insert_constraint(source, design, "outline", "horizontal", "p0", "p1", "").unwrap()
+        expect(added).to_contain("\n          - id: c3\n            horizontal: \{a: \"p0\", b: \"p1\"\}")
+        # Removing c1 deletes c1 and keeps c2 and the shapes intact.
+        val without_c1 = remove_constraint(source, design, "outline", "c1").unwrap()
+        expect(without_c1.contains("- id: c1")).to_equal(false)
+        expect(without_c1).to_contain("- id: c2")
+        expect(without_c1).to_contain("- id: p0")
+        # Removing the sole remaining constraint with blank/comment lines above it drops the empty key.
+        val without_both = remove_constraint(without_c1, read_design(without_c1).unwrap(), "outline", "c2").unwrap()
+        expect(without_both.contains("constraints:")).to_equal(false)
+        expect(without_both).to_contain("- id: p0")
+        # Replacing the outline removes constraints that appeared before shapes.
+        dir_create_all(OUT)
+        file_write("{OUT}/before.partdown.sdn", source)
+        val v = LinkedView.open("{OUT}/before.partdown.sdn", 1440, 860).unwrap()
+        told(v, "draw:box")
+        told(v, "click:" + spot(v, 0, 0))
+        expect(told(v, "click:" + spot(v, 20, 10))).to_start_with("the outline of outline without its 2 constraints")
+        expect(v.session.source.contains("constraints:")).to_equal(false)
+        expect(v.picture.stands.len()).to_equal(1)
