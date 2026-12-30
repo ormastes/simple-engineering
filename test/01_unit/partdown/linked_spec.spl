@@ -378,7 +378,9 @@ describe "constraints on an outline":
         val rules = [Rule(id: "a", op: "horizontal", a: "origin", b: "p0", value_nm: 0), Rule(id: "b", op: "vertical", a: "origin", b: "p0", value_nm: 0), Rule(id: "c", op: "horizontal", a: "p0", b: "p1", value_nm: 0), Rule(id: "d", op: "distance", a: "p0", b: "p1", value_nm: 30000000), Rule(id: "e", op: "vertical", a: "p0", b: "p2", value_nm: 0), Rule(id: "f", op: "distance", a: "p1", b: "p2", value_nm: 50000000)]
         val got = hold(names, drawn, rules).unwrap()
         # The 3-4-5 triangle.
-        expect(got.ring.map(\p: "{p.x.nm},{p.y.nm}").join(" ")).to_equal("0,0 30000000,0 0,40000000")
+        var places: [text] = []
+        for p in got.ring: places.push("{p.x.nm},{p.y.nm}")
+        expect(places.join(" ")).to_equal("0,0 30000000,0 0,40000000")
         expect(got.freedom).to_equal(0)
         val fewer = hold(names, drawn, rules.slice(0, 3)).unwrap()
         expect(fewer.freedom).to_equal(3)

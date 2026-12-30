@@ -58,8 +58,13 @@ pub fn hold(names: [text], ring: [Point2], rules: [Rule]) -> Result<Held, Broken
     if answer.conflicts.len() > 0: return Err(Broken(rule: answer.conflicts[0], why: "it cannot hold together with the constraints before it"))
     # The origin stands behind the corners.
     val all = names + [ORIGIN]
-    val xs = answer.points.map(\p: p.x) + [0.0]
-    val ys = answer.points.map(\p: p.y) + [0.0]
+    var xs: [f64] = []
+    var ys: [f64] = []
+    for p in answer.points:
+        xs.push(p.x)
+        ys.push(p.y)
+    xs.push(0.0)
+    ys.push(0.0)
     var across: [Link] = []
     var up: [Link] = []
     for r in rules:
