@@ -146,7 +146,7 @@ jobs:
             case "$GITHUB_REF_NAME" in "v$version-pre."*) version=${GITHUB_REF_NAME#v} ;;
               *) echo "::error::tag $GITHUB_REF_NAME is not a pre-release of version $version"; exit 1 ;; esac ;;
           esac
-          pack=$(sh scripts/package_linux.shs build/workbench "$version" "$COMPILER" "$(git -C _simple_stdlib rev-parse HEAD)" build/package)
+          pack=$(sh scripts/package.shs linux build/workbench "$version" "$COMPILER" "$(git -C _simple_stdlib rev-parse HEAD)" build/package)
           cat "${pack%.tar.gz}/README.txt"
           docker run --rm --network none -v "$PWD/build/package:/pack:ro" -v "$PWD/scripts:/scripts:ro" ubuntu:24.04 sh -euc '
             cd /tmp && (cd /pack && sha256sum -c ./*.sha256) && tar -xzf /pack/*.tar.gz && cd simple-engineering-*
@@ -165,6 +165,119 @@ jobs:
           name: linux-package
           path: |
             build/package/*.tar.gz
+            build/package/*.sha256
+          if-no-files-found: error
+
+  # Built with the last Windows compiler that takes the whole workbench: rc.90's
+  # stops with "array index out of bounds". The SDK has no runtime sources for
+  # the link, so they come from the commit of that release.
+  windows:
+    name: Windows build, specs & package
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      TAG: rc-1.0.0-rc.86
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: release/1.0.0
+          path: _simple_stdlib
+          sparse-checkout: |
+            src/lib
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: refs/tags/rc-1.0.0-rc.86
+          path: _rc
+          sparse-checkout: |
+            src/lib/nogc_sync_mut
+            src/runtime
+            src/compiler/70.backend/backend_plugin
+            tools/counterpart
+            examples/09_embedded/simple_os/arch/common
+          persist-credentials: false
+
+      - name: Download the compiler (SHA-256 verified) and llvm-mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          gh release download "$TAG" --repo ormastes/simple --pattern '*windows-x86_64.spk*'
+          sha256sum -c ./*.sha256
+          mkdir sdk
+          tar -xzf ./*.spk -C sdk --strip-components=1 --exclude='*/compiler_rust/vendor/*' --exclude='*/examples/*'
+          gh release download 20261215 --repo mstorsjo/llvm-mingw --pattern llvm-mingw-20261215-ucrt-x86_64.zip
+          echo "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797  llvm-mingw-20261215-ucrt-x86_64.zip" | sha256sum -c -
+          mkdir -p "$USERPROFILE/.simple/toolchains"
+          /c/Windows/System32/tar.exe -xf llvm-mingw-20261215-ucrt-x86_64.zip -C "$USERPROFILE/.simple/toolchains"
+
+      - name: Build natively and run every spec
+        run: |
+          set -eu
+          PATH="$(cygpath -u "$USERPROFILE")/.simple/toolchains/$(ls "$USERPROFILE/.simple/toolchains")/bin:$PATH"
+          export PATH SIMPLE_BINARY="$RUNNER_TEMP/sdk/bin/simple.exe"
+          export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src"
+          # These two call rt_thread_error, which this runtime does not have yet.
+          for f in sffi/concurrent.spl concurrent/thread.spl; do
+            cp "_rc/src/lib/nogc_sync_mut/$f" "_simple_stdlib/src/lib/nogc_sync_mut/$f"
+          done
+          mkdir -p build src/compiler examples
+          cp -RL _simple_stdlib/src/lib src/lib
+          cp -R _rc/src/runtime src/runtime
+          cp -R _rc/src/compiler/70.backend src/compiler/
+          cp -R _rc/tools/counterpart tools/
+          cp -R _rc/examples/09_embedded examples/
+          build() {
+            timeout 1800 "$SIMPLE_BINARY" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 || {
+              echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; exit 1; }
+          }
+          build src/main.spl build/workbench.exe
+          sh scripts/native_specs.shs native_specs $(find test -name '*_spec.spl' | sort)
+          build src/native_specs/main.spl build/specs.exe
+          ./build/specs.exe
+          sh scripts/check_times.shs ./build/workbench.exe 1000 40
+
+      - name: Pack the workbench and try it with nothing else on the path
+        run: |
+          set -eu
+          version=$(sed -n 's/^  version: *//p' package.sdn | tr -d '\r')
+          pack=$(sh scripts/package.shs windows build/workbench.exe "$version" "$TAG" "$(git -C _simple_stdlib rev-parse HEAD) (two thread files from $TAG)" build/package)
+          cat "${pack%.zip}/README.txt"
+          (cd build/package && sha256sum -c ./*.sha256)
+          mkdir "$RUNNER_TEMP/try"
+          /c/Windows/System32/tar.exe -xf "$pack" -C "$(cygpath -w "$RUNNER_TEMP/try")"
+          cat > "$RUNNER_TEMP/try.cmd" <<'EOF'
+          @echo off
+          set "PATH=C:\Windows\System32;C:\Windows"
+          cd /d "%~dp0try" || exit /b 1
+          for /d %%d in (simple-engineering-*) do cd "%%d"
+          bin\simple-engineering.exe partdown check examples\gauge.part || exit /b 1
+          bin\simple-engineering.exe partdown build examples\gauge.part --set width=72 --out gauge.step --out gauge.3mf --out gauge.stl || exit /b 1
+          bin\simple-engineering.exe partdown build examples\linkage\plate_and_lever.partdown.sdn --out linkage.step || exit /b 1
+          bin\simple-engineering.exe partdown preview examples\cut_corners.partdown.sdn --view views --out views.svg || exit /b 1
+          bin\simple-engineering.exe partdown new mine.partdown.sdn || exit /b 1
+          EOF
+          sed -i 's/$/\r/' "$RUNNER_TEMP/try.cmd"
+          MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "$(cygpath -w "$RUNNER_TEMP/try.cmd")"
+          cd "$RUNNER_TEMP"/try/simple-engineering-*
+          for f in gauge.step gauge.3mf gauge.stl linkage.step views.svg mine.partdown.sdn; do [ -s "$f" ] || { echo "::error::$f was not written"; exit 1; }; done
+          sha256sum gauge.step gauge.3mf gauge.stl linkage.step views.svg
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          path: |
+            build/package/*.zip
             build/package/*.sha256
           if-no-files-found: error
 

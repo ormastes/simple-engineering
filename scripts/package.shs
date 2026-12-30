@@ -1,0 +1,55 @@
+#!/bin/sh
+# Packs the workbench built by CI.
+#
+# usage: sh scripts/package.shs <linux|windows> <workbench> <version> <compiler release> <library commit> <out folder>
+set -eu
+system=$1; bench=$2; version=$3; compiler=$4; library=$5; out=$6
+name=simple-engineering-$version-$system-x86_64
+rm -rf "$out/$name"; mkdir -p "$out/$name/bin" "$out/$name/docs" "$out/$name/examples"
+case "$system" in
+linux)
+  title="Linux x86-64"; program=bin/simple-engineering; run=./bin/simple-engineering
+  glibc=$(grep -aoE 'GLIBC_[0-9]+\.[0-9]+' "$bench" | sort -t_ -k2 -Vu | tail -n 1)
+  [ -n "$glibc" ] || { echo "ERROR: cannot tell the C library that $bench needs" >&2; exit 1; }
+  needs="Needs glibc ${glibc#GLIBC_} or newer (built on Ubuntu 24.04)." ;;
+windows)
+  title="Windows x86-64"; program=bin/simple-engineering.exe; run='bin\simple-engineering.exe'
+  needs="Tried on Windows Server 2025 only. The program is not signed, so Windows may warn." ;;
+*) echo "ERROR: $system is neither linux nor windows" >&2; exit 2 ;;
+esac
+cp "$bench" "$out/$name/$program"; chmod 755 "$out/$name/$program"
+cp LICENSE "$out/$name/"
+cp docs/partdown.md "$out/$name/docs/"
+cp -R test/fixtures/partdown/linkage "$out/$name/examples/"
+for f in gauge.part gauge.partdown.sdn cut_corners.partdown.sdn held_outline.partdown.sdn; do cp "test/fixtures/partdown/$f" "$out/$name/examples/"; done
+cat > "$out/$name/README.txt" <<EOF
+Simple Engineering $version for $title: a pre-release
+
+The command-line workbench: parts written as text, drawings, and exports to
+STEP, 3MF, STL, SVG and DXF. The drawing window is not in this package.
+
+$needs No installation:
+
+  $run partdown check examples/gauge.part
+  $run partdown build examples/gauge.part --set width=72 --out gauge.step
+  $run partdown preview examples/cut_corners.partdown.sdn --view views --out views.svg
+
+docs/partdown.md describes the format and its limits. "simple run src/main.spl"
+there is $program here.
+
+Check a part in your CAD program before you make it. Only the checks named in
+docs/partdown.md have been made.
+
+Built from $(git rev-parse HEAD)
+with compiler $compiler and the library of ormastes/simple at $library.
+Source: https://github.com/ormastes/simple-engineering (Apache-2.0)
+EOF
+if [ "$system" = windows ]; then
+  pack=$name.zip; rm -f "$out/$pack"
+  (cd "$out" && /c/Windows/System32/tar.exe -a -cf "$pack" "$name")
+else
+  pack=$name.tar.gz
+  tar -C "$out" --owner=0 --group=0 --numeric-owner -czf "$out/$pack" "$name"
+fi
+(cd "$out" && sha256sum "$pack" > "$pack.sha256")
+echo "$out/$pack"
