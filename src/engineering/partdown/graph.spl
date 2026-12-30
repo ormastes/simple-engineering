@@ -73,6 +73,7 @@ pub fn rules_for(op: text) -> [ArgRule]:
     if op == "let": return [need_arg("value", "expr")]
     if op == "sketch": return [need_arg("on", "word"), may_arg("offset", "expr")]
     if op == "rect": return [need_arg("width", "expr"), need_arg("height", "expr"), may_arg("center", "pair")]
+    if op == "corner": return [need_arg("at", "pair")]
     if op == "circle": return [may_arg("d", "expr"), may_arg("r", "expr"), may_arg("center", "pair")]
     if op == "extrude": return [need_arg("profile", "word"), need_arg("height", "expr")]
     if op == "hole": return [need_arg("face", "word"), need_arg("at", "pair"), need_arg("d", "expr")]

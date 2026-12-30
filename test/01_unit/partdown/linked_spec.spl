@@ -1,10 +1,11 @@
 # Coverage has not been measured, so no threshold is claimed.
 # @cover src/engineering/partdown/linked.spl 0%
 use std.spec
-use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_delete}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use engineering.partdown.linked.{LinkedView, linked_step}
 use engineering.partdown.commands.{run_partdown}
+use engineering.partdown.model.{solid_volume}
 
 val PLATE = "test/fixtures/partdown/gauge.partdown.sdn"
 val LINKAGE = "test/fixtures/partdown/linkage"
@@ -245,3 +246,93 @@ describe "an assembly in the linked view":
         file_write(lever, good)
         expect(told(v, "reload")).to_equal("a part was read again")
         expect(v.problem).to_equal("")
+
+fn nothing(name: text) -> LinkedView:
+    dir_create_all(OUT)
+    val path = "{OUT}/{name}"
+    file_delete(path)
+    expect(run_partdown(["new", path]).code).to_equal(0)
+    expect(run_partdown(["new", path]).output).to_contain("exists")
+    LinkedView.open(path, 1440, 860).unwrap()
+
+# The window point of a place in the sketch, in mm.
+fn spot(v: LinkedView, x: i64, y: i64) -> text:
+    val f = v.fit().unwrap()
+    "{(f.x + (x * 1000000) as f64 * f.scale) as i64},{(f.y - (y * 1000000) as f64 * f.scale) as i64}"
+
+fn volume(v: LinkedView) -> i64: (solid_volume(v.picture.stands[0].solid) * 1000.0 + 0.5) as i64
+
+describe "drawing in the sketch":
+    it "makes a part from nothing":
+        val v = nothing("drawn.partdown.sdn")
+        expect(v.picture.stands.len()).to_equal(0)
+        told(v, "draw:box")
+        told(v, "click:" + spot(v, -30, -20))
+        expect(told(v, "click:" + spot(v, 30, 20))).to_start_with("a sketch and a body 10 high")
+        expect(volume(v)).to_equal(24000000)
+        # The body is selected, so Enter asks for its height.
+        v.key(13, false, false)
+        v.enter("4")
+        v.key(13, false, false)
+        expect(volume(v)).to_equal(9600000)
+        told(v, "draw:circle")
+        told(v, "click:" + spot(v, 10, 5))
+        expect(told(v, "click:" + spot(v, 14, 5))).to_start_with("a hole, hole1, line 15")
+        expect(v.session.source).to_contain("at: [10, 5], d: 8")
+        expect(v.selected).to_equal("hole1.wall")
+        # Each shape is one change.
+        told(v, "undo")
+        expect(volume(v)).to_equal(9600000)
+        told(v, "save")
+        expect(file_read_text("{OUT}/drawn.partdown.sdn")).to_equal(v.session.source)
+
+    it "draws an outline either way round and moves its corners":
+        val v = nothing("outline.partdown.sdn")
+        told(v, "draw:corners")
+        # An L, clockwise, closed by a click on the first corner.
+        for p in [[-20, -20], [-20, 20], [0, 20], [0, 0], [20, 0], [20, -20]]: told(v, "click:" + spot(v, p[0], p[1]))
+        expect(told(v, "click:" + spot(v, -20, -20))).to_start_with("a sketch and a body")
+        expect(volume(v)).to_equal(12000000)
+        expect(v.picture.edges.len()).to_equal(6)
+        val inner = v.picture.edges.filter(\e: e.a.x.nm == 0 and e.a.y.nm == 0)[0].corner
+        expect(told(v, "drag:" + spot(v, 0, 0) + "," + spot(v, 5, 5))).to_start_with("{inner}.at = [5, 5]")
+        # Two triangles of 20 x 5 / 2 mm2 more, 10 mm high.
+        expect(volume(v)).to_equal(13000000)
+        told(v, "undo")
+        expect(volume(v)).to_equal(12000000)
+        # Over another edge: refused, and the text stays.
+        val before = v.session.source
+        expect(told(v, "drag:" + spot(v, 0, 0) + "," + spot(v, -30, 0))).to_contain("crosses itself")
+        expect(v.session.source).to_equal(before)
+
+    it "replaces the outline of a sketch and keeps its hole":
+        val v = opened("replace.partdown.sdn")
+        told(v, "draw:box")
+        told(v, "click:" + spot(v, -25, -15))
+        expect(told(v, "click:" + spot(v, 25, 15))).to_start_with("the outline of outline")
+        expect(v.session.source).to_contain("- id: bore")
+        expect(volume(v)).to_equal(7358628)
+        told(v, "undo")
+
+    it "refuses what cannot be drawn and leaves the text alone":
+        val v = cut_corners("refused.partdown.sdn")
+        val before = v.session.source
+        told(v, "draw:circle")
+        told(v, "click:" + spot(v, 31, 0))
+        expect(told(v, "click:" + spot(v, 34, 0))).to_contain("cuts the outline")
+        # The chamfer needs the four corners of a rectangle.
+        told(v, "draw:corners")
+        for p in [[-30, -15], [30, -15], [0, 15]]: told(v, "click:" + spot(v, p[0], p[1]))
+        expect(told(v, "finish")).to_contain("only the corners of a rectangle")
+        expect(v.points.len()).to_equal(3)
+        expect(v.session.source).to_equal(before)
+        # Backspace takes a corner back; Esc stops drawing before it closes.
+        v.key(8, false, false)
+        expect(v.points.len()).to_equal(2)
+        expect(v.key(27, false, false)).to_equal(true)
+        expect(v.key(27, false, false)).to_equal(false)
+        expect(told(linkage(), "draw:box")).to_contain("not in an assembly")
+
+fn cut_corners(name: text) -> LinkedView:
+    file_write("{OUT}/{name}", file_read_text("test/fixtures/partdown/cut_corners.partdown.sdn"))
+    LinkedView.open("{OUT}/{name}", 1440, 860).unwrap()

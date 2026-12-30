@@ -142,7 +142,7 @@ fn read_shapes(v: SdnValue, index: LineIndex) -> Result<[ShapeStep], text>:
         for item in items:
             val named = named_item(item)?
             val line = index.line_of(named.id)
-            if rules_for(named.op).len() == 0 or (named.op != "rect" and named.op != "circle"): return Err("shape {named.op} is not supported")
+            if not ["rect", "circle", "corner"].contains(named.op): return Err("shape {named.op} is not supported")
             out.push(ShapeStep(id: named.id, op: named.op, args: arguments(named.op, named.body, line)?, line: line))
         return Ok(out)
     Err("a sketch needs a list of shapes")

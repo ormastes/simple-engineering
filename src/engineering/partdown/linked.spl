@@ -14,12 +14,14 @@ use std.gpu.scene_view.view3d.{Part3, ViewState, Camera3, vec3, bounds_of, named
 use engineering.core.slices.{part}
 use engineering.core.storage.{replace_unchanged}
 use engineering.core.units.{LengthUnit, MICRODEG, unit_nm, unit_name, format_decimal}
-use engineering.core.geom.{Point2, round_nm}
+use engineering.core.geom.{Point2, point_nm, round_nm}
 use engineering.drafting.entities.{Shape}
 use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.views.{VISIBLE}
 use engineering.partdown.quantity.{Quantity, quantity_text}
-use engineering.partdown.graph.{Design, Step, Diagnostic, is_error}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Diagnostic, is_error, arg_exprs}
+use engineering.partdown.expression.{is_plain_number}
+use engineering.partdown.insert.{Drawn, insert_shape}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, geometry_digest}
 use engineering.partdown.assembly.{Pose, JointState, read_design, bind_assembly, identity_pose, move_point, folder_of, file_of}
 use engineering.partdown.mesh.{Mesh, solid_mesh}
@@ -42,12 +44,14 @@ val LINKED_LIMIT = 1048576
 
 # A curve of the sketch. `name` is the face the curve makes, or a name of its
 # own when there is no body. A radius of 0 is a straight edge from a to b.
+# `corner` is the entry in the text that a stands for, or "".
 struct Edge:
     name: text
     line: i64
     a: Point2
     b: Point2
     radius: i64
+    corner: text
 
 # One body where it stands. `id` is "" for the body of a part file.
 struct Stand:
@@ -102,28 +106,31 @@ fn sketch_edges(design: Design, m: PartModel) -> [Edge]:
     val made = m.solids.len() > 0 and m.solids[0].sketch == sketch.id
     for o in sketch.outlines:
         var line = 0
+        var corners: [ShapeStep] = []
         for s in design.steps:
             if s.id != sketch.id: continue
             for shape in s.shapes:
+                if shape.op == "corner": corners.push(shape)
                 if shape.id == o.id:
                     line = shape.line
         val own = "{sketch.id}.{o.id}"
+        val free = corners.len() > 0 and corners[0].id == o.id
         match o.edge:
             case HatchLoop.Ring(points):
                 for k in 0..points.len():
-                    out.push(Edge(name: if made: "{m.solids[0].feature}.side{k}" else: "{own}.{k}", line: line, a: points[k], b: points[(k + 1) % points.len()], radius: 0))
+                    out.push(Edge(name: if made: "{m.solids[0].feature}.side{k}" else: "{own}.{k}", line: if free: corners[k].line else: line, a: points[k], b: points[(k + 1) % points.len()], radius: 0, corner: if free: "{sketch.id}.{corners[k].id}" else: ""))
             case HatchLoop.Disc(c, r):
-                out.push(Edge(name: if made: "{m.solids[0].feature}.side" else: own, line: line, a: c, b: c, radius: r.nm))
+                out.push(Edge(name: if made: "{m.solids[0].feature}.side" else: own, line: line, a: c, b: c, radius: r.nm, corner: ""))
     if made:
         # The edges that a chamfer made; the sketch has the others.
         val body = m.solids[0]
         match body.outline.edge:
             case HatchLoop.Ring(points):
                 for k in 0..points.len():
-                    if step_of(body.sides[k]) != body.feature: out.push(Edge(name: body.sides[k], line: line_of(design, step_of(body.sides[k])), a: points[k], b: points[(k + 1) % points.len()], radius: 0))
+                    if step_of(body.sides[k]) != body.feature: out.push(Edge(name: body.sides[k], line: line_of(design, step_of(body.sides[k])), a: points[k], b: points[(k + 1) % points.len()], radius: 0, corner: ""))
             case HatchLoop.Disc(_, _): pass_do_nothing
         for h in m.solids[0].holes:
-            out.push(Edge(name: "{h.name}.wall", line: line_of(design, h.name), a: h.center, b: h.center, radius: h.diameter.nm / 2))
+            out.push(Edge(name: "{h.name}.wall", line: line_of(design, h.name), a: h.center, b: h.center, radius: h.diameter.nm / 2, corner: ""))
     out
 
 fn line_of(design: Design, id: text) -> i64:
@@ -223,6 +230,11 @@ class LinkedView:
     typing: bool
     typed: text
     hand: Hand
+    # "box", "circle" or "corners" while a shape is drawn, the points set
+    # so far and the one under the pointer.
+    tool: text
+    points: [Point2]
+    over: Point2?
     w: i64
     h: i64
 
@@ -234,7 +246,7 @@ class LinkedView:
         val made = make_picture(path, session.source, session.revision(), [], None)
         if made.is_err(): return Err("{path}: {made.unwrap_err()}")
         val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
-        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", problem: "", status: "click a face, an edge, a line or a value", typing: false, typed: "", hand: idle_hand(), w: w, h: h))
+        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", problem: "", status: "click a face, an edge, a line or a value", typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
 
     fn unsaved() -> bool: self.session.source != self.disk
     fn seen() -> Picture: self.trial ?? self.picture
@@ -309,7 +321,7 @@ class LinkedView:
         val step = step_of(self.selected)
         var out = [line_of(self.picture.design, step)]
         for e in self.picture.edges:
-            if e.name == self.selected and not out.contains(e.line): out.push(e.line)
+            if (e.name == self.selected or e.corner == self.selected) and not out.contains(e.line): out.push(e.line)
         for j in self.picture.joints:
             if step_of(j.child) == step: out.push(line_of(self.picture.design, j.id))
         out
@@ -403,6 +415,106 @@ class LinkedView:
             out.push(line)
         out
 
+    # ---- drawing ----
+
+    me draw_with(tool: text) -> Result<text, text>:
+        if not self.assembly_free(): return Err("shapes are drawn in a part, not in an assembly")
+        self.points = []
+        self.over = None
+        self.tool = tool
+        self.typing = false
+        Ok(match tool:
+            case "box": "rectangle: click two opposite corners in the sketch, Esc stops"
+            case "circle": "circle: click the centre, then a point on it; on the body it is a hole. Esc stops"
+            case _: "outline: click its corners, then the first again or Enter. Backspace takes one back, Esc stops")
+
+    # Half a millimetre or a sixteenth of an inch.
+    fn grid() -> i64:
+        match self.picture.model.unit:
+            case LengthUnit.Inch: 1587500
+            case LengthUnit.Foot: 1587500
+            case _: 500000
+
+    fn point_at(x: i64, y: i64) -> Point2:
+        val f = self.fit().unwrap()
+        val g = self.grid()
+        point_nm(round_nm(((x as f64) - f.x) / f.scale / (g as f64)) * g, round_nm((f.y - (y as f64)) / f.scale / (g as f64)) * g)
+
+    me set_point(x: i64, y: i64):
+        val p = self.point_at(x, y)
+        if self.tool == "corners" and self.points.len() > 0:
+            val f = self.fit().unwrap()
+            val dx = across(f, self.points[0]) - x
+            val dy = down(f, self.points[0]) - y
+            if self.points.len() > 2 and dx * dx + dy * dy <= 64:
+                self.told(self.finish())
+                return
+        if self.points.len() > 0 and same_place(self.points[self.points.len() - 1], p): return
+        self.points.push(p)
+        self.status = "{self.points.len()} set, the last at {self.length(p.x.nm)}, {self.length(p.y.nm)}"
+        if self.tool != "corners" and self.points.len() == 2: self.told(self.finish())
+
+    # One change of the text. If it is refused, the points stay for another try.
+    me finish() -> Result<text, text>:
+        if self.tool == "": return Err("nothing is being drawn")
+        val made = self.placed()
+        if made.is_err():
+            if self.tool != "corners": self.points = []
+            return made
+        self.tool = ""
+        self.points = []
+        self.over = None
+        made
+
+    me placed() -> Result<text, text>:
+        if self.points.len() < 2: return Err("more points are needed")
+        val a = self.points[0]
+        val b = self.points[1]
+        val shape = match self.tool:
+            case "box": Drawn.Box(a, b)
+            case "circle": Drawn.Round(a, round_nm(sqrt_f64(square((b.x.nm - a.x.nm) as f64) + square((b.y.nm - a.y.nm) as f64)) / (self.grid() as f64)) * self.grid())
+            case _: Drawn.Corners(self.points)
+        val sketch = pick_sketch(self.picture.model, "")
+        val got = insert_shape(self.session.source, self.picture.design, self.picture.model, if val s = sketch.ok(): s.id else: "", shape)?
+        make_picture(self.path, got.source, "", [], Some(self.picture))?
+        self.session.commit(self.session.revision(), Ok(got.source))?
+        self.refresh(got.told)?
+        self.selected = got.name
+        Ok("{got.told}, line {self.lines().map(\n: "{n}").join(" and ")}")
+
+    # The entry of a corner under this window point, or "".
+    fn corner_at(x: i64, y: i64) -> text:
+        val f = self.fit()
+        if f.is_none(): return ""
+        for e in self.picture.edges:
+            val dx = across(f.unwrap(), e.a) - x
+            val dy = down(f.unwrap(), e.a) - y
+            if e.corner != "" and dx * dx + dy * dy <= 49: return e.corner
+        ""
+
+    # A corner written as two numbers can be dragged; one that follows a
+    # parameter moves with it.
+    fn corner_is_free(name: text) -> bool:
+        for s in self.picture.design.steps:
+            for shape in s.shapes:
+                if "{s.id}.{shape.id}" == name: return arg_exprs(shape.args, "at").filter(\e: not is_plain_number(e)).len() == 0
+        false
+
+    me move_corner(x: i64, y: i64):
+        val p = self.point_at(x, y)
+        val value = "[{self.length(p.x.nm)}, {self.length(p.y.nm)}]"
+        val next = edited_value(self.session.source, "{self.hand.edge}.at", value)
+        val made = if next.is_err(): Err(next.unwrap_err()) else: make_picture(self.path, next.unwrap(), self.picture.revision, [], Some(self.seen()))
+        match made:
+            case Err(why):
+                self.trial = None
+                self.hand.param = ""
+                self.status = why
+            case Ok(q):
+                self.trial = Some(q)
+                self.hand.param = value
+                self.status = "{self.hand.edge} at {value}"
+
     # ---- panels ----
 
     fn dots() -> i64: if self.w >= 1100: 2 else: 1
@@ -449,10 +561,10 @@ class LinkedView:
 
     # Held during a drag: it follows the picture from before it.
     fn fit() -> Fit?:
+        # Without a sketch there is room for 100 mm.
         val d = self.picture.drawing
-        if d.is_none(): return None
-        val low = d.unwrap().low
-        val high = d.unwrap().high
+        val low = if d.is_some(): d.unwrap().low else: point_nm(-50000000, -50000000)
+        val high = if d.is_some(): d.unwrap().high else: point_nm(50000000, 50000000)
         val a = self.sketch()
         val wide = (high.x.nm - low.x.nm) as f64
         val tall = (high.y.nm - low.y.nm) as f64
@@ -488,14 +600,27 @@ class LinkedView:
         self.hand.x = x
         self.hand.y = y
         self.hand.area = if inside(self.sketch(), x, y): "sketch" elif inside(self.body(), x, y): "body" elif inside(self.values(), x, y): "values" elif inside(self.source(), x, y): "source" else: ""
+        if self.hand.area == "sketch" and self.tool != "":
+            self.hand.area = "draw"
+            self.set_point(x, y)
+            return
         if self.hand.area == "sketch":
+            val corner = self.corner_at(x, y)
+            if corner != "":
+                self.select(corner)
+                self.hand.area = "corner"
+                self.hand.edge = corner
+                return
             val e = self.edge_at(x, y)
             self.select(if e.is_some(): e.unwrap().name else: "")
             self.hand.edge = self.selected
 
     # True when the picture has to be drawn again.
     me move(x: i64, y: i64) -> bool:
-        if self.hand.area == "": return false
+        if self.tool != "" and inside(self.sketch(), x, y):
+            self.over = Some(self.point_at(x, y))
+            return self.points.len() > 0
+        if self.hand.area == "" or self.hand.area == "draw": return false
         val dx = x - self.hand.x
         val dy = y - self.hand.y
         if not self.hand.moved and dx * dx + dy * dy < 9: return false
@@ -504,6 +629,14 @@ class LinkedView:
             self.hand.x = x
             self.hand.y = y
             self.hand.moved = true
+            return true
+        if self.hand.area == "corner":
+            if not self.corner_is_free(self.hand.edge):
+                self.status = "{self.hand.edge} follows a parameter; change it in the text"
+                self.hand.area = ""
+                return true
+            self.hand.moved = true
+            self.move_corner(x, y)
             return true
         if self.hand.area != "sketch" or self.hand.edge == "": return false
         if not self.hand.moved:
@@ -541,10 +674,7 @@ class LinkedView:
     fn value_at(x: i64, y: i64) -> i64:
         val e = find_edge(self.picture.edges, self.hand.edge).unwrap()
         val raw = (self.hand.from_nm as f64) + (self.measure_at(e, x, y) - self.measure_at(e, self.hand.x, self.hand.y)) / self.hand.ratio
-        val step = match self.picture.model.unit:
-            case LengthUnit.Inch: 1587500
-            case LengthUnit.Foot: 1587500
-            case _: 500000
+        val step = self.grid()
         var nm = round_nm(raw / (step as f64)) * step
         val p = self.param(self.hand.param).unwrap()
         if val low = p.low:
@@ -559,6 +689,15 @@ class LinkedView:
         val h = self.hand
         self.hand = idle_hand()
         self.trial = None
+        if h.area == "draw":
+            # A rectangle or circle can be pulled open with the button down.
+            val dx = x - h.x
+            val dy = y - h.y
+            if self.points.len() == 1 and self.tool != "corners" and dx * dx + dy * dy >= 25 and inside(self.sketch(), x, y): self.set_point(x, y)
+            return
+        if h.area == "corner":
+            if h.moved and h.param != "": self.told(self.change("{h.edge}.at", h.param))
+            return
         if h.moved:
             if h.param != "" and h.wanted != h.from_nm: self.told(self.change(h.param, self.length(h.wanted)))
             return
@@ -596,11 +735,13 @@ class LinkedView:
     # ---- the keyboard ----
 
     # What Enter changes: a parameter, the diameter of a hole or the height
-    # of the body, the size of a chamfer, the angle of a joint. "key=value" names another value of the same step.
+    # of the body, the size of a chamfer, the angle of a joint, the place of a corner. "key=value" names another value of the same step.
     fn typed_target() -> (text, text):
         val step = step_of(self.selected)
         val at = self.typed.index_of("=") ?? -1
         if at > 0: return ("{step}.{part(self.typed, 0, at).trim()}", part(self.typed, at + 1, self.typed.len()).trim())
+        for e in self.picture.edges:
+            if e.corner != "" and e.corner == self.selected: return ("{e.corner}.at", self.typed.trim())
         for s in self.picture.design.steps:
             if s.id != step: continue
             if s.op == "hole": return ("{step}.d", self.typed.trim())
@@ -634,6 +775,18 @@ class LinkedView:
             elif code == 89: self.told(self.redo())
             elif code == 83: self.told(self.save())
             return true
+        if self.tool != "":
+            if code == 27:
+                self.tool = ""
+                self.points = []
+                self.status = "nothing drawn"
+                return true
+            if code == 8:
+                self.points = self.points.slice(0, if self.points.len() > 0: self.points.len() - 1 else: 0)
+                return true
+            if code == 13:
+                self.told(self.finish())
+                return true
         if code == 27: return false
         if code == 13:
             if self.selected == "":
@@ -644,6 +797,9 @@ class LinkedView:
             return true
         if code == 82: self.told(self.reload())
         elif code == 77: self.told(self.measure())
+        elif code == 66: self.told(self.draw_with("box"))
+        elif code == 79: self.told(self.draw_with("circle"))
+        elif code == 80: self.told(self.draw_with("corners"))
         else: self.told(self.look(view_key_action(code)))
         true
 
@@ -708,25 +864,45 @@ class LinkedView:
         if a.w <= 0: return
         c.clip_to(a)
         c.fill(a, PANEL)
-        val place = self.fit()
+        val f = self.fit().unwrap()
         val now = self.seen()
-        if place.is_none() or now.drawing.is_none():
-            c.write(a.x + 8, a.y + 8, "no sketch to show", FAINT, self.dots())
-            return
-        val f = place.unwrap()
-        val d = now.drawing.unwrap()
-        for e in d.entities:
-            if e.layer == VISIBLE: continue
-            for s in plain_shapes(e, d.height, now.model.unit):
-                match s:
-                    case Shape.Line(p, q): put_line(c, f, p, q, FAINT, 1)
-                    case Shape.Label(at, _, value): c.write(across(f, at), down(f, at) - 7 * self.dots(), value, FAINT, self.dots())
-                    case _: pass_do_nothing
+        if val d = now.drawing:
+            for e in d.entities:
+                if e.layer == VISIBLE: continue
+                for s in plain_shapes(e, d.height, now.model.unit):
+                    match s:
+                        case Shape.Line(p, q): put_line(c, f, p, q, FAINT, 1)
+                        case Shape.Label(at, _, value): c.write(across(f, at), down(f, at) - 7 * self.dots(), value, FAINT, self.dots())
+                        case _: pass_do_nothing
+        else: c.write(a.x + 8, a.y + 8, "no sketch yet: B rectangle, O circle, P outline", FAINT, self.dots())
         for e in now.edges:
             val on = self.selected != "" and part_matches(e.name, self.selected)
             val color = if on: MARK else: INK
             if e.radius == 0: put_line(c, f, e.a, e.b, color, if on: 3 else: 2)
             else: put_circle(c, f, e, color, if on: 3 else: 2)
+        for e in now.edges:
+            if e.corner != "": c.fill(Area(x: across(f, e.a) - 3, y: down(f, e.a) - 3, w: 7, h: 7), if e.corner == self.selected: MARK else: INK)
+        self.draw_points(c, f)
+
+    # The shape being drawn, up to the pointer.
+    me draw_points(c: Canvas, f: Fit):
+        var all = self.points
+        if all.len() > 0:
+            if val p = self.over: all = all + [p]
+        for p in all: c.fill(Area(x: across(f, p) - 2, y: down(f, p) - 2, w: 5, h: 5), MARK)
+        if all.len() < 2: return
+        val a = all[0]
+        val b = all[1]
+        if self.tool == "box":
+            val ring = [a, Point2(x: b.x, y: a.y), b, Point2(x: a.x, y: b.y)]
+            for i in 0..4: put_line(c, f, ring[i], ring[(i + 1) % 4], MARK, 1)
+        elif self.tool == "circle":
+            val r = round_nm(sqrt_f64(square((b.x.nm - a.x.nm) as f64) + square((b.y.nm - a.y.nm) as f64)))
+            if r > 0: put_circle(c, f, Edge(name: "", line: 0, a: a, b: a, radius: r, corner: ""), MARK, 1)
+        else:
+            for i in 0..(all.len() - 1): put_line(c, f, all[i], all[i + 1], MARK, 1)
+
+fn same_place(a: Point2, b: Point2) -> bool: a.x.nm == b.x.nm and a.y.nm == b.y.nm
 
 fn exact_override(id: text, nm: i64) -> Override: Override(name: id, value: "", exact: Some(Quantity(num: nm, den: 1, length: 1, angle: 0, bare: false)))
 
@@ -813,4 +989,8 @@ pub fn linked_step(v: LinkedView, word: text) -> Result<text, text>:
         case "save": v.save()
         case "reload": v.reload()
         case "measure": v.measure()
+        case "draw":
+            if not ["box", "circle", "corners"].contains(rest): return Err("draw needs box, circle or corners, got {rest}")
+            v.draw_with(rest)
+        case "finish": v.finish()
         case _: v.look(word)

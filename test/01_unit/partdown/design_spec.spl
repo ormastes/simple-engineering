@@ -38,6 +38,11 @@ fn body_line(source: text, width: text) -> text:
     val box = solid_box(body)
     "{six_places(length_mm(ExactLength(nm: box.high_x)))} {six_places(length_mm(hole.center.x))} {six_places(length_mm(hole.center.y))} {six_places(solid_volume(body))}"
 
+fn with_corners(corners: [[i64]]) -> text:
+    var out = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Free\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"xy\"\n        shapes:\n"
+    for i in 0..corners.len(): out = out + "          - id: c{i}\n            corner: \{at: [{corners[i][0]}, {corners[i][1]}]\}\n"
+    out + "    - id: blank\n      extrude: \{profile: \"outline\", height: 5\}\n"
+
 describe "the plate of the plan":
     it "means the same in both formats":
         val a = read_design(file_read_text(NATIVE)).unwrap()
@@ -114,6 +119,22 @@ describe "a design that cannot be built":
         expect(conversion_losses(design, true).map(\d: d.message).join(";")).to_contain("no Partdown 2 spelling of a chamfer")
         expect(renamed_step(source, "blank", "slab").unwrap()).to_contain("corners: \"slab\"")
         expect(first_problem(file_read_text(SOURCE).replace("  bore =", "  trim = chamfer(blank, 3)\n  bore ="))).to_start_with("PD-UNSUPPORTED@")
+
+    it "takes an outline through corners and says what is wrong with a bad one":
+        val l_shape = [[0, 0], [30, 0], [30, 10], [10, 10], [10, 30], [0, 30]]
+        val good = with_corners(l_shape)
+        expect(first_problem(good)).to_equal("none")
+        val s = finished_solid(bind_part(read_design(good).unwrap(), [], false)).unwrap()
+        expect(six_places(solid_volume(s))).to_equal(six_places(2500.0))
+        expect(first_problem(with_corners(l_shape.reverse()))).to_start_with("PD-GEOMETRY@")
+        expect(first_problem(with_corners([[0, 0], [30, 30], [30, 0], [0, 30]]))).to_start_with("PD-GEOMETRY@")
+        expect(first_problem(with_corners([[0, 0], [30, 0]]))).to_start_with("PD-GEOMETRY@")
+        # Four corners that are no rectangle have no 45 degree cut.
+        val cut = "    - id: trim\n      chamfer: \{corners: \"blank\", size: 2\}\n"
+        expect(first_problem(with_corners([[0, 0], [30, 0], [40, 20], [0, 20]]) + cut)).to_start_with("PD-UNSUPPORTED@")
+        expect(first_problem(with_corners([[0, 0], [30, 0], [30, 20], [0, 20]]) + cut)).to_equal("none")
+        expect(conversion_losses(read_design(good).unwrap(), true)[0].message).to_contain("no Partdown 2 spelling of an outline")
+        expect(graph_digest(read_design(write_sdn(read_design(good).unwrap())).unwrap())).to_equal(graph_digest(read_design(good).unwrap()))
 
     it "refuses features it does not have":
         expect(first_problem(file_read_text(NATIVE) + "    - id: soft\n      fillet: \{edges: \"blank\", r: 1\}\n")).to_start_with("PD-UNSUPPORTED@")
