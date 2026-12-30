@@ -95,6 +95,8 @@ describe "a watched program":
         expect(got.1).to_equal("two\n")
         expect(got.2).to_equal(3)
         expect(a.times).to_equal(0)
+        expect(watched("/bin/sh", ["-c", "true"], 20000, 10000, \: a.more()).unwrap().0).to_equal("")
+        expect(watched("/bin/sh", ["-c", "printf '\\377'"], 20000, 10000, \: a.more()).unwrap_err()).to_contain("not UTF-8")
 
     it "ends when nobody waits for it any more, or after its time":
         val a = Asked(times: 0)

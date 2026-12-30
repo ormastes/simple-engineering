@@ -7,15 +7,21 @@
 
 use std.nogc_sync_mut.sffi.cli_args.{get_cli_args}
 use std.nogc_sync_mut.io.time_ops.{sleep_ms}
-use std.nogc_sync_mut.ui.gui_renderer.{GuiRenderer, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_REDRAW_REQUESTED, GUI_EVT_RESIZED, GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL}
+use std.nogc_sync_mut.ui.gui_renderer.{GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_REDRAW_REQUESTED, GUI_EVT_RESIZED, GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL}
 use engineering.partdown.linked.{LinkedView}
 
 val WIDE = 1440
 val TALL = 860
 
-# The window was closed while the geometry program worked.
+# The close that came while the geometry program worked, for the next round.
 class Closing:
-    asked: bool
+    held: GuiWindowEvent?
+
+    me next(gui: GuiRenderer) -> GuiWindowEvent:
+        if val e = self.held:
+            self.held = None
+            return e
+        gui.poll_event()
 
 # Asked while the geometry program works, after half a second: says so in the
 # window, and stops at Esc or when the window is closed. Other keys and clicks
@@ -29,7 +35,7 @@ fn still_wanted(gui: GuiRenderer, v: LinkedView, closing: Closing) -> bool:
         val e = gui.poll_event()
         if e.kind == GUI_EVT_NONE: return true
         if e.kind == GUI_EVT_CLOSE:
-            closing.asked = true
+            closing.held = Some(e)
             return false
         if e.kind == GUI_EVT_KEYBOARD and e.pressed and e.keycode == 27: return false
     true
@@ -49,7 +55,7 @@ fn main() -> i64:
         print "error: no window could be opened; partdown view <file> --out <file.ppm> draws into a file"
         return 1
     val gui = made.unwrap()
-    val closing = Closing(asked: false)
+    val closing = Closing(held: None)
     v.watch_with(\: still_wanted(gui, v, closing))
     print "drag an edge: change its value; click: select; Enter: type a value; Ctrl+Z, Ctrl+Y, Ctrl+S: undo, redo, save"
     print "draw: B rectangle, O circle or hole, P outline through corners; drag a corner to move it"
@@ -63,9 +69,9 @@ fn main() -> i64:
     while open:
         var polled = 0
         while open and polled < 256:
-            val e = gui.poll_event()
+            val e = closing.next(gui)
             polled = polled + 1
-            if e.kind == GUI_EVT_NONE and not closing.asked: break
+            if e.kind == GUI_EVT_NONE: break
             idle = 0
             val at = gui.scale_pointer_to_surface(e.x, e.y, WIDE, TALL)
             var close = false
@@ -89,9 +95,6 @@ fn main() -> i64:
             elif e.kind == GUI_EVT_KEYBOARD and e.pressed:
                 close = not v.key(e.keycode, (e.mods & 10) != 0, (e.mods & 1) != 0)
                 dirty = true
-            if closing.asked:
-                closing.asked = false
-                close = true
             if close:
                 # The first time only a warning, when there is something to lose.
                 if v.unsaved() and not leaving:
