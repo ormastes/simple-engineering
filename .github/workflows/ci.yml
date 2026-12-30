@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+    # A version tag publishes the package as a pre-release.
+    tags: ['v*-pre.*']
   pull_request:
     branches: [main]
   schedule:
@@ -85,6 +87,7 @@ jobs:
           [ -n "$simple_bin" ] && [ -x "$simple_bin" ] || { echo "ERROR: simple binary not found" >&2; exit 1; }
           "$simple_bin" --version
           echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       # Interpreted, half of the specs need more than the 16 GB of this machine,
       # and std.spec does not build natively. See scripts/native_specs.shs.
@@ -142,3 +145,57 @@ jobs:
           sh scripts/native_specs.shs native_specs $specs
           build src/native_specs/main.spl build/specs
           ./build/specs
+
+      # The program that passed the specs, tried where nothing else is installed.
+      - name: Pack the workbench and try it in a clean container
+        env:
+          COMPILER: ${{ steps.sdk.outputs.tag }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^  version: *//p' package.sdn)
+          case "$GITHUB_REF" in refs/tags/*)
+            case "$GITHUB_REF_NAME" in "v$version-pre."*) version=${GITHUB_REF_NAME#v} ;;
+              *) echo "::error::tag $GITHUB_REF_NAME is not a pre-release of version $version"; exit 1 ;; esac ;;
+          esac
+          pack=$(sh scripts/package_linux.shs build/workbench "$version" "$COMPILER" "$(git -C _simple_stdlib rev-parse HEAD)" build/package)
+          cat "${pack%.tar.gz}/README.txt"
+          docker run --rm --network none -v "$PWD/build/package:/pack:ro" -v "$PWD/scripts:/scripts:ro" ubuntu:24.04 sh -euc '
+            cd /tmp && (cd /pack && sha256sum -c ./*.sha256) && tar -xzf /pack/*.tar.gz && cd simple-engineering-*
+            ./bin/simple-engineering partdown check examples/gauge.part
+            ./bin/simple-engineering partdown build examples/gauge.part --set width=72 --out gauge.step --out gauge.3mf --out gauge.stl
+            ./bin/simple-engineering partdown build examples/linkage/plate_and_lever.partdown.sdn --out linkage.step
+            ./bin/simple-engineering partdown preview examples/cut_corners.partdown.sdn --view views --out views.svg
+            ./bin/simple-engineering partdown new mine.partdown.sdn
+            for f in gauge.step gauge.3mf gauge.stl linkage.step views.svg mine.partdown.sdn; do [ -s "$f" ]; done
+            grep -m1 "model name" /proc/cpuinfo
+            for n in 100 1000; do sh /scripts/check_times.shs ./bin/simple-engineering "$n" 40; done'
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-package
+          path: |
+            build/package/*.tar.gz
+            build/package/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish the pre-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-package
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sha256sum -c ./*.sha256
+          tar -xzOf ./*.tar.gz --wildcards '*/README.txt' > notes.txt
+          { echo '```text'; cat notes.txt; echo '```'; } > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "Simple Engineering ${GITHUB_REF_NAME#v} for Linux x86-64 (pre-release)" --notes-file notes.md ./*.tar.gz ./*.sha256

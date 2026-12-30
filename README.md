@@ -2,9 +2,9 @@
 
 CAD/CAE, electronic design, factory and simulation applications for the [Simple](https://github.com/ormastes/simple) language.
 
-**Status: early source, headless only.** Commands in a script create drawings, plate parts, assemblies, simulated machining and a hashed release bundle. There is no graphical editor and no installable package. No output can run a machine.
+**Status: early.** Commands in a script create drawings, plate parts, assemblies, simulated machining and a hashed release bundle. Parts written as text also have a linked view of text, sketch and solid; there is no other graphical editor. The command line is packed for Linux x86-64 as a [pre-release](https://github.com/ormastes/simple-engineering/releases); the window has to be built from source. No output can run a machine.
 
-**Evidence level: unit and script tests only.** CI builds the program and every spec natively with the released Simple compiler on Linux x86-64 and runs them. During development the specs also run on the bootstrap seed on Windows x86-64. There is no installed package, and nothing has been measured for speed or checked on a real machine.
+**Evidence level: unit and script tests, and a few checks by hand** (listed in [docs/partdown.md](docs/partdown.md)). CI builds the program and every spec natively with the released Simple compiler on Linux x86-64 and runs them. During development the specs also run on the bootstrap seed on Windows x86-64. CI also runs the packed program in a clean Ubuntu 24.04 container. Nothing has been checked on a real machine tool or printer.
 
 ## What works
 
@@ -39,7 +39,7 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 | General B-rep solids, booleans, fillets, chamfers | Needs a geometry provider; none is connected |
 | STEP import, and STEP export of plate parts and scripts | Needs a geometry provider. `partdown` writes STEP for its own prisms and cylinders only |
 | DWG | Needs a licensed DWG library; use DXF |
-| Graphical editor, selection, grips | Not built; `snap` is a query only |
+| Graphical editor for drawings, selection, grips | Not built; `snap` is a query only. Parts as text have the linked view |
 | Machine programs | Deliberately absent |
 | PCB, RTL, CAE solvers, factory and vehicle workflows | Planned, no code here |
 

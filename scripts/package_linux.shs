@@ -1,0 +1,40 @@
+#!/bin/sh
+# Packs the workbench built by CI.
+#
+# usage: sh scripts/package_linux.shs <workbench> <version> <compiler release> <library commit> <out folder>
+set -eu
+bench=$1; version=$2; compiler=$3; library=$4; out=$5
+name=simple-engineering-$version-linux-x86_64
+rm -rf "$out/$name"; mkdir -p "$out/$name/bin" "$out/$name/docs" "$out/$name/examples"
+cp "$bench" "$out/$name/bin/simple-engineering"; chmod 755 "$out/$name/bin/simple-engineering"
+cp LICENSE "$out/$name/"
+cp docs/partdown.md "$out/$name/docs/"
+cp -R test/fixtures/partdown/linkage "$out/$name/examples/"
+for f in gauge.part gauge.partdown.sdn cut_corners.partdown.sdn held_outline.partdown.sdn; do cp "test/fixtures/partdown/$f" "$out/$name/examples/"; done
+glibc=$(grep -aoE 'GLIBC_[0-9]+\.[0-9]+' "$bench" | sort -t_ -k2 -Vu | tail -n 1)
+[ -n "$glibc" ] || { echo "ERROR: cannot tell the C library that $bench needs" >&2; exit 1; }
+cat > "$out/$name/README.txt" <<EOF
+Simple Engineering $version for Linux x86-64: a pre-release
+
+The command-line workbench: parts written as text, drawings, and exports to
+STEP, 3MF, STL, SVG and DXF. The drawing window is not in this package.
+
+Needs glibc ${glibc#GLIBC_} or newer (built on Ubuntu 24.04). No installation:
+
+  ./bin/simple-engineering partdown check examples/gauge.part
+  ./bin/simple-engineering partdown build examples/gauge.part --set width=72 --out gauge.step
+  ./bin/simple-engineering partdown preview examples/cut_corners.partdown.sdn --view views --out views.svg
+
+docs/partdown.md describes the format and its limits. "simple run src/main.spl"
+there is bin/simple-engineering here.
+
+Check a part in your CAD program before you make it. Only the checks named in
+docs/partdown.md have been made.
+
+Built from $(git rev-parse HEAD)
+with compiler $compiler and the library of ormastes/simple at $library.
+Source: https://github.com/ormastes/simple-engineering (Apache-2.0)
+EOF
+tar -C "$out" --owner=0 --group=0 --numeric-owner -czf "$out/$name.tar.gz" "$name"
+(cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+echo "$out/$name.tar.gz"
