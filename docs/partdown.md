@@ -118,7 +118,7 @@ A new process for each command, on an Apple M5 Max with macOS, 2026-12-30, from 
 
 In the linked view, one step of a drag recomputes sketch and body in about 1 ms, and drawing 1440x860 points takes about 90 ms (mean of ten, on the same machine under load). That is inside the 120 ms for an edit, but not within one frame of a 60 Hz screen. CI prints the times of `check` on its shared Linux x86-64 machine for comparison.
 
-Labels and comments in other scripts take the same time. The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on Linux x86-64; that was not measured.
+Labels and comments in other scripts take the same time. The table is older than the present word scanner. With it, `check` at 1,000 steps takes 80 ms instead of 94 ms (medians, both measured side by side on 2026-12-30 with other work running). The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on Linux x86-64; that was not measured.
 
 ## Limits
 

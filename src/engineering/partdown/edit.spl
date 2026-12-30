@@ -7,7 +7,7 @@
 # accepted.
 
 use engineering.core.slices.{part}
-use engineering.partdown.tokens.{TokenKind, characters, tokenize, is_kind, is_name}
+use engineering.partdown.tokens.{NAME_WORD, END_WORD, characters, tokenize, is_kind, is_name}
 use engineering.partdown.expression.{Expr, Cursor, NATIVE_UNITS, SOURCE_UNITS, renamed_expression, expression_text}
 use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, SOURCE_FORMAT, graph_text, find_step, source_revision}
 use engineering.partdown.write.{sdn_value, sdn_list}
@@ -102,7 +102,7 @@ fn read_value(raw: text, units: [text]) -> Result<NewValue, text>:
         val got = c.expression()
         if got.is_err(): return Err(got.unwrap_err().message)
         exprs = [got.unwrap()]
-    if not is_kind(c.now(), TokenKind.End): return Err("unexpected text after the value")
+    if not is_kind(c.now(), END_WORD): return Err("unexpected text after the value")
     Ok(NewValue(exprs: exprs, is_list: is_list))
 
 # `target` is a parameter or value name, "step.key" or "sketch.shape.key".
@@ -160,9 +160,9 @@ fn source_region(source: text, s: Step, line: i64, key: text) -> Result<Region?,
     val words = tokenize(source, 1)
     if words.is_err(): return Err(words.unwrap_err().message)
     val c = Cursor.over(words.unwrap(), SOURCE_UNITS)
-    while c.now().line < line and not is_kind(c.now(), TokenKind.End): c.step()
+    while c.now().line < line and not is_kind(c.now(), END_WORD): c.step()
     val simple = s.op == "param" or s.op == "let"
-    while not is_kind(c.now(), TokenKind.End):
+    while not is_kind(c.now(), END_WORD):
         if simple and c.take("="): break
         val next = c.ahead(1)
         if not simple and c.sees_word(key) and next.value == ":":
@@ -171,7 +171,7 @@ fn source_region(source: text, s: Step, line: i64, key: text) -> Result<Region?,
             break
         if c.now().line > line + 64: return Ok(None)
         c.step()
-    if is_kind(c.now(), TokenKind.End): return Ok(None)
+    if is_kind(c.now(), END_WORD): return Ok(None)
     val start = c.now()
     var problem = ""
     if c.sees("["):
@@ -241,7 +241,7 @@ fn renamed_source(source: text, old: text, new_name: text) -> Result<text, text>
     var i = tokens.len() - 1
     while i >= 0:
         val t = tokens[i]
-        if is_kind(t, TokenKind.Name) and t.value == old:
+        if is_kind(t, NAME_WORD) and t.value == old:
             val declared = i > 0 and tokens[i - 1].value == "param"
             val labels = tokens[i + 1].value == ":" and not declared
             val member = i > 0 and tokens[i - 1].value == "."

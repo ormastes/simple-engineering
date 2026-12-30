@@ -5,7 +5,7 @@
 # each construct. Lengths are millimetres and angles degrees.
 
 use engineering.core.units.{LengthUnit}
-use engineering.partdown.tokens.{Token, TokenKind, SourceError, tokenize, is_kind, token_text}
+use engineering.partdown.tokens.{Token, NAME_WORD, QUOTED_WORD, SYMBOL_WORD, END_WORD, SourceError, tokenize, is_kind, token_text}
 use engineering.partdown.expression.{Expr, Cursor, SOURCE_UNITS}
 use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, SOURCE_FORMAT, STEP_LIMIT, rules_for, step_allowed, checked_args, word_arg, expr_arg, failure, notice}
 
@@ -55,7 +55,7 @@ fn range_args(c: Cursor) -> Result<[Arg], SourceError>:
 fn skip_statement(c: Cursor):
     var depth = 0
     var line = c.now().line
-    while not is_kind(c.now(), TokenKind.End):
+    while not is_kind(c.now(), END_WORD):
         val t = c.now()
         if depth == 0 and (t.line > line or c.sees("\}")): return
         if c.sees("(") or c.sees("[") or c.sees("\{"):
@@ -75,7 +75,7 @@ fn call_args(c: Cursor, op: text) -> Result<Given, SourceError>:
     while not c.sees(")"):
         var key = ""
         val next = c.ahead(1)
-        if is_kind(c.now(), TokenKind.Name) and is_kind(next, TokenKind.Symbol) and next.value == ":":
+        if is_kind(c.now(), NAME_WORD) and is_kind(next, SYMBOL_WORD) and next.value == ":":
             key = c.name()?
             c.step()
         elif position < rules.len() and rules[position].required:
@@ -104,7 +104,7 @@ fn call_args(c: Cursor, op: text) -> Result<Given, SourceError>:
 
 fn skip_value(c: Cursor):
     var depth = 0
-    while not is_kind(c.now(), TokenKind.End):
+    while not is_kind(c.now(), END_WORD):
         if depth == 0 and (c.sees(",") or c.sees(")")): return
         if c.sees("(") or c.sees("[") or c.sees("\{"):
             depth = depth + 1
@@ -134,7 +134,7 @@ fn read_param(c: Cursor) -> Result<Built, SourceError>:
     if c.sees_word("in"):
         c.step()
         args = args + range_args(c)?
-    if is_kind(c.now(), TokenKind.Quoted): args.push(word_arg("label", c.quoted()?))
+    if is_kind(c.now(), QUOTED_WORD): args.push(word_arg("label", c.quoted()?))
     Ok(built("param", Given(args: args, unsupported: ""), []))
 
 fn read_sketch(c: Cursor) -> Result<Built, SourceError>:
@@ -157,7 +157,7 @@ fn read_sketch(c: Cursor) -> Result<Built, SourceError>:
         val line = c.now().line
         val id = c.name()?
         c.expect_symbol("=")?
-        val op = if is_kind(c.now(), TokenKind.Name): c.now().value else: "expression"
+        val op = if is_kind(c.now(), NAME_WORD): c.now().value else: "expression"
         val next = c.ahead(1)
         if (op != "rect" and op != "circle") or next.value != "(":
             unsupported = "shape {op} is not supported"
@@ -197,7 +197,7 @@ fn read_use(c: Cursor) -> Result<Built, SourceError>:
 
 # The part of a statement after its name and "=".
 fn read_call(c: Cursor, wanted: [text]) -> Result<Built, SourceError>:
-    val op = if is_kind(c.now(), TokenKind.Name): c.now().value else: "expression"
+    val op = if is_kind(c.now(), NAME_WORD): c.now().value else: "expression"
     val next = c.ahead(1)
     if not wanted.contains(op) or next.value != "(":
         skip_statement(c)
@@ -238,7 +238,7 @@ fn design_body(c: Cursor) -> Result<Design, SourceError>:
         val first = c.at
         val line = c.now().line
         val word = c.name()?
-        if word == "material" and kind == "part" and is_kind(c.now(), TokenKind.Quoted):
+        if word == "material" and kind == "part" and is_kind(c.now(), QUOTED_WORD):
             material = c.quoted()?
             if c.sees("("):
                 skip_statement(c)
@@ -250,14 +250,14 @@ fn design_body(c: Cursor) -> Result<Design, SourceError>:
             continue
         var id = word
         var done = source_refused(word, "")
-        if word == "param" and is_kind(c.now(), TokenKind.Name):
+        if word == "param" and is_kind(c.now(), NAME_WORD):
             id = c.name()?
             done = read_param(c)?
-        elif word == "sketch" and is_kind(c.now(), TokenKind.Name):
+        elif word == "sketch" and is_kind(c.now(), NAME_WORD):
             id = c.name()?
             if not c.sees_word("on"): return Err(c.failure("expected on, found {token_text(c.now())}"))
             done = read_sketch(c)?
-        elif ["let", "use", "frame", "joint"].contains(word) and is_kind(c.now(), TokenKind.Name):
+        elif ["let", "use", "frame", "joint"].contains(word) and is_kind(c.now(), NAME_WORD):
             id = c.name()?
             c.expect_symbol("=")?
             if word == "use":
@@ -282,5 +282,5 @@ fn design_body(c: Cursor) -> Result<Design, SourceError>:
             steps.push(Step(id: id, op: "opaque", args: [], shapes: [], line: line, source: joined(c.tokens, first, c.at)))
         else: steps.push(Step(id: id, op: done.op, args: done.args, shapes: done.shapes, line: line, source: ""))
     c.expect_symbol("\}")?
-    if not is_kind(c.now(), TokenKind.End): return Err(c.failure("one file holds one {kind}"))
+    if not is_kind(c.now(), END_WORD): return Err(c.failure("one file holds one {kind}"))
     Ok(Design(format: SOURCE_FORMAT, kind: kind, name: name, material: material, unit: LengthUnit.Millimetre, steps: steps, notes: notes))
