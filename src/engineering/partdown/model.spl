@@ -308,6 +308,13 @@ fn bind_shape(b: Binder, step: Step, shape: ShapeStep) -> Outline?:
         return None
     Some(Outline(id: shape.id, edge: HatchLoop.Disc(center.unwrap(), ExactLength(nm: if by_radius: nm else: nm / 2))))
 
+# A loop and no lambda, for the same reason as in mech/views.spl.
+fn all_in_corners(points: [Point2], box: [i64]) -> bool:
+    for p in points:
+        if p.x.nm != box[0] and p.x.nm != box[2]: return false
+        if p.y.nm != box[1] and p.y.nm != box[3]: return false
+    true
+
 val CORNER_LIMIT = 1000
 
 fn ring_error(ring: [Point2]) -> text:
@@ -413,7 +420,7 @@ fn bind_chamfer(b: Binder, step: Step, solids: [Solid]) -> Solid?:
         case HatchLoop.Ring(points):
             # ponytail: other outlines need the angle of each corner.
             val box = outline_box(body.outline.edge)
-            if points.len() != 4 or points.filter(\p: (p.x.nm != box[0] and p.x.nm != box[2]) or (p.y.nm != box[1] and p.y.nm != box[3])).len() > 0:
+            if points.len() != 4 or not all_in_corners(points, box):
                 b.report("PD-UNSUPPORTED", "only the corners of a rectangle along the sketch axes can be cut, once", step)
                 return None
             if size.is_none(): return None
