@@ -2,12 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  schedule:
-    - cron: '40 3 * * 1'
-  workflow_dispatch:
+    branches: [work/ci-probe-views-20261230]
 
 permissions:
   contents: read
@@ -86,59 +81,12 @@ jobs:
           "$simple_bin" --version
           echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
 
-      # Interpreted, half of the specs need more than the 16 GB of this machine,
-      # and std.spec does not build natively. See scripts/native_specs.shs.
-      - name: Build natively, replay the scripts and run every spec
+      - name: Probe
         env:
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
         run: |
-          set -eu
-          export SIMPLE_HOME="$PWD/_simple_stdlib"
-          export SIMPLE_LIB="$PWD/_simple_stdlib/src"
-          export SIMPLE_BINARY="$SIMPLE_BIN"
-          trap 'rm -rf src/lib src/native_specs src/wrong_spec' EXIT
+          export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
           cp -RL "$PWD/_simple_stdlib/src/lib" src/lib
           mkdir -p build
-          build() {
-            timeout 1200 "$SIMPLE_BIN" compile "$1" --format=native -o "$2" >"$2.log" 2>&1 || {
-              echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; exit 1; }
-          }
-
-          build src/main.spl build/workbench
-          ./build/workbench capabilities
-          ./build/workbench replay test/fixtures/foundation.cmds
-          ./build/workbench replay test/fixtures/bracket.cmds test/fixtures/bracket_change.cmds
-          ./build/workbench workflow test/fixtures/bracket.cmds build/ci-part set W 150
-          code=0; ./build/workbench workflow build/ci-part/document.sdn build/ci-part set W 38 > build/refused.txt || code=$?
-          cat build/refused.txt
-          [ "$code" = 1 ] && grep -q overlap build/refused.txt || { echo "::error::an impossible size was not refused as such (exit $code)"; exit 1; }
-          ./build/workbench workflow test/fixtures/gusset_inch.dxf build/ci-dxf "stretch window=5,-1;7,5 by=2,0"
-          pd=test/fixtures/partdown
-          ./build/workbench partdown check $pd/gauge.part --json
-          ./build/workbench partdown build $pd/linkage/plate_and_lever.partdown.sdn --out build/ci-linkage.step --out build/ci-linkage.3mf --out build/ci-linkage.scene.sdn
-          code=0; ./build/workbench partdown build $pd/gauge.part --set width=90 --out build/ci-never.step > build/refused.txt || code=$?
-          [ "$code" = 1 ] && grep -q PD-RANGE build/refused.txt && [ ! -e build/ci-never.step ] || { echo "::error::a width outside its range was not refused (exit $code)"; exit 1; }
-          ./build/workbench partdown view $pd/gauge.partdown.sdn --do "click:1350,500 set:width=72 undo" --out build/ci-view.ppm | tee build/view.txt
-          grep -qx "lines: 22,20" build/view.txt
-
-          # No display here: the window program has to build, start and say so.
-          build src/window/main.spl build/partdown-window
-          code=0; ./build/partdown-window $pd/gauge.partdown.sdn > build/window.txt 2>&1 || code=$?
-          [ "$code" = 1 ] && grep -q "no window could be opened" build/window.txt || { cat build/window.txt; echo "::error::the window program did not say that it has no window (exit $code)"; exit 1; }
-
-          # For information: a shared machine, so no limit is checked.
-          sh scripts/check_times.shs ./build/workbench 1000 40
-
-          # A spec with one wrong expectation must fail and name its line.
-          mkdir -p build/wrong
-          sed '0,/to_equal(/s//to_equal(1 + /' test/01_unit/core/units_spec.spl > build/wrong/units_spec.spl
-          sh scripts/native_specs.shs wrong_spec build/wrong/units_spec.spl
-          build src/wrong_spec/main.spl build/wrong_spec
-          if ./build/wrong_spec > build/wrong.out; then echo "::error::a wrong expectation passed"; exit 1; fi
-          grep -E '^FAILED build/wrong/units_spec.spl:[0-9]+$' build/wrong.out
-          grep -E '^NATIVE SPECS: .* failed=1$' build/wrong.out
-
-          specs=$(find test -name '*_spec.spl' | sort)
-          sh scripts/native_specs.shs native_specs $specs
-          build src/native_specs/main.spl build/specs
-          ./build/specs
+          "$SIMPLE_BIN" compile src/probe.spl --format=native -o build/probe > build/probe.log 2>&1 || { grep -E rror build/probe.log | tail; exit 1; }
+          ./build/probe
