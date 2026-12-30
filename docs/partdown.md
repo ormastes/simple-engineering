@@ -33,8 +33,8 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 | `let` | yes | observed |
 | planes `xy`, `xz`, `yz` with an offset | X-Y with normal +Z, X-Z with normal -Y, Y-Z with normal +X; the offset follows the normal | observed |
 | `rect`, full sides about `center`; `circle` with `d` or `r` | yes; the first two sides are positional, the centre defaults to the origin | observed |
-| `corner: {at: [x, y]}`, three or more in a sketch | one closed outline through the corners in their order, counterclockwise; it may go in and out but not cross itself | own to the SDN form: writing `.part` source is refused |
-| `constraints:` of a sketch: `horizontal: {a, b}`, `vertical: {a, b}`, `distance: {a, b, value}` | hold two corners level, upright or a distance apart; a value may use parameters. `origin` names the origin of the sketch, so no corner can be called that. The written places are where solving starts. Level, upright and straight distances are exact; a slanted distance is within 2 nm. A contradiction is `PD-CONSTRAINT` on its line, a constraint that adds nothing is the warning `PD-REDUNDANT`, and what is left free is reported. At most 50 corners and 100 constraints | own to the SDN form: writing `.part` source is refused |
+| `corner: {at: [x, y]}`, three or more in a sketch | one closed outline through the corners in their order, counterclockwise; it may go in and out but not cross itself. `through: [x, y]` beside `at` makes the edge to the next corner an arc that runs through that point; at most 40 arcs. The body is exact in STEP; its three views and sections need the geometry program | own to the SDN form: writing `.part` source is refused |
+| `constraints:` of a sketch: `horizontal: {a, b}`, `vertical: {a, b}`, `coincident: {a, b}`, `distance: {a, b, value}` | hold two corners level, upright, in one place (a corner on `origin`) or a distance apart; they move the ends of an arc, not the point it runs through; a value may use parameters. `origin` names the origin of the sketch, so no corner can be called that. The written places are where solving starts. Level, upright and straight distances are exact; a slanted distance is within 2 nm. A contradiction is `PD-CONSTRAINT` on its line, a constraint that adds nothing is the warning `PD-REDUNDANT`, and what is left free is reported. At most 50 corners and 100 constraints | own to the SDN form: writing `.part` source is refused |
 | `extrude` along the normal | yes, one for each part, from a sketch with one shape | observed |
 | `hole` through the body | from `.end`, or `.top` on XY; `at` is in sketch axes | observed; the axes of a bottom face are only inferred, so holes from there are refused |
 | `place` (frame) with origin, z, x | yes; without x, global X is used, or global Y when z is within 0.9 of X | default inferred |
@@ -96,7 +96,8 @@ The text is the only editable copy. `edit` replaces the characters of one value 
 | Enter, a value, Enter | changes the selected parameter, the diameter of a hole, the height of the body, the size of a chamfer, fillet or bevel or the angle of a joint; `at=[pitch, 4]` names another value of the same step |
 | B, O or P, then clicks in the sketch | draws a rectangle, a circle or an outline through corners, on a grid of 0.5 mm or 1/16 inch. A circle on the body is a hole. Anything else replaces the outline of the sketch; a part without one gets a sketch and a body. Each shape is one change |
 | drag a corner | moves it, when its place is written as two numbers |
-| L, U or D on a selected edge or corner | holds its ends level, upright or at a distance; D asks for the value. Two corners selected one after the other are taken as the pair, one corner alone is tied to the origin. The same key again takes L or U away, D with nothing typed takes the distance away. Drawing another outline drops the constraints of the old one |
+| L, U, N or D on a selected edge or corner | holds its ends level, upright, in one place or at a distance; N is for one corner, which it puts on the origin; D asks for the value. Two corners selected one after the other are taken as the pair, one corner alone is tied to the origin. The same key again takes L, U or N away, D with nothing typed takes the distance away. Drawing another outline drops the constraints of the old one |
+| E on a selected edge, a depth, Enter | makes it an arc that stands out by that much in its middle, or goes in with a minus; nothing typed or 0 makes it straight again |
 | M on a selected face, then click others | the distance or angle to each, or the diameter of a round face; M on the same face ends it |
 | Ctrl+Z, Ctrl+Y, Ctrl+S (or Cmd) | undo, redo, save |
 | drag, wheel, 1-7, F, X Y Z, [ ], C, H, I, A, W on the part | turn, zoom, standard views, fit, section, move it, no section, hide, isolate, show all, wider selection |
@@ -110,11 +111,11 @@ simple compile src/window/main.spl --format=native -o build/partdown-window
 SIMPLE_SPL_WINIT_PATH=<libspl_winit of the SDK> build/partdown-window part.partdown.sdn
 ```
 
-`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload`, `measure`, `draw:box`, `draw:circle`, `draw:corners`, `finish`, `horizontal`, `vertical`, `distance:<value>` and the words of `simple model3d view`.
+`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload`, `measure`, `draw:box`, `draw:circle`, `draw:corners`, `finish`, `horizontal`, `vertical`, `coincident`, `distance:<value>`, `bend:<depth>` and the words of `simple model3d view`.
 
 `partdown new <file.partdown.sdn>` writes an empty part to draw in. Shapes are drawn only in the SDN form. The three-view drawing of an outline with hidden edges needs the geometry program; sketch and section drawings take every outline.
 
-Not there yet: arcs, and constraints other than these three.
+Not there yet: constraints between arcs or on their radius, and chamfered corners of an outline with arcs.
 
 ## How it was checked
 

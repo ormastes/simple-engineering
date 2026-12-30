@@ -6,6 +6,7 @@ use engineering.core.units.{LengthUnit, length_mm, unit_nm, unit_name, format_de
 use engineering.core.geom.{round_nm}
 use engineering.drafting.hatch.{HatchLoop}
 use engineering.partdown.model.{Solid, world_mm, world_direction, cross}
+use engineering.partdown.arc.{arc_at}
 use engineering.partdown.assembly.{Pose, move_point, turn_vector}
 
 # A plane with a point and its normal, or a round face with a point on its
@@ -36,6 +37,7 @@ fn local_surface(s: Solid, face: text) -> Surface?:
         case HatchLoop.Ring(points):
             for k in 0..points.len():
                 if face != s.sides[k]: continue
+                if val arc = arc_at(s.outline, points, k): return Some(Surface(round: true, point: world_mm(s.basis, arc.x, arc.y, 0.0), way: up, radius: arc.radius))
                 val a = points[k]
                 val b = points[(k + 1) % points.len()]
                 val du = length_mm(b.x) - length_mm(a.x)

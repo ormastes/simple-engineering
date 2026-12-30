@@ -8,6 +8,7 @@ use std.common.math.special.{sqrt_f64, sin_f64, cos_f64}
 use engineering.core.units.{length_mm}
 use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.part.{PI}
+use engineering.partdown.arc.{arc_at, arc_points, arc_pieces}
 use engineering.partdown.model.{Solid, world_mm}
 
 struct FlatPoint:
@@ -153,9 +154,18 @@ pub fn solid_mesh(s: Solid, tolerance: f64) -> Result<Mesh, text>:
     var deviation = 0.0
     var rings: [[i64]] = []
     var names: [text] = []
+    # Where the points of each side begin.
+    var starts: [i64] = []
     match s.outline.edge:
         case HatchLoop.Ring(points):
-            for p in points: flat.push(FlatPoint(x: length_mm(p.x), y: length_mm(p.y)))
+            for k in 0..points.len():
+                starts.push(flat.len())
+                flat.push(FlatPoint(x: length_mm(points[k].x), y: length_mm(points[k].y)))
+                if val a = arc_at(s.outline, points, k):
+                    val full = circle_segments(a.radius, tolerance)
+                    if sagitta(a.radius, full) > deviation:
+                        deviation = sagitta(a.radius, full)
+                    for p in arc_points(a, arc_pieces(a, full)): flat.push(FlatPoint(x: p[0], y: p[1]))
         case HatchLoop.Disc(c, r):
             val n = circle_segments(length_mm(r), tolerance)
             deviation = sagitta(length_mm(r), n)
@@ -188,7 +198,11 @@ pub fn solid_mesh(s: Solid, tolerance: f64) -> Result<Mesh, text>:
     val up = s.basis.name == "xy"
     var faces = [MeshFace(name: "{s.feature}." + (if up: "top" else: "end"), corners: upper), MeshFace(name: "{s.feature}." + (if up: "bottom" else: "start"), corners: lower)]
     if s.sides.len() > 1:
-        for k in 0..s.sides.len(): faces.push(MeshFace(name: s.sides[k], corners: wall(rings[0], k, n)))
+        starts.push(rings[0].len())
+        for k in 0..s.sides.len():
+            var corners: [i64] = []
+            for i in starts[k]..starts[k + 1]: corners = corners + wall(rings[0], i, n)
+            faces.push(MeshFace(name: s.sides[k], corners: corners))
     else: faces.push(MeshFace(name: s.sides[0], corners: walls(rings[0], n)))
     for k in 0..names.len(): faces.push(MeshFace(name: names[k], corners: walls(rings[k + 1], n)))
     Ok(Mesh(points: points, faces: faces, deviation: deviation))

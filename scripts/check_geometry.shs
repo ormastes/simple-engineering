@@ -68,6 +68,15 @@ volume rim 11279.962
 volume rim 11353.795 --set size=0.5
 part sink '    - id: sunk\n      bevel: {face: "blank.top", with: "bore.wall", size: 0.5}\n'
 volume sink 11376.141
+# An outline with an arc outwards and one inwards, against the closed form
+# and through the STEP file.
+cp test/fixtures/partdown/arcs.partdown.sdn "$dir/arcs.partdown.sdn"
+volume arcs 4106.599
+volume arcs 3097.785 --set half=8
+PARTDOWN_GEOMETRY=$program "$bench" partdown build "$dir/arcs.partdown.sdn" --out "$dir/arcs.step" > "$dir/out" || { cat "$dir/out" >&2; bad "the outline with arcs is not built"; }
+"$program" measure "$dir/arcs.step" > "$dir/out" || bad "the STEP file with arcs is not read"
+grep -q "^volume	4106.5985929" "$dir/out" || { cat "$dir/out" >&2; bad "the STEP file with arcs has another volume"; }
+checked=$((checked + 1))
 # Two steps: the corner is round when the rim is cut, so its bevel turns.
 part both '    - id: soft\n      fillet: {face: "blank.side0", with: "blank.side1", size: 2}\n    - id: edge\n      bevel: {face: "blank.top", size: 0.5}\n    - id: again\n      fillet: {face: "blank.bottom", with: "bore.wall", size: 0.3}\n'
 PARTDOWN_GEOMETRY=$program "$bench" partdown check "$dir/both.partdown.sdn" --geometry > "$dir/out" || { cat "$dir/out"; bad "both does not check"; }

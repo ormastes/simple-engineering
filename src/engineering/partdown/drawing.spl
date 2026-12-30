@@ -12,7 +12,8 @@ use engineering.drafting.render.{dimension_shapes}
 use engineering.drafting.dxf_write.{write_dxf}
 use engineering.mech.views.{VISIBLE, HIDDEN, SIZES, plate_views}
 use engineering.mech.section.{SectionPlane, CUT_HATCH, plate_section, section_layers}
-use engineering.partdown.model.{PartModel, SketchModel, Solid, solid_plate, outline_box}
+use engineering.partdown.model.{PartModel, SketchModel, Solid, solid_plate}
+use engineering.partdown.arc.{ArcShape, outline_box, arc_at, has_arcs}
 use engineering.partdown.geometry.{Curve, Projection}
 use std.common.math.special.{sin_f64, cos_f64}
 
@@ -46,15 +47,21 @@ fn sketch_entities(s: SketchModel, solids: [Solid], step: i64) -> [Entity]:
     var out: [Entity] = []
     var box: [i64] = []
     for o in s.outlines:
-        val b = outline_box(o.edge)
+        val b = outline_box(o)
         if box.len() == 0:
             box = b
         else:
             box = [smaller_of(box[0], b[0]), smaller_of(box[1], b[1]), larger_of(box[2], b[2]), larger_of(box[3], b[3])]
-        val shape = match o.edge:
-            case HatchLoop.Ring(points): Shape.Polyline(points, true)
-            case HatchLoop.Disc(c, r): Shape.Circle(c, r)
-        out.push(drawing_entity(VISIBLE, "{s.id}.{o.id}", shape))
+        val own = "{s.id}.{o.id}"
+        match o.edge:
+            case HatchLoop.Disc(c, r): out.push(drawing_entity(VISIBLE, own, Shape.Circle(c, r)))
+            case HatchLoop.Ring(points):
+                if not has_arcs(o):
+                    out.push(drawing_entity(VISIBLE, own, Shape.Polyline(points, true)))
+                    continue
+                for k in 0..points.len():
+                    if val a = arc_at(o, points, k): out.push(drawing_entity(VISIBLE, own, arc_shape(a)))
+                    else: out.push(drawing_entity(VISIBLE, own, Shape.Line(points[k], points[(k + 1) % points.len()])))
     for body in solids:
         if body.sketch != s.id: continue
         for i in 0..body.holes.len():
@@ -65,6 +72,13 @@ fn sketch_entities(s: SketchModel, solids: [Solid], step: i64) -> [Entity]:
     out.push(drawing_entity(SIZES, s.id, Shape.Dimension(point_nm(box[0], box[1]), point_nm(box[2], box[1]), point_nm(0, box[1] - step), false)))
     out.push(drawing_entity(SIZES, s.id, Shape.Dimension(point_nm(box[2], box[1]), point_nm(box[2], box[3]), point_nm(box[2] + step, 0), true)))
     out
+
+# Counterclockwise, as DXF and the shapes of the workbench have it.
+fn arc_shape(a: ArcShape) -> Shape:
+    val end = a.start + a.sweep
+    Shape.Arc(point_nm(round_nm(a.x * 1000000.0), round_nm(a.y * 1000000.0)), ExactLength(nm: round_nm(a.radius * 1000000.0)), microdegrees(if a.sweep > 0.0: a.start else: end), microdegrees(if a.sweep > 0.0: end else: a.start))
+
+fn microdegrees(turn: f64) -> ExactAngle: ExactAngle(udeg: (round_nm(turn * 57295779.51308232) % 360000000 + 360000000) % 360000000)
 
 fn smaller_of(a: i64, b: i64) -> i64: if a < b: a else: b
 fn larger_of(a: i64, b: i64) -> i64: if a > b: a else: b
@@ -85,7 +99,7 @@ pub fn pick_sketch(m: PartModel, id: text) -> Result<SketchModel, text>:
 pub fn needs_projection(m: PartModel, view: View) -> bool:
     match view:
         case View.Sketch(_): false
-        case View.Section(_): m.finish.len() > 0
+        case View.Section(_): m.finish.len() > 0 or (m.solids.len() > 0 and solid_plate(m.solids[0], m.material).is_err())
         case View.ThreeViews: m.finish.len() > 0 or (m.solids.len() > 0 and view_entities(m, view, ExactLength(nm: 2500000)).is_err())
 
 fn curve_shape(c: Curve, dx: i64, dy: i64) -> Shape:

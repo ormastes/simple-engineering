@@ -162,7 +162,7 @@ fn read_shapes(v: SdnValue, index: LineIndex) -> Result<[ShapeStep], text>:
             for item in list:
                 val named = named_item(item)?
                 val line = rule_index.line_of(named.id)
-                if not is_constraint(named.op): return Err("constraint {named.op} is not supported; use horizontal, vertical or distance")
+                if not is_constraint(named.op): return Err("constraint {named.op} is not supported; use horizontal, vertical, coincident or distance")
                 out.push(ShapeStep(id: named.id, op: named.op, args: arguments(named.op, named.body, line)?, line: line))
             if rule_index.at > last: last = rule_index.at
         elif not rules.is_null(): return Err("constraints needs a list")
