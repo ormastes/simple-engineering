@@ -19,9 +19,9 @@ use engineering.drafting.entities.{Shape}
 use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.views.{VISIBLE}
 use engineering.partdown.quantity.{Quantity, quantity_text}
-use engineering.partdown.graph.{Design, Step, ShapeStep, Diagnostic, is_error, arg_exprs}
-use engineering.partdown.expression.{is_plain_number}
-use engineering.partdown.insert.{Drawn, insert_shape}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Diagnostic, is_error, arg_exprs, arg_word, is_constraint, find_step}
+use engineering.partdown.expression.{is_plain_number, expression_text}
+use engineering.partdown.insert.{Drawn, insert_shape, insert_constraint, remove_constraint, constraint_between}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, geometry_digest}
 use engineering.partdown.assembly.{Pose, JointState, read_design, bind_assembly, identity_pose, move_point, folder_of, file_of}
 use engineering.partdown.mesh.{Mesh, solid_mesh}
@@ -37,6 +37,7 @@ val INK: u32 = 0xFFE6ECF2
 val FAINT: u32 = 0xFF8296A8
 val MARK: u32 = 0xFFFFA030
 val ALARM: u32 = 0xFFFF6050
+val RULE: u32 = 0xFF7FD0A0
 val BODY: [u32] = [0xFF8FA9C4, 0xFFC9A36A, 0xFF8DB58A, 0xFFB58AA5, 0xFFA9A9B5, 0xFFC48F8F]
 val FIELD: u32 = 0xFF34495C
 val VIEW_FOV = 40.0
@@ -224,6 +225,10 @@ class LinkedView:
     selected: text
     # The face that distances are measured from, or "".
     base: text
+    # The selection before this one: two corners in a row can be constrained.
+    earlier: text
+    # Enter gives a distance and not a value of the selection.
+    asking: bool
     # Why the text cannot be shown, "" when it can.
     problem: text
     status: text
@@ -246,7 +251,7 @@ class LinkedView:
         val made = make_picture(path, session.source, session.revision(), [], None)
         if made.is_err(): return Err("{path}: {made.unwrap_err()}")
         val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
-        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", problem: "", status: "click a face, an edge, a line or a value", typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
+        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: false, problem: "", status: "click a face, an edge, a line or a value", typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
 
     fn unsaved() -> bool: self.session.source != self.disk
     fn seen() -> Picture: self.trial ?? self.picture
@@ -322,11 +327,16 @@ class LinkedView:
         var out = [line_of(self.picture.design, step)]
         for e in self.picture.edges:
             if (e.name == self.selected or e.corner == self.selected) and not out.contains(e.line): out.push(e.line)
+        val ends = self.ends()
+        for rule in self.rules():
+            if ends.len() == 2 and ends.contains(arg_word(rule.args, "a")) and ends.contains(arg_word(rule.args, "b")): out.push(rule.line)
         for j in self.picture.joints:
             if step_of(j.child) == step: out.push(line_of(self.picture.design, j.id))
         out
 
     me select(name: text):
+        self.earlier = self.selected
+        self.asking = false
         self.selected = name
         self.typing = false
         self.status = if name == "": "nothing there" else: "{name}, line {self.lines().map(\n: "{n}").join(" and ")}"
@@ -414,6 +424,46 @@ class LinkedView:
                 line = line + "  [{format_decimal(j.low.udeg, MICRODEG, 6)} to {format_decimal(j.high.udeg, MICRODEG, 6)}]"
             out.push(line)
         out
+
+    # ---- constraints ----
+
+    # The sketch in the panel, or "".
+    fn sketch_name() -> text: if val s = pick_sketch(self.picture.model, "").ok(): s.id else: ""
+
+    fn rules() -> [ShapeStep]:
+        val name = self.sketch_name()
+        if name == "": return []
+        find_step(self.picture.design, name).unwrap().shapes.filter(\r: is_constraint(r.op))
+
+    # The names of the corners at the ends of the selected edge, or [].
+    fn ends() -> [text]:
+        val ring = self.picture.edges.filter(\e: e.corner != "")
+        for i in 0..ring.len():
+            if ring[i].name == self.selected: return [bare(ring[i].corner), bare(ring[(i + 1) % ring.len()].corner)]
+        []
+
+    # What a constraint is put on: the ends of an edge, the last two corners
+    # selected, or one corner and the origin.
+    fn pair() -> Result<[text], text>:
+        val ends = self.ends()
+        if ends.len() == 2: return Ok(ends)
+        val corners = self.picture.edges.filter(\e: e.corner != "").map(\e: e.corner)
+        if corners.len() == 0: return Err("only an outline through corners takes constraints; P draws one")
+        if not corners.contains(self.selected): return Err("select an edge, or one or two corners")
+        if corners.contains(self.earlier) and self.earlier != self.selected: Ok([bare(self.earlier), bare(self.selected)]) else: Ok(["origin", bare(self.selected)])
+
+    # Adds a constraint. One that is there already is taken away, and a
+    # distance gets the new value; without a value it is taken away.
+    me constrain(op: text, value: text) -> Result<text, text>:
+        val on = self.pair()?
+        val sketch = self.sketch_name()
+        val old = constraint_between(self.picture.design, sketch, op, on[0], on[1])
+        if op == "distance" and value == "" and old == "": return Err("a distance needs a value")
+        if old != "" and value != "": return self.change("{sketch}.{old}.value", value)
+        val next = if old != "": remove_constraint(self.session.source, self.picture.design, sketch, old)? else: insert_constraint(self.session.source, self.picture.design, sketch, op, on[0], on[1], sized(value))?
+        val made = make_picture(self.path, next, "", [], Some(self.picture))?
+        self.session.commit(self.session.revision(), Ok(next))?
+        self.refresh("{on[0]} and {on[1]}: " + (if old != "": "no longer {op}" else: "{op} {value}".trim()) + "; {freedom_text(made)}")
 
     # ---- drawing ----
 
@@ -513,8 +563,11 @@ class LinkedView:
                 self.status = why
             case Ok(q):
                 self.trial = Some(q)
-                self.hand.param = value
-                self.status = "{self.hand.edge} at {value}"
+                val was = place_of(self.picture, self.hand.edge)
+                val now = place_of(q, self.hand.edge)
+                val held = same_place(was, now)
+                self.hand.param = if held: "" else: value
+                self.status = if held and not same_place(was, p): "the constraints hold {self.hand.edge}" else: "{self.hand.edge} at [{self.length(now.x.nm)}, {self.length(now.y.nm)}]"
 
     # ---- panels ----
 
@@ -743,6 +796,7 @@ class LinkedView:
     # of the body, the size of a chamfer, the angle of a joint, the place of a corner. "key=value" names another value of the same step.
     fn typed_target() -> (text, text):
         val step = step_of(self.selected)
+        if self.asking: return ("distance", self.typed.trim())
         val at = self.typed.index_of("=") ?? -1
         if at > 0: return ("{step}.{part(self.typed, 0, at).trim()}", part(self.typed, at + 1, self.typed.len()).trim())
         for e in self.picture.edges:
@@ -767,12 +821,15 @@ class LinkedView:
         if self.typing:
             if code == 27:
                 self.typing = false
+                self.asking = false
             elif code == 8:
                 self.typed = part(self.typed, 0, if self.typed.len() > 0: self.typed.len() - 1 else: 0)
             elif code == 13:
                 self.typing = false
                 val t = self.typed_target()
-                self.told(self.change(t.0, t.1))
+                if self.asking: self.told(self.constrain("distance", t.1))
+                else: self.told(self.change(t.0, t.1))
+                self.asking = false
             return true
         if command:
             if code == 90 and shift: self.told(self.redo())
@@ -802,6 +859,15 @@ class LinkedView:
             return true
         if code == 82: self.told(self.reload())
         elif code == 77: self.told(self.measure())
+        elif code == 76: self.told(self.constrain("horizontal", ""))
+        elif code == 85: self.told(self.constrain("vertical", ""))
+        elif code == 68:
+            match self.pair():
+                case Err(why): self.status = why
+                case Ok(_):
+                    self.asking = true
+                    self.typing = true
+                    self.typed = ""
         elif code == 66: self.told(self.draw_with("box"))
         elif code == 79: self.told(self.draw_with("circle"))
         elif code == 80: self.told(self.draw_with("corners"))
@@ -887,7 +953,32 @@ class LinkedView:
             else: put_circle(c, f, e, color, if on: 3 else: 2)
         for e in now.edges:
             if e.corner != "": c.fill(Area(x: across(f, e.a) - 3, y: down(f, e.a) - 3, w: 7, h: 7), if e.corner == self.selected: MARK else: INK)
+        self.draw_rules(c, f, now)
         self.draw_points(c, f)
+
+    # Each constraint between its two ends, and what is still free.
+    me draw_rules(c: Canvas, f: Fit, now: Picture):
+        val ring = now.edges.filter(\e: e.corner != "")
+        if ring.len() == 0: return
+        val a = self.sketch()
+        c.write(a.x + 8, a.y + a.h - self.row() - 4, freedom_text(now), FAINT, self.dots())
+        var used: [text] = []
+        for rule in find_step(now.design, self.sketch_name()).unwrap().shapes:
+            if not is_constraint(rule.op): continue
+            var x = 0
+            var y = 0
+            for end in [arg_word(rule.args, "a"), arg_word(rule.args, "b")]:
+                val p = place_of(now, "{self.sketch_name()}.{end}")
+                x = x + across(f, p)
+                y = y + down(f, p)
+            val sign = if rule.op == "horizontal": "H" elif rule.op == "vertical": "V" else: expression_text(arg_exprs(rule.args, "value")[0])
+            # Signs of one edge stand on each other, above it and on the inner
+            # side: the sizes of the outline are below and on the right.
+            val spot = "{x / 2},{y / 2}"
+            val level = used.filter(\u: u == spot).len()
+            used.push(spot)
+            val inner = if x / 2 > a.x + a.w / 2: 0 - 5 - sign.len() * 6 * self.dots() else: 5
+            c.write(x / 2 + inner, y / 2 - 4 - self.row() * (level + 1), sign, RULE, self.dots())
 
     # The shape being drawn, up to the pointer.
     me draw_points(c: Canvas, f: Fit):
@@ -906,6 +997,26 @@ class LinkedView:
             if r > 0: put_circle(c, f, Edge(name: "", line: 0, a: a, b: a, radius: r, corner: ""), MARK, 1)
         else:
             for i in 0..(all.len() - 1): put_line(c, f, all[i], all[i + 1], MARK, 1)
+
+fn bare(corner: text) -> text: part(corner, (corner.index_of(".") ?? -1) + 1, corner.len())
+
+# A distance with a name or unit in it is written in quotes.
+fn sized(value: text) -> text:
+    for i in 0..value.len():
+        if not "0123456789.".contains(part(value, i, i + 1)): return "\"" + value.replace("\\", "").replace("\"", "") + "\""
+    value
+
+# The origin for a name that is no corner.
+fn place_of(p: Picture, corner: text) -> Point2:
+    for e in p.edges:
+        if e.corner == corner: return e.a
+    point_nm(0, 0)
+
+fn freedom_text(p: Picture) -> text:
+    if val s = pick_sketch(p.model, "").ok():
+        if s.freedom == 0: return "fully constrained"
+        if s.freedom > 0: return "{s.freedom} degrees of freedom"
+    ""
 
 fn same_place(a: Point2, b: Point2) -> bool: a.x.nm == b.x.nm and a.y.nm == b.y.nm
 
@@ -998,4 +1109,7 @@ pub fn linked_step(v: LinkedView, word: text) -> Result<text, text>:
             if not ["box", "circle", "corners"].contains(rest): return Err("draw needs box, circle or corners, got {rest}")
             v.draw_with(rest)
         case "finish": v.finish()
+        case "horizontal": v.constrain("horizontal", "")
+        case "vertical": v.constrain("vertical", "")
+        case "distance": v.constrain("distance", rest)
         case _: v.look(word)

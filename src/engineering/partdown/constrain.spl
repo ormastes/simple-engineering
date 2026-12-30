@@ -1,0 +1,122 @@
+# Holds the corners of an outline to their constraints. The solver of the
+# workbench works with decimals; here its answer becomes whole nanometres in
+# which level, upright and straight distances are exact.
+
+use std.common.math.special.{sqrt_f64}
+use engineering.core.units.{ExactLength, length_mm}
+use engineering.core.geom.{Point2, point_nm, round_nm}
+use engineering.mech.sketch.{SketchPoint, SketchResult, Constraint, ConstraintKind, ORIGIN, solve_sketch, solve_together}
+
+# `value_nm` counts only for a distance.
+struct Rule:
+    id: text
+    op: text
+    a: text
+    b: text
+    value_nm: i64
+
+struct Held:
+    ring: [Point2]
+    freedom: i64
+    # Rules that follow from the ones before them.
+    redundant: [text]
+
+# Why no answer exists, and the rule that says so.
+struct Broken:
+    rule: text
+    why: text
+
+# ponytail: the solver takes the cube of the number of rules; larger sketches need a sparse one.
+val HELD_CORNERS = 50
+val HELD_RULES = 100
+
+# Two corners on one axis that lie exactly `delta` apart.
+struct Link:
+    a: i64
+    b: i64
+    delta: i64
+
+fn kind_of(op: text) -> ConstraintKind:
+    if op == "horizontal": ConstraintKind.Horizontal elif op == "vertical": ConstraintKind.Vertical else: ConstraintKind.Distance
+
+pub fn hold(names: [text], ring: [Point2], rules: [Rule]) -> Result<Held, Broken>:
+    if names.len() > HELD_CORNERS or rules.len() > HELD_RULES: return Err(Broken(rule: rules[0].id, why: "constraints work on up to {HELD_CORNERS} corners and {HELD_RULES} rules"))
+    if names.contains(ORIGIN): return Err(Broken(rule: rules[0].id, why: "no corner can be called {ORIGIN}: that is the origin of the sketch"))
+    var points: [SketchPoint] = []
+    for i in 0..names.len(): points.push(SketchPoint(name: names[i], x: length_mm(ring[i].x), y: length_mm(ring[i].y)))
+    var wanted: [Constraint] = []
+    for r in rules:
+        for end in [r.a, r.b]:
+            if end != ORIGIN and not names.contains(end): return Err(Broken(rule: r.id, why: "there is no corner {end}"))
+        if r.a == r.b: return Err(Broken(rule: r.id, why: "a constraint needs two different corners"))
+        wanted.push(Constraint(label: r.id, kind: kind_of(r.op), a: r.a, b: r.b, value: length_mm(ExactLength(nm: r.value_nm))))
+    # One by one takes much longer, but finds the rule to blame.
+    val at_once = solve_together(points, wanted)
+    val got: Result<SketchResult, text> = if at_once.is_some(): Ok(at_once.unwrap()) else: solve_sketch(points, wanted)
+    if got.is_err(): return Err(Broken(rule: rules[0].id, why: got.unwrap_err()))
+    val answer = got.unwrap()
+    if answer.conflicts.len() > 0: return Err(Broken(rule: answer.conflicts[0], why: "it cannot hold together with the constraints before it"))
+    # The origin stands behind the corners.
+    val all = names + [ORIGIN]
+    var xs: [f64] = []
+    var ys: [f64] = []
+    for p in answer.points:
+        xs.push(p.x)
+        ys.push(p.y)
+    xs.push(0.0)
+    ys.push(0.0)
+    var across: [Link] = []
+    var up: [Link] = []
+    for r in rules:
+        val a = all.index_of(r.a) ?? 0
+        val b = all.index_of(r.b) ?? 0
+        val dx = xs[b] - xs[a]
+        val dy = ys[b] - ys[a]
+        if r.op == "horizontal": up.push(Link(a: a, b: b, delta: 0))
+        elif r.op == "vertical": across.push(Link(a: a, b: b, delta: 0))
+        elif dx.abs() < STRAIGHT_MM: up.push(Link(a: a, b: b, delta: if dy < 0.0: 0 - r.value_nm else: r.value_nm))
+        elif dy.abs() < STRAIGHT_MM: across.push(Link(a: a, b: b, delta: if dx < 0.0: 0 - r.value_nm else: r.value_nm))
+    val x = settled(xs, across)
+    val y = settled(ys, up)
+    for r in rules:
+        val a = all.index_of(r.a) ?? 0
+        val b = all.index_of(r.b) ?? 0
+        val dx = (x[b] - x[a]) as f64
+        val dy = (y[b] - y[a]) as f64
+        val off = if r.op == "horizontal": dy elif r.op == "vertical": dx else: sqrt_f64(dx * dx + dy * dy) - (r.value_nm as f64)
+        if off.abs() > (if r.op == "distance": SLANTED_NM else: 0.0): return Err(Broken(rule: r.id, why: "it holds only to {off.abs()} nm"))
+    var out: [Point2] = []
+    for i in 0..names.len(): out.push(point_nm(x[i], y[i]))
+    Ok(Held(ring: out, freedom: answer.freedom, redundant: answer.redundant))
+
+# Nearer than this to an axis is on it.
+val STRAIGHT_MM = 0.0000001
+
+# Both ends of a slanted distance are whole nanometres, so it cannot be exact.
+val SLANTED_NM = 2.0
+
+# Whole nanometres along one axis. Corners that are linked keep their exact
+# distance from the first of them, or from the origin.
+fn settled(at: [f64], links: [Link]) -> [i64]:
+    var out = at.map(\v: round_nm(v * 1000000.0))
+    var done = at.map(\_v: false)
+    for turn in 0..at.len():
+        # The origin first, then each corner that no link has reached.
+        val root = if turn == 0: at.len() - 1 else: turn - 1
+        if done[root]: continue
+        done[root] = true
+        var queue = [root]
+        var i = 0
+        while i < queue.len():
+            val p = queue[i]
+            i = i + 1
+            for l in links:
+                if l.a == p and not done[l.b]:
+                    out[l.b] = out[p] + l.delta
+                    done[l.b] = true
+                    queue.push(l.b)
+                elif l.b == p and not done[l.a]:
+                    out[l.a] = out[p] - l.delta
+                    done[l.a] = true
+                    queue.push(l.a)
+    out

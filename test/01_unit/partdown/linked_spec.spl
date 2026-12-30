@@ -6,7 +6,13 @@ use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use engineering.core.units.{LengthUnit, unit_nm, format_decimal, parse_length}
 use engineering.partdown.linked.{LinkedView, linked_step}
 use engineering.partdown.commands.{run_partdown}
-use engineering.partdown.model.{solid_volume}
+use engineering.core.geom.{point_nm}
+use engineering.partdown.model.{Override, bind_part, solid_volume, solid_box}
+use engineering.partdown.assembly.{read_design}
+use engineering.partdown.graph.{graph_digest, find_step}
+use engineering.partdown.insert.{insert_constraint, remove_constraint}
+use engineering.partdown.write.{write_sdn, conversion_losses}
+use engineering.partdown.constrain.{Rule, hold}
 
 val PLATE = "test/fixtures/partdown/gauge.partdown.sdn"
 val LINKAGE = "test/fixtures/partdown/linkage"
@@ -364,3 +370,128 @@ describe "drawing in the sketch":
 fn cut_corners(name: text) -> LinkedView:
     file_write("{OUT}/{name}", file_read_text("test/fixtures/partdown/cut_corners.partdown.sdn"))
     LinkedView.open("{OUT}/{name}", 1440, 860).unwrap()
+
+describe "constraints on an outline":
+    it "hold corners at exact places":
+        val names = ["p0", "p1", "p2"]
+        val drawn = [point_nm(0, 0), point_nm(30000001, 1000000), point_nm(2000000, 40000000)]
+        val rules = [Rule(id: "a", op: "horizontal", a: "origin", b: "p0", value_nm: 0), Rule(id: "b", op: "vertical", a: "origin", b: "p0", value_nm: 0), Rule(id: "c", op: "horizontal", a: "p0", b: "p1", value_nm: 0), Rule(id: "d", op: "distance", a: "p0", b: "p1", value_nm: 30000000), Rule(id: "e", op: "vertical", a: "p0", b: "p2", value_nm: 0), Rule(id: "f", op: "distance", a: "p1", b: "p2", value_nm: 50000000)]
+        val got = hold(names, drawn, rules).unwrap()
+        # The 3-4-5 triangle.
+        var places: [text] = []
+        for p in got.ring: places.push("{p.x.nm},{p.y.nm}")
+        expect(places.join(" ")).to_equal("0,0 30000000,0 0,40000000")
+        expect(got.freedom).to_equal(0)
+        val fewer = hold(names, drawn, rules.slice(0, 3)).unwrap()
+        expect(fewer.freedom).to_equal(3)
+        # Nothing pulls the third corner, so it stays where it was drawn.
+        expect(fewer.ring[2].x.nm).to_equal(2000000)
+        val again = hold(names, drawn, rules + [Rule(id: "g", op: "distance", a: "p0", b: "p2", value_nm: 40000000)]).unwrap()
+        expect(again.redundant.join(",")).to_equal("g")
+        val broken = hold(names, drawn, rules + [Rule(id: "h", op: "distance", a: "p0", b: "p2", value_nm: 41000000)]).unwrap_err()
+        expect(broken.rule).to_equal("h")
+        expect(hold(names, drawn, [Rule(id: "i", op: "vertical", a: "p0", b: "p9", value_nm: 0)]).unwrap_err().why).to_contain("no corner p9")
+        expect(hold(["origin", "p1"], drawn.slice(0, 2), rules.slice(0, 1)).unwrap_err().why).to_contain("no corner can be called")
+
+    it "keep a chain of thirds of a nanometre exact":
+        val names = ["a", "b", "c", "d"]
+        val drawn = [point_nm(0, 0), point_nm(10000001, 0), point_nm(20000001, 0), point_nm(30000003, 5)]
+        var rules: [Rule] = []
+        for i in 0..3:
+            rules.push(Rule(id: "h{i}", op: "horizontal", a: names[i], b: names[i + 1], value_nm: 0))
+            rules.push(Rule(id: "d{i}", op: "distance", a: names[i], b: names[i + 1], value_nm: 10000000))
+        val got = hold(names, drawn, rules).unwrap().ring
+        for i in 0..3:
+            expect(got[i + 1].x.nm - got[i].x.nm).to_equal(10000000)
+            expect(got[i + 1].y.nm).to_equal(got[i].y.nm)
+
+    it "are put on, changed and taken away in the linked view":
+        val v = nothing("held.partdown.sdn")
+        told(v, "draw:corners")
+        for p in [[0, 0], [31, 2], [29, 21], [1, 19]]: told(v, "click:" + spot(v, p[0], p[1]))
+        told(v, "finish")
+        expect(told(v, "horizontal")).to_contain("select an edge")
+        v.select("body1.side0")
+        expect(told(v, "horizontal")).to_equal("p0 and p1: horizontal; 7 degrees of freedom")
+        expect(told(v, "distance:30")).to_equal("p0 and p1: distance 30; 6 degrees of freedom")
+        for side in ["1:vertical", "2:horizontal", "3:vertical"]:
+            v.select("body1.side" + side.split(":")[0])
+            told(v, side.split(":")[1])
+        # D asks for the value.
+        v.key(68, false, false)
+        v.enter("20")
+        v.key(13, false, false)
+        expect(v.status).to_contain("2 degrees of freedom")
+        expect(volume(v)).to_equal(6000000)
+        # One corner alone is tied to the origin.
+        v.select("outline1.p0")
+        told(v, "horizontal")
+        expect(told(v, "vertical")).to_equal("origin and p0: vertical; fully constrained")
+        expect(solid_box(v.picture.stands[0].solid).high_x).to_equal(30000000)
+        expect(told(v, "drag:" + spot(v, 0, 0) + "," + spot(v, 5, 5))).to_equal("the constraints hold outline1.p0")
+        # A value that is there is changed, and the edge leads to its rules.
+        v.select("body1.side0")
+        expect(v.lines().len()).to_equal(4)
+        told(v, "distance:36")
+        expect(volume(v)).to_equal(7200000)
+        # D and Enter with nothing typed takes it away.
+        v.key(68, false, false)
+        v.key(13, false, false)
+        expect(v.status).to_equal("p0 and p1: no longer distance; 1 degrees of freedom")
+        told(v, "undo")
+        expect(volume(v)).to_equal(7200000)
+        # Another outline does not inherit the rules of this one.
+        told(v, "draw:box")
+        told(v, "click:" + spot(v, 0, 0))
+        expect(told(v, "click:" + spot(v, 10, 10))).to_start_with("the outline of outline1 without its 8 constraints")
+        expect(v.session.source.contains("constraints:")).to_equal(false)
+
+    it "are kept by both writers and refused where they contradict":
+        val source = file_read_text("test/fixtures/partdown/held_outline.partdown.sdn")
+        val design = read_design(source).unwrap()
+        val m = bind_part(design, [], false)
+        expect(m.sketches[0].freedom).to_equal(0)
+        # A parameter drives the outline through its distance.
+        expect(solid_box(m.solids[0]).high_x).to_equal(60000000)
+        val wide = bind_part(design, [Override(name: "width", value: "72", exact: None)], false)
+        expect(solid_box(wide.solids[0]).high_x).to_equal(72000000)
+        expect(graph_digest(read_design(write_sdn(design)).unwrap())).to_equal(graph_digest(design))
+        expect(conversion_losses(design, true).map(\d: d.message).join(";")).to_contain("spelling of the constraint")
+        val two = source.replace("            vertical: \{a: \"p1\", b: \"p2\"\}", "            distance: \{a: \"p0\", b: \"p1\", value: 5\}")
+        val bad = bind_part(read_design(two).unwrap(), [], false).diagnostics
+        expect(bad[0].id).to_equal("PD-CONSTRAINT")
+        expect(bad[0].line > 20).to_equal(true)
+
+    it "work when constraints precede shapes in SDN":
+        val source = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Before\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"xy\"\n        constraints:\n\n          # held corners\n          - id: c1\n            horizontal: \{a: \"origin\", b: \"p0\"\}\n          - id: c2\n            vertical: \{a: \"origin\", b: \"p0\"\}\n        shapes:\n          - id: p0\n            corner: \{at: [1, 2]\}\n          - id: p1\n            corner: \{at: [30, 2]\}\n          - id: p2\n            corner: \{at: [30, 20]\}\n          - id: p3\n            corner: \{at: [1, 20]\}\n    - id: plate\n      extrude: \{profile: \"outline\", height: 6\}\n"
+        val lines = source.split("\n")
+        val design = read_design(source).unwrap()
+        val sketch = find_step(design, "outline").unwrap()
+        val c1 = sketch.shapes.filter(\r: r.id == "c1")[0]
+        val c2 = sketch.shapes.filter(\r: r.id == "c2")[0]
+        val p0 = sketch.shapes.filter(\r: r.id == "p0")[0]
+        expect(lines[c1.line - 1].trim()).to_equal("- id: c1")
+        expect(lines[c2.line - 1].trim()).to_equal("- id: c2")
+        expect(lines[p0.line - 1].trim()).to_equal("- id: p0")
+        expect(lines[find_step(design, "plate").unwrap().line - 1].trim()).to_equal("- id: plate")
+        # Inserting after blank/comment lines keeps the indent of existing entries.
+        val added = insert_constraint(source, design, "outline", "horizontal", "p0", "p1", "").unwrap()
+        expect(added).to_contain("\n          - id: c3\n            horizontal: \{a: \"p0\", b: \"p1\"\}")
+        # Removing c1 deletes c1 and keeps c2 and the shapes intact.
+        val without_c1 = remove_constraint(source, design, "outline", "c1").unwrap()
+        expect(without_c1.contains("- id: c1")).to_equal(false)
+        expect(without_c1).to_contain("- id: c2")
+        expect(without_c1).to_contain("- id: p0")
+        # Removing the sole remaining constraint with blank/comment lines above it drops the empty key.
+        val without_both = remove_constraint(without_c1, read_design(without_c1).unwrap(), "outline", "c2").unwrap()
+        expect(without_both.contains("constraints:")).to_equal(false)
+        expect(without_both).to_contain("- id: p0")
+        # Replacing the outline removes constraints that appeared before shapes.
+        dir_create_all(OUT)
+        file_write("{OUT}/before.partdown.sdn", source)
+        val v = LinkedView.open("{OUT}/before.partdown.sdn", 1440, 860).unwrap()
+        told(v, "draw:box")
+        told(v, "click:" + spot(v, 0, 0))
+        expect(told(v, "click:" + spot(v, 20, 10))).to_start_with("the outline of outline without its 2 constraints")
+        expect(v.session.source.contains("constraints:")).to_equal(false)
+        expect(v.picture.stands.len()).to_equal(1)

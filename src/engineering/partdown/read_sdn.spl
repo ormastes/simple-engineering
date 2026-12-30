@@ -11,7 +11,7 @@ use engineering.core.slices.{part}
 use engineering.core.units.{unit_from_name}
 use engineering.partdown.tokens.{TokenKind, tokenize, is_name, is_kind}
 use engineering.partdown.expression.{Expr, Cursor, NATIVE_UNITS, read_expression}
-use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, NATIVE_FORMAT, STEP_LIMIT, rules_for, step_allowed, checked_args, word_arg, expr_arg, failure, notice}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, NATIVE_FORMAT, STEP_LIMIT, rules_for, step_allowed, is_constraint, checked_args, word_arg, expr_arg, failure, notice}
 
 val NATIVE_VERSION = 1
 
@@ -92,7 +92,7 @@ fn arguments(op: text, v: SdnValue, line: i64) -> Result<[Arg], text>:
     if not v.is_dict(): return Err("{op} needs named arguments, got {v.type_name()}")
     var out: [Arg] = []
     for key in keys_of(v):
-        if key == "shapes" and op == "sketch": continue
+        if (key == "shapes" or key == "constraints") and op == "sketch": continue
         if key == "on" and op == "sketch":
             out = out + plane_args(text_of(v, "on"), line)?
         else:
@@ -136,14 +136,37 @@ fn named_item(v: SdnValue) -> Result<Named, text>:
         return Err("step {id} needs exactly one operation, got: {listed}")
     Ok(Named(id: id, op: ops[0], body: v.get(ops[0]).unwrap(), ignored: ignored))
 
+fn section_start(lines: [text], from_line: i64, key: text) -> i64:
+    val own = if from_line > 0: lines[from_line - 1].len() - lines[from_line - 1].trim_start().len() else: -1
+    for i in from_line..lines.len():
+        val body = lines[i].trim()
+        if body == "" or body.starts_with("#"): continue
+        if lines[i].len() - lines[i].trim_start().len() <= own: return from_line
+        if body.starts_with(key): return i
+    from_line
+
 fn read_shapes(v: SdnValue, index: LineIndex) -> Result<[ShapeStep], text>:
     var out: [ShapeStep] = []
+    val start = index.at
     if val Some(items) = (v.get("shapes") ?? SdnValue.Null).as_array():
+        val shape_index = LineIndex(lines: index.lines, at: section_start(index.lines, start, "shapes:"))
         for item in items:
             val named = named_item(item)?
-            val line = index.line_of(named.id)
+            val line = shape_index.line_of(named.id)
             if not ["rect", "circle", "corner"].contains(named.op): return Err("shape {named.op} is not supported")
             out.push(ShapeStep(id: named.id, op: named.op, args: arguments(named.op, named.body, line)?, line: line))
+        var last = shape_index.at
+        val rules = v.get("constraints") ?? SdnValue.Null
+        if val Some(list) = rules.as_array():
+            val rule_index = LineIndex(lines: index.lines, at: section_start(index.lines, start, "constraints:"))
+            for item in list:
+                val named = named_item(item)?
+                val line = rule_index.line_of(named.id)
+                if not is_constraint(named.op): return Err("constraint {named.op} is not supported; use horizontal, vertical or distance")
+                out.push(ShapeStep(id: named.id, op: named.op, args: arguments(named.op, named.body, line)?, line: line))
+            if rule_index.at > last: last = rule_index.at
+        elif not rules.is_null(): return Err("constraints needs a list")
+        index.at = last
         return Ok(out)
     Err("a sketch needs a list of shapes")
 

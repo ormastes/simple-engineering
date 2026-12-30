@@ -1,0 +1,45 @@
+format: "partdown"
+version: 1
+units: {length: "mm", angle: "deg"}
+part:
+  name: "Held outline"
+  steps:
+    - id: width
+      param: {type: "length", value: 60, in: [40, 90]}
+    - id: outline
+      sketch:
+        on: "xy"
+        shapes:
+          - id: p0
+            corner: {at: [0, 0]}
+          - id: p1
+            corner: {at: [58, 1]}
+          - id: p2
+            corner: {at: [61, 20]}
+          - id: p3
+            corner: {at: [20, 42]}
+          - id: p4
+            corner: {at: [1, 39]}
+        constraints:
+          - id: c1
+            horizontal: {a: "origin", b: "p0"}
+          - id: c2
+            vertical: {a: "origin", b: "p0"}
+          - id: c3
+            horizontal: {a: "p0", b: "p1"}
+          - id: c4
+            distance: {a: "p0", b: "p1", value: "width"}
+          - id: c5
+            vertical: {a: "p1", b: "p2"}
+          - id: c6
+            distance: {a: "p1", b: "p2", value: 20}
+          - id: c7
+            vertical: {a: "p0", b: "p4"}
+          - id: c8
+            distance: {a: "p0", b: "p4", value: 40}
+          - id: c9
+            horizontal: {a: "p4", b: "p3"}
+          - id: c10
+            distance: {a: "p4", b: "p3", value: "width / 3"}
+    - id: plate
+      extrude: {profile: "outline", height: 6}

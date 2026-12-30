@@ -5,7 +5,7 @@
 
 use engineering.core.units.{LengthUnit, unit_name}
 use engineering.partdown.expression.{Expr, expression_text, is_plain_number}
-use engineering.partdown.graph.{Design, Step, Arg, Diagnostic, find_arg, arg_word, arg_exprs, failure}
+use engineering.partdown.graph.{Design, Step, Arg, Diagnostic, find_arg, arg_word, arg_exprs, is_constraint, failure}
 
 fn quoted_word(raw: text) -> text:
     "\"" + raw.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
@@ -22,6 +22,7 @@ pub fn conversion_losses(design: Design, to_source: bool) -> [Diagnostic]:
     for s in design.steps:
         for shape in s.shapes:
             if shape.op == "corner": out.push(failure("PD-LOSS", "cannot convert: no Partdown 2 spelling of an outline through corners is known", shape.line, 1, s.id))
+            if is_constraint(shape.op): out.push(failure("PD-LOSS", "cannot convert: no Partdown 2 spelling of the constraint {shape.id} is known", shape.line, 1, s.id))
         if s.op == "chamfer": out.push(failure("PD-LOSS", "cannot convert: no Partdown 2 spelling of a chamfer is known", s.line, 1, s.id))
     for s in design.steps:
         if s.op != "use": continue
@@ -80,8 +81,14 @@ fn sdn_step(s: Step) -> [text]:
         out.push("        on: " + quoted_word(if offset.len() == 1: "{plane}({expression_text(offset[0])})" else: plane))
         out.push("        shapes:")
         for shape in s.shapes:
+            if is_constraint(shape.op): continue
             out.push("          - id: {shape.id}")
             out.push("            {shape.op}: {sdn_args(shape.args)}")
+        val rules = s.shapes.filter(\r: is_constraint(r.op))
+        if rules.len() > 0: out.push("        constraints:")
+        for r in rules:
+            out.push("          - id: {r.id}")
+            out.push("            {r.op}: {sdn_args(r.args)}")
     elif s.op == "fixed" or s.op == "revolute":
         out.push("      joint:")
         out.push("        {s.op}: {sdn_args(s.args)}")
