@@ -152,6 +152,12 @@ if PARTDOWN_GEOMETRY=$dir/not-there "$bench" partdown preview "$dir/set/all.part
 [ ! -e "$dir/none.svg" ] || bad "a refused drawing left a file"
 said 'is not installed'
 if "$bench" partdown preview "$dir/set/all.partdown.sdn" --view sketch --out "$dir/none.svg" > "$dir/out"; then bad "an assembly has a sketch"; fi
+# The view makes each shape once: opening asks for the lever and the cover,
+# reading again asks for nothing.
+printf '#!/bin/sh\necho x >> "%s/count"\nexec "%s" "$@"\n' "$dir" "$program" > "$dir/counts"; chmod 755 "$dir/counts"
+PARTDOWN_GEOMETRY=$dir/counts "$bench" partdown view "$dir/set/all.partdown.sdn" --do "reload reload" --out "$dir/all.ppm" > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly is not read again"; }
+[ "$(grep -c x "$dir/count")" = 2 ] || bad "the program was started $(grep -c x "$dir/count") times for two shapes"
+checked=$((checked + 1))
 sed -i.bak 's/size: 2}/size: 50}/' "$dir/set/lever.partdown.sdn"
 refused set/all 'lever.partdown.sdn: soft'
 checked=$((checked + 4))

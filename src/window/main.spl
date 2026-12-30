@@ -13,6 +13,19 @@ use engineering.partdown.linked.{LinkedView}
 val WIDE = 1440
 val TALL = 860
 
+# Asked while the geometry program works, after half a second: says so in the
+# window, and stops at Esc or when the window is closed.
+fn still_wanted(gui: GuiRenderer, v: LinkedView) -> bool:
+    val working = "the geometry program works; Esc stops it"
+    if v.status != working:
+        v.status = working
+        gui.present_argb_u32(WIDE, TALL, v.draw().px)
+    while true:
+        val e = gui.poll_event()
+        if e.kind == GUI_EVT_NONE: return true
+        if e.kind == GUI_EVT_CLOSE or (e.kind == GUI_EVT_KEYBOARD and e.pressed and e.keycode == 27): return false
+    true
+
 fn main() -> i64:
     val args = get_cli_args()
     if args.len() != 1:
@@ -28,10 +41,11 @@ fn main() -> i64:
         print "error: no window could be opened; partdown view <file> --out <file.ppm> draws into a file"
         return 1
     val gui = made.unwrap()
+    v.watch_with(\: still_wanted(gui, v))
     print "drag an edge: change its value; click: select; Enter: type a value; Ctrl+Z, Ctrl+Y, Ctrl+S: undo, redo, save"
     print "draw: B rectangle, O circle or hole, P outline through corners; drag a corner to move it"
     print "constrain an edge or two corners: L level, U upright, D distance; again takes it away"
-    print "part: drag, wheel, 1-7 views, F fit, X Y Z section, [ ] move it, C none, H hide, I isolate, A all, W wider; M measure; R read the file, Esc close"
+    print "part: drag, wheel, 1-7 views, F fit, X Y Z section, [ ] move it, C none, H hide, I isolate, A all, W wider; M measure; R read the file, Esc close, or stop the geometry program while it works"
     var dirty = true
     var open = true
     var leaving = false

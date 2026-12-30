@@ -68,7 +68,7 @@ export PARTDOWN_GEOMETRY=~/.local/partdown-geometry/bin/partdown-geometry   # or
 ```
 
 - Without it, `check` says that the body was not built, `build` is refused, and the linked view shows the body before these steps and says so. No output passes the unfinished body off as the part.
-- Each job is one process with a limit of two minutes. A crash, a time-out or an unreadable answer is a refusal that writes nothing.
+- Each job is one process with a limit of two minutes. In the window, Esc stops a job that takes longer than half a second; the text and the last picture stay, and R tries again. A crash, a time-out or an unreadable answer is a refusal that writes nothing.
 - Every step must give one valid solid. An edge that runs into another feature is refused: Open CASCADE can return a solid there that is valid and still wrong. In one such case it was 0.9 mm³ too large.
 - `check --geometry` also measures bodies that need no such step and refuses if the two programs disagree by more than one part in 10⁹.
 - The STEP file is read back and compared before it is taken. The same part gives the same file.

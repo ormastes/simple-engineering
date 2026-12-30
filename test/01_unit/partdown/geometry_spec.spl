@@ -7,6 +7,7 @@ use std.spec
 use std.nogc_sync_mut.io.file_ops.{file_read_text, file_exists, file_write_text}
 use std.nogc_sync_mut.io_runtime.{env_get_or, env_set, process_run_bounded}
 use engineering.partdown.commands.{run_partdown}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use engineering.core.geom.{six_places}
 use engineering.partdown.graph.{is_error, graph_digest}
 use engineering.partdown.assembly.{read_design}
@@ -15,7 +16,7 @@ use engineering.partdown.write.{write_sdn, conversion_losses}
 use engineering.partdown.edit.{renamed_step}
 use engineering.partdown.drawing.{View, make_drawing, fit_drawing, needs_projection, drawing_svg, drawing_dxf}
 use engineering.partdown.mesh.{mesh_volume, triangle_count}
-use engineering.partdown.geometry.{finish_text, mesh_of, projection_of}
+use engineering.partdown.geometry.{finish_text, mesh_of, projection_of, watched, STOPPED}
 use engineering.mech.section.{SectionPlane}
 use engineering.core.units.{ExactLength}
 
@@ -79,6 +80,30 @@ describe "edges and imports in a design":
         expect(conversion_losses(d, true).len()).to_equal(3)
 
 val BOX = "by\tTest\nvolume\t6\nbox\t-1.000000\t-2.000000\t0.000000\t3.000000\t4.000000\t5.000000\n"
+
+class Asked:
+    times: i64
+    me more() -> bool:
+        self.times = self.times + 1
+        self.times < 3
+
+describe "a watched program":
+    it "gives both outputs and the exit code":
+        val a = Asked(times: 0)
+        val got = watched("/bin/sh", ["-c", "echo one; echo two >&2; exit 3"], 20000, 10000, \: a.more()).unwrap()
+        expect(got.0).to_equal("one\n")
+        expect(got.1).to_equal("two\n")
+        expect(got.2).to_equal(3)
+        expect(a.times).to_equal(0)
+
+    it "ends when nobody waits for it any more, or after its time":
+        val a = Asked(times: 0)
+        val began = time_now_unix_micros()
+        expect(watched("/bin/sleep", ["30"], 20000, 50, \: a.more()).unwrap_err()).to_equal(STOPPED)
+        expect(a.times).to_equal(3)
+        expect(watched("/bin/sleep", ["30"], 200, 10000, \: a.more()).unwrap_err()).to_contain("longer than")
+        expect(time_now_unix_micros() - began < 10000000).to_equal(true)
+        expect(watched("/no/such/program", [], 200, 10, \: a.more()).is_err()).to_equal(true)
 
 describe "drawings of the geometry program":
     it "stands the top view above and the right view beside the front view":

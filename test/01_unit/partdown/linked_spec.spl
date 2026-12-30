@@ -3,8 +3,10 @@
 use std.spec
 use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_delete}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{env_get_or, env_set, process_run_bounded}
 use engineering.core.units.{LengthUnit, unit_nm, format_decimal, parse_length}
 use engineering.partdown.linked.{LinkedView, linked_step}
+use engineering.partdown.geometry.{STOPPED}
 use engineering.partdown.commands.{run_partdown}
 use engineering.core.geom.{point_nm}
 use engineering.partdown.model.{Override, bind_part, solid_volume, solid_box}
@@ -30,6 +32,31 @@ fn told(v: LinkedView, word: text) -> text:
     if got.is_err(): "refused: {got.unwrap_err()}" else: got.unwrap()
 
 fn listed(lines: [i64]) -> text: lines.map(\n: "{n}").join(",")
+
+describe "a geometry program that takes long":
+    it "is stopped on request, and the last picture and the text stay":
+        dir_create_all(OUT)
+        val before = env_get_or("PARTDOWN_GEOMETRY", "")
+        env_set("PARTDOWN_GEOMETRY", "{OUT}/absent")
+        val slow = "{OUT}/slow.sh"
+        file_write(slow, "#!/bin/sh\nexec sleep 60\n")
+        expect(process_run_bounded("/bin/chmod", ["755", slow], 5000, 1000).2).to_equal(0)
+        file_write("{OUT}/slow.partdown.sdn", file_read_text("test/fixtures/partdown/rounded.partdown.sdn"))
+        val v = LinkedView.open("{OUT}/slow.partdown.sdn", 1440, 860).unwrap()
+        val source = v.session.source
+        val digest = v.picture.digest
+        v.watch_with(\: false)
+        env_set("PARTDOWN_GEOMETRY", slow)
+        expect(told(v, "set:{v.value_ids()[0]}=60")).to_equal("refused: " + STOPPED)
+        expect(v.session.source).to_equal(source)
+        expect(v.picture.digest).to_equal(digest)
+        # R tries again.
+        expect(v.refresh("again").is_err()).to_equal(true)
+        expect(v.problem).to_equal(STOPPED)
+        env_set("PARTDOWN_GEOMETRY", "{OUT}/absent")
+        v.key(82, false, false)
+        expect(v.problem).to_equal("")
+        env_set("PARTDOWN_GEOMETRY", before)
 
 describe "source, sketch and part of one text":
     it "leads from a face to its edge and its lines":

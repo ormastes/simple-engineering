@@ -9,6 +9,8 @@
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_bounded}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, secure_temp_dir_raw, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_piped_split_result, process_close_stdin_result, process_piped_pump_bytes_v1, process_piped_exit_status_v1, process_close_piped_result}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms, time_now_unix_micros}
 use std.nogc_sync_mut.sffi.io.{dir_remove, file_write_bytes}
 use engineering.core.units.{format_decimal}
 use engineering.cam.program_read.{read_number}
@@ -40,6 +42,9 @@ val RESULT_LIMIT = 268435456
 val ANSWER_LIMIT = 16777216
 
 val IMPORT_LIMIT = 67108864
+# A shorter job is not worth a word, and the keys pressed meanwhile are kept.
+val PATIENCE_MS = 500
+val STOPPED = "stopped before the geometry program was done"
 val NO_PROGRAM = "needs the geometry program, which is not installed; docs/partdown.md tells how to build it"
 
 fn fault(why: text) -> Fault: Fault(step: "", why: why)
@@ -83,7 +88,11 @@ pub fn finish_text(m: PartModel) -> text:
 
 # Runs the steps of `m` that are left. `root` is the folder of the design. A
 # mesh is made only for a tolerance above zero.
-pub fn run_geometry(m: PartModel, root: text, tolerance: f64) -> Result<Finished, Fault>:
+pub fn run_geometry(m: PartModel, root: text, tolerance: f64) -> Result<Finished, Fault>: run_watched(m, root, tolerance, None)
+
+# The same, but a job that takes longer asks `going` again and again whether
+# to go on. When it says no, the program is stopped and the reason is STOPPED.
+pub fn run_watched(m: PartModel, root: text, tolerance: f64, going: (fn() -> bool)?) -> Result<Finished, Fault>:
     val first = if m.finish.len() > 0: m.finish[0].id else: ""
     val program = geometry_program()
     if program.is_none(): return Err(Fault(step: first, why: if first == "": "this " + NO_PROGRAM else: "{first} " + NO_PROGRAM))
@@ -96,7 +105,7 @@ pub fn run_geometry(m: PartModel, root: text, tolerance: f64) -> Result<Finished
         if m.solids.len() == 0: return Err(fault("the part has no solid"))
         body = part_step(m.name, m.solids[0]).bytes()
     val folder = private_folder()?
-    val done = run_in(folder, program.unwrap(), m, body, tolerance)
+    val done = run_in(folder, program.unwrap(), m, body, tolerance, going)
     clear_folder(folder)
     done
 
@@ -110,8 +119,13 @@ fn clear_folder(folder: text):
     dir_remove(folder, false)
 
 # The answer of the program in lines, the last one "done".
-fn answer_of(program: text, words: [text]) -> Result<[text], Fault>:
-    val ran = process_run_bounded(program, words, TIME_LIMIT_MS, ANSWER_LIMIT)
+fn answer_of(program: text, words: [text], going: (fn() -> bool)?) -> Result<[text], Fault>:
+    var ran = ("", "", 0)
+    if val ask = going:
+        val seen = watched(program, words, TIME_LIMIT_MS, PATIENCE_MS, ask)
+        if seen.is_err(): return Err(fault(seen.unwrap_err()))
+        ran = seen.unwrap()
+    else: ran = process_run_bounded(program, words, TIME_LIMIT_MS, ANSWER_LIMIT)
     val lines = ran.0.trim().split("\n")
     if ran.2 == 1:
         val said = ran.1.trim().split("\t")
@@ -120,6 +134,34 @@ fn answer_of(program: text, words: [text]) -> Result<[text], Fault>:
     if ran.2 != 0 or lines[lines.len() - 1] != "done": return Err(fault("the geometry program stopped without an answer (exit code {ran.2}): {ran.1.trim()}"))
     Ok(lines)
 
+# What a program wrote to its two outputs and its exit code. After `patience_ms`
+# it asks `going` between two looks; the program never outlives this call.
+pub fn watched(program: text, words: [text], limit_ms: i64, patience_ms: i64, going: fn() -> bool) -> Result<(text, text, i64), text>:
+    val pid = process_spawn_piped_split_result(program, words)?
+    val done = watch(pid, limit_ms, patience_ms, going)
+    val closed = process_close_piped_result(pid)
+    if done.is_ok() and closed.is_err(): return Err("the geometry program cannot be ended")
+    done
+
+fn watch(pid: i64, limit_ms: i64, patience_ms: i64, going: fn() -> bool) -> Result<(text, text, i64), text>:
+    process_close_stdin_result(pid)?
+    val began = time_now_unix_micros()
+    var out: [u8] = []
+    var err: [u8] = []
+    while true:
+        val s = process_piped_pump_bytes_v1(pid, [], 0)?
+        out.extend(s.stdout_chunk)
+        err.extend(s.stderr_chunk)
+        if out.len() + err.len() > ANSWER_LIMIT: return Err("the geometry program wrote too much")
+        if s.stdout_eof and s.stderr_eof:
+            if val code = process_piped_exit_status_v1(pid)?: return Ok((text.from_bytes(out), text.from_bytes(err), code))
+        val taken = (time_now_unix_micros() - began) / 1000
+        if taken > limit_ms: return Err("the geometry program took longer than {limit_ms / 1000} s")
+        if taken >= patience_ms and not going(): return Err(STOPPED)
+        if s.stdout_chunk.len() + s.stderr_chunk.len() == 0:
+            sleep_ms(if taken < patience_ms: 2 else: 15)
+    Err(STOPPED)
+
 # The outlines of the bodies in a STEP file: `how` is "views", or "x" or "y"
 # and where to cut in millimetres.
 pub fn run_drawing(step: [u8], how: [text]) -> Result<Projection, Fault>:
@@ -127,7 +169,7 @@ pub fn run_drawing(step: [u8], how: [text]) -> Result<Projection, Fault>:
     if program.is_none(): return Err(fault("this drawing " + NO_PROGRAM))
     val folder = private_folder()?
     val written = file_write_bytes("{folder}/body.step", step)
-    val got = if written: answer_of(program.unwrap(), ["draw", "{folder}/body.step"] + how) else: Err(fault("cannot write the files for the geometry program"))
+    val got = if written: answer_of(program.unwrap(), ["draw", "{folder}/body.step"] + how, None) else: Err(fault("cannot write the files for the geometry program"))
     clear_folder(folder)
     projection_of(got?)
 
@@ -165,7 +207,7 @@ pub fn projection_of(lines: [text]) -> Result<Projection, Fault>:
     if out.by == "" or out.low.len() != 3 or out.curves.len() == 0: return Err(bad)
     Ok(out)
 
-fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64) -> Result<Finished, Fault>:
+fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64, going: (fn() -> bool)?) -> Result<Finished, Fault>:
     val name = m.name.replace("\t", " ").replace("\n", " ").replace("\r", " ")
     var job = ["job\t1", "name\t{name}"]
     val imported = m.finish.len() > 0 and m.finish[0].op == "import"
@@ -175,7 +217,7 @@ fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64)
     job.push("step\t{folder}/out.step")
     if tolerance > 0.0: job.push("mesh\t{folder}/out.mesh\t{tolerance}")
     if not file_write_bytes("{folder}/body.step", body) or not file_write_bytes("{folder}/job", (job.join("\n") + "\n").bytes()): return Err(fault("cannot write the files for the geometry program"))
-    val lines = answer_of(program, ["run", "{folder}/job"])?
+    val lines = answer_of(program, ["run", "{folder}/job"], going)?
     val step = file_read_regular_no_follow_bounded_bytes("{folder}/out.step", RESULT_LIMIT)
     if step.is_err() or step.unwrap().len() == 0: return Err(fault("the geometry program left no STEP file"))
     # An assembly takes the file apart as text.

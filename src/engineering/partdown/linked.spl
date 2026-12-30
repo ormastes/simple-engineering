@@ -10,6 +10,7 @@
 
 use std.common.math.special.{sqrt_f64, sin_f64, cos_f64}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.sffi.file_hash.{file_hash_sha256}
 use std.gpu.scene_view.view3d.{Part3, ViewState, Camera3, vec3, bounds_of, named_orbit, orbit_camera, shown_parts, pick_part, part_matches, drag_view, zoom_view, apply_view_action, view_key_action}
 use engineering.core.slices.{part}
 use engineering.core.storage.{replace_unchanged}
@@ -23,9 +24,9 @@ use engineering.partdown.graph.{Design, Step, ShapeStep, Diagnostic, is_error, a
 use engineering.partdown.expression.{is_plain_number, expression_text}
 use engineering.partdown.insert.{Drawn, insert_shape, insert_constraint, remove_constraint, constraint_between}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, geometry_digest}
-use engineering.partdown.assembly.{Pose, JointState, read_design, bind_assembly, identity_pose, move_point, folder_of, file_of}
+use engineering.partdown.assembly.{Pose, JointState, read_design, bind_assembly, bytes_inside, identity_pose, move_point, folder_of, file_of}
 use engineering.partdown.mesh.{Mesh, solid_mesh}
-use engineering.partdown.geometry.{geometry_program, finish_text, run_geometry}
+use engineering.partdown.geometry.{STOPPED, IMPORT_LIMIT, geometry_program, finish_text, run_watched}
 use engineering.partdown.measure.{Surface, solid_surface, between, alone}
 use engineering.partdown.export_mesh.{scene_point}
 use engineering.partdown.drawing.{View, Drawing, make_drawing, pick_sketch, plain_shapes}
@@ -84,6 +85,9 @@ struct Picture:
     shaped: [Shaped]
     # What of the design the picture does not show, or "".
     note: text
+    # Asked while the geometry program works: whether to go on. Every picture
+    # hands it to the next one; None waits to the end.
+    going: (fn() -> bool)?
 
 struct Row:
     line: i64
@@ -198,23 +202,24 @@ fn make_picture(path: text, source: text, revision: text, sets: [Override], befo
     for i in 0..stands.len(): digest = digest + "{stands[i].id}:{shapes[i]}:{pose_key(stands[i].pose)};"
     var parts: [Part3] = []
     if val old = before:
-        # An imported file may have changed.
-        if old.digest == digest and not digest.contains("import\t"):
+        if old.digest == digest:
             parts = old.parts
     var note = ""
     for s in stands:
         if s.model.finish.len() > 0 and not able and note == "":
             note = "; {if s.id == "": "" else: "{s.id}/"}{s.model.finish[0].id} is not shown: the geometry program is not installed"
     var known: [Shaped] = []
+    var going: (fn() -> bool)? = None
     if val old = before:
         known = old.shaped
+        going = old.going
     if parts.len() == 0:
-        val made = shaped_bodies(design, stands, shapes, known, able)?
+        val made = shaped_bodies(design, stands, shapes, known, able, going)?
         known = made
         for i in 0..stands.len():
             for k in made:
                 if k.key == shapes[i]: parts = parts + placed_mesh(k.mesh, stands[i].id, stands[i].pose, i)
-    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, shaped: known, note: note))
+    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, shaped: known, note: note, going: going))
 
 fn shape_key(s: Solid) -> text:
     val holes = s.holes.map(\h: h.name).join(",")
@@ -225,11 +230,15 @@ fn pose_key(p: Pose) -> text: (p.x + p.y + p.z + p.at).map(\v: "{v}").join(",")
 # What the mesh of a body depends on, where it stands left out.
 fn body_key(s: Stand) -> text:
     val body = if s.model.solids.len() > 0: shape_key(s.model.solids[0]) else: ""
-    if s.model.finish.len() == 0: body else: "{body}|{s.folder}|{finish_text(s.model)}"
+    if s.model.finish.len() == 0: return body
+    var taken = ""
+    for f in s.model.finish:
+        # The file may change while its name stays.
+        if f.op == "import" and bytes_inside(s.folder, f.file, IMPORT_LIMIT).is_ok(): taken = "|" + (file_hash_sha256("{s.folder}/{f.file}") ?? "")
+    "{body}|{s.folder}|{finish_text(s.model)}{taken}"
 
-# One mesh for each distinct shape. A shape that `known` has is not made
-# again, unless it comes from an imported file, which may have changed.
-fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped], able: bool) -> Result<[Shaped], text>:
+# One mesh for each distinct shape. A shape that `known` has is not made again.
+fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped], able: bool, going: (fn() -> bool)?) -> Result<[Shaped], text>:
     var out: [Shaped] = []
     for i in 0..stands.len():
         var have = false
@@ -240,13 +249,15 @@ fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped
         val m = stands[i].model
         val finishes = able and m.finish.len() > 0
         for k in known:
-            if k.key == shapes[i] and k.finished == finishes and not shapes[i].contains("import\t") and not have:
+            if k.key == shapes[i] and k.finished == finishes and not have:
                 out.push(k)
                 have = true
         if have: continue
         if finishes:
-            match run_geometry(m, stands[i].folder, 0.05):
-                case Err(e): return Err(if stands[i].id == "": "line {line_of(design, e.step)}: {e.why}" elif e.step == "": "line {line_of(design, stands[i].id)}: {e.why}" else: "line {line_of(design, stands[i].id)}: {e.step}: {e.why}")
+            match run_watched(m, stands[i].folder, 0.05, going):
+                case Err(e):
+                    if e.why == STOPPED: return Err(STOPPED)
+                    return Err(if stands[i].id == "": "line {line_of(design, e.step)}: {e.why}" elif e.step == "": "line {line_of(design, stands[i].id)}: {e.why}" else: "line {line_of(design, stands[i].id)}: {e.step}: {e.why}")
                 case Ok(f): out.push(Shaped(key: shapes[i], finished: true, mesh: f.mesh.unwrap()))
         elif m.solids.len() > 0: out.push(Shaped(key: shapes[i], finished: false, mesh: solid_mesh(m.solids[0], 0.05)?))
     Ok(out)
@@ -301,6 +312,9 @@ class LinkedView:
         val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
         Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: false, problem: "", status: "click a face, an edge, a line or a value" + made.unwrap().note, typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
 
+    # `ask` is called while the geometry program works, see Picture.going.
+    me watch_with(ask: fn() -> bool): self.picture.going = Some(ask)
+
     fn unsaved() -> bool: self.session.source != self.disk
     fn seen() -> Picture: self.trial ?? self.picture
 
@@ -352,7 +366,8 @@ class LinkedView:
 
     # The files of the parts of an assembly can change on their own.
     me parts_changed() -> Result<text, text>:
-        if self.assembly_free(): return Ok("")
+        # What was stopped starts again with the next change, or with R.
+        if self.assembly_free() or self.problem == STOPPED: return Ok("")
         match make_picture(self.path, self.session.source, self.session.revision(), [], Some(self.picture)):
             case Err(why):
                 self.problem = why
@@ -905,7 +920,7 @@ class LinkedView:
                 self.typing = true
                 self.typed = ""
             return true
-        if code == 82: self.told(self.reload())
+        if code == 82: self.told(if self.problem == STOPPED: self.refresh("read again") else: self.reload())
         elif code == 77: self.told(self.measure())
         elif code == 76: self.told(self.constrain("horizontal", ""))
         elif code == 85: self.told(self.constrain("vertical", ""))
