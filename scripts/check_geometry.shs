@@ -53,6 +53,12 @@ refused() { # refused <file> <reason> [options]
   checked=$((checked + 1))
 }
 
+holds() { # holds <stl> <mm3> <room>: flat faces stand in for the round ones, so not exact
+  awk -v w="$2" -v room="$3" '$1 == "vertex" { for (i = 2; i <= 4; i++) p[n++] = $i }
+    END { for (i = 0; i < n; i += 9) v += p[i]*(p[i+4]*p[i+8]-p[i+5]*p[i+7]) - p[i+1]*(p[i+3]*p[i+8]-p[i+5]*p[i+6]) + p[i+2]*(p[i+3]*p[i+7]-p[i+4]*p[i+6])
+          v /= 6; print "mesh volume", v; exit !(v > w - room && v < w + room) }' "$1" || bad "the mesh does not hold $2 mm3"
+}
+
 part plain ''
 volume plain 11378.628
 part corner '    - id: soft\n      fillet: {face: "blank.side0", with: "blank.side1", size: 2}\n'
@@ -73,12 +79,18 @@ export PARTDOWN_GEOMETRY="$program"
 "$bench" partdown build "$dir/rim.partdown.sdn" --out "$dir/rim.step" --out "$dir/rim.stl" --out "$dir/rim.3mf" --out "$dir/rim.glb" > /dev/null
 "$bench" partdown build "$dir/rim.partdown.sdn" --out "$dir/rim2.step" > /dev/null
 cmp "$dir/rim.step" "$dir/rim2.step" || bad "the STEP file changes from run to run"
-awk '$1 == "vertex" { for (i = 2; i <= 4; i++) p[n++] = $i }
-  END { for (i = 0; i < n; i += 9) v += p[i]*(p[i+4]*p[i+8]-p[i+5]*p[i+7]) - p[i+1]*(p[i+3]*p[i+8]-p[i+5]*p[i+6]) + p[i+2]*(p[i+3]*p[i+7]-p[i+4]*p[i+6])
-        v /= 6; print "mesh volume", v; exit !(v > 11276 && v < 11284) }' "$dir/rim.stl" || bad "the mesh does not hold the part"
+holds "$dir/rim.stl" 11279.962 4
 checked=$((checked + 2))
 printf 'format: "partdown"\nversion: 1\nunits: {length: "mm", angle: "deg"}\npart:\n  name: "Taken over"\n  steps:\n    - id: base\n      import: {file: "rim.step"}\n' > "$dir/taken.partdown.sdn"
 volume taken 11279.962
+
+# An assembly: every part goes to the program, and the mesh holds both.
+links=$here/test/fixtures/partdown/linkage
+"$bench" partdown check "$links/plate_and_lever.partdown.sdn" --geometry > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly does not check"; }
+grep -q "^geometry_program: .*: 2 valid\$" "$dir/out" || { cat "$dir/out" >&2; bad "the program did not get both parts of the assembly"; }
+"$bench" partdown build "$links/plate_and_lever.partdown.sdn" --out "$dir/links.stl" > /dev/null
+holds "$dir/links.stl" 13711.266 8
+checked=$((checked + 2))
 
 part big '    - id: soft\n      fillet: {face: "blank.top", size: 40}\n'
 refused big 'step soft'

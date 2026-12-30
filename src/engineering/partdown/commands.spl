@@ -262,9 +262,12 @@ fn finished_facts(f: Finished) -> [Fact]:
 # The bodies of the design in the geometry program.
 fn with_geometry(l: Loaded) -> Loaded:
     if has_errors(complete(l)): return l
-    val models = match l.bound:
-        case Bound.OnePart(m): [m]
-        case Bound.Parts(m): m.components.map(\c: c.model)
+    # A loop: on Linux, rc.87 reads the first field of `c` in a lambda here (ormastes/simple#22423).
+    var models: [PartModel] = []
+    match l.bound:
+        case Bound.OnePart(m): models.push(m)
+        case Bound.Parts(m):
+            for c in m.components: models.push(c.model)
     var checked: [Finished] = []
     var all = l.diagnostics
     for m in models:
@@ -351,7 +354,9 @@ fn mesh_set(l: Loaded, o: Options, made: Finished?) -> Result<MeshSet, text>:
                 meshes.push(solid_mesh(c.solid, o.tolerance)?)
                 names.push(c.model.name)
             val list = if o.explode > 0.0: exploded(m.occurrences, o.explode) else: m.occurrences
-            Ok(MeshSet(name: m.name, names: names, meshes: meshes, placed: list.map(\p: Placed3(id: p.id, mesh: p.component, pose: p.pose))))
+            var placed: [Placed3] = []
+            for p in list: placed.push(Placed3(id: p.id, mesh: p.component, pose: p.pose))
+            Ok(MeshSet(name: m.name, names: names, meshes: meshes, placed: placed))
 
 fn build_command(l: Loaded, o: Options) -> Outcome:
     if o.outs.len() == 0: return Outcome(code: 2, output: "build needs --out <file>\n{usage()}")
