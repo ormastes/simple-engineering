@@ -134,14 +134,20 @@ middle=$("$program" measure "$dir/upright.step" | awk -F'\t' '$1 == "box" { prin
 said "$(printf 'disc\t16.000000\t-7.000000\t3.000000')"
 [ "$(grep -c '^ring' "$dir/out")" = 1 ] || { cat "$dir/out" >&2; bad "the plate on XZ has not one outline"; }
 checked=$((checked + 1))
-if "$program" draw "$dir/rim.step" x 99 > "$dir/out" 2>&1; then bad "a plane beside the part cuts it"; fi
-checked=$((checked + 3))
+for at in 99 32 -32; do if "$program" draw "$dir/rim.step" x "$at" > "$dir/out" 2>&1; then bad "a plane at x $at, beside the part or on its outer face, cuts it"; fi; done
+checked=$((checked + 5))
 drawn rim views '<circle cx="48" '
 drawn rim section-x 'points="' --at 0
 grep -oE 'points="[^"]*"' "$dir/drawn.svg" | tr ' "' '\n\n' | grep , | sort > "$dir/corners"
 printf '0,-4\n0,0\n1,-5\n35,-5\n36,-4\n36,0\n' | sort | cmp - "$dir/corners" || { cat "$dir/corners" >&2; bad "the section has other corners"; }
 drawn set/all views 'PART-HIDDEN'
 drawn set/all section-y 'AT Y -7' --at -7
+# Twelve bodies: an answer of more than 12000 bytes has to arrive whole.
+{ printf 'format: "partdown"\nversion: 1\nunits: {length: "mm", angle: "deg"}\nassembly:\n  name: "Row"\n  steps:\n'
+  for i in 0 1 2 3 4 5 6 7 8 9 10 11; do
+    printf '    - id: f%s\n      frame: {origin: [%s, 0, 0], z: [0, 0, 1], x: [1, 0, 0]}\n    - id: p%s\n      use: {part: "sub/cover.partdown.sdn"}\n    - id: j%s\n      joint:\n        fixed: {parent: "f%s", child: "p%s.foot", same_way: true}\n' "$i" $((i * 70)) "$i" "$i" "$i" "$i"
+  done; } > "$dir/set/row.partdown.sdn"
+drawn set/row views '<circle cx="818" '
 if PARTDOWN_GEOMETRY=$dir/not-there "$bench" partdown preview "$dir/set/all.partdown.sdn" --view views --out "$dir/none.svg" > "$dir/out"; then bad "an assembly was drawn without the program"; fi
 [ ! -e "$dir/none.svg" ] || bad "a refused drawing left a file"
 said 'is not installed'

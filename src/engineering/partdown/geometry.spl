@@ -35,7 +35,9 @@ struct Fault:
 val PROGRAM = "partdown-geometry"
 val TIME_LIMIT_MS = 120000
 val RESULT_LIMIT = 268435456
-val OUTPUT_LIMIT = 16777216
+# Not OUTPUT_LIMIT: rc.87 reads that name as 12000, see
+# native_name_output_limit_reads_12000_2026-12-30 in ormastes/simple.
+val ANSWER_LIMIT = 16777216
 
 val IMPORT_LIMIT = 67108864
 val NO_PROGRAM = "needs the geometry program, which is not installed; docs/partdown.md tells how to build it"
@@ -109,7 +111,7 @@ fn clear_folder(folder: text):
 
 # The answer of the program in lines, the last one "done".
 fn answer_of(program: text, words: [text]) -> Result<[text], Fault>:
-    val ran = process_run_bounded(program, words, TIME_LIMIT_MS, OUTPUT_LIMIT)
+    val ran = process_run_bounded(program, words, TIME_LIMIT_MS, ANSWER_LIMIT)
     val lines = ran.0.trim().split("\n")
     if ran.2 == 1:
         val said = ran.1.trim().split("\t")

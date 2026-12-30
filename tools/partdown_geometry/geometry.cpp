@@ -396,6 +396,11 @@ static void draw_cut(const TopoDS_Shape& all, bool across_x, double at) {
     int body = 0, pieces = 0;
     for (TopExp_Explorer s(all, TopAbs_SOLID); s.More(); s.Next()) {
         body++;
+        // A plane that only touches the solid from outside cuts nothing.
+        Bnd_Box box; BRepBndLib::AddOptimal(s.Current(), box, false, false);
+        double v[6]; box.Get(v[0], v[1], v[2], v[3], v[4], v[5]);
+        int axis = across_x ? 0 : 1;
+        if (at <= v[axis] + 1e-6 || at >= v[axis + 3] - 1e-6) continue;
         BRepAlgoAPI_Common common(s.Current(), plane);
         if (!common.IsDone()) throw Refusal{"", "the solid could not be cut there"};
         for (TopExp_Explorer f(common.Shape(), TopAbs_FACE); f.More(); f.Next()) {
