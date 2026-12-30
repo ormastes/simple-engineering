@@ -110,6 +110,33 @@ holds "$dir/all.stl" 27316.997 12
 grep -q "^solids	4\$" "$dir/out" || { cat "$dir/out" >&2; bad "the STEP file of the assembly does not hold four bodies"; }
 awk -F'\t' '$1 == "volume" { d = $2 - 27316.997; ok = d < 0.001 && d > -0.001 } END { exit !ok }' "$dir/out" || { cat "$dir/out" >&2; bad "the STEP file of the assembly holds another volume"; }
 "$bench" partdown view "$dir/set/all.partdown.sdn" --out "$dir/all.ppm" > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly is not shown"; }
+
+# Drawings. A cut across y through the hole leaves two pieces, each with one
+# bevel of 1 mm; across x it is one plate with both.
+drawn() { # drawn <file> <view> <text in the drawing> [options]
+  file=$1; view=$2; want=$3; shift 3
+  "$bench" partdown preview "$dir/$file.partdown.sdn" --view "$view" --out "$dir/drawn.svg" "$@" > "$dir/out" || { cat "$dir/out" >&2; bad "$file is not drawn as $view"; }
+  grep -qF -- "$want" "$dir/drawn.svg" || { cat "$dir/drawn.svg" >&2; bad "$file, $view: not in the drawing: $want"; }
+  checked=$((checked + 1))
+}
+said() { grep -qF -- "$1" "$dir/out" || { cat "$dir/out" >&2; bad "the program did not say: $1"; }; }
+"$program" draw "$dir/rim.step" y -7 > "$dir/out" || bad "the part cannot be cut"
+[ "$(grep -c '^piece' "$dir/out")" = 2 ] || { cat "$dir/out" >&2; bad "the hole does not part the cut"; }
+"$program" draw "$dir/rim.step" views > "$dir/out" || bad "the part cannot be projected"
+said "$(printf 'circle\ttop\tv\t16.000000\t-7.000000\t3.000000')"
+said "$(printf 'line\tfront\th\t13.000000\t0.000000\t13.000000\t5.000000')"
+if "$program" draw "$dir/rim.step" x 99 > "$dir/out" 2>&1; then bad "a plane beside the part cuts it"; fi
+checked=$((checked + 3))
+drawn rim views '<circle cx="48" '
+drawn rim section-x 'points="' --at 0
+grep -oE 'points="[^"]*"' "$dir/drawn.svg" | tr ' "' '\n\n' | grep , | sort > "$dir/corners"
+printf '0,-4\n0,0\n1,-5\n35,-5\n36,-4\n36,0\n' | sort | cmp - "$dir/corners" || { cat "$dir/corners" >&2; bad "the section has other corners"; }
+drawn set/all views 'PART-HIDDEN'
+drawn set/all section-y 'AT Y -7' --at -7
+if PARTDOWN_GEOMETRY=$dir/not-there "$bench" partdown preview "$dir/set/all.partdown.sdn" --view views --out "$dir/none.svg" > "$dir/out"; then bad "an assembly was drawn without the program"; fi
+[ ! -e "$dir/none.svg" ] || bad "a refused drawing left a file"
+said 'is not installed'
+if "$bench" partdown preview "$dir/set/all.partdown.sdn" --view sketch --out "$dir/none.svg" > "$dir/out"; then bad "an assembly has a sketch"; fi
 sed -i.bak 's/size: 2}/size: 50}/' "$dir/set/lever.partdown.sdn"
 refused set/all 'lever.partdown.sdn: soft'
 checked=$((checked + 4))

@@ -19,11 +19,11 @@ use engineering.partdown.quantity.{quantity_text}
 use engineering.partdown.graph.{Design, Diagnostic, Step, Arg, is_error, has_errors, graph_digest, source_revision, arg_word, failure}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, finished_solid, solid_volume, solid_box, geometry_digest}
 use engineering.partdown.assembly.{AssemblyModel, bind_assembly, read_design, read_inside, exploded, folder_of, file_of}
-use engineering.partdown.geometry.{Fault, Finished, own_body, run_geometry, run_parts}
+use engineering.partdown.geometry.{Fault, Finished, own_body, run_geometry, run_parts, run_drawing, Projection}
 use engineering.partdown.mesh.{Mesh, solid_mesh, triangle_count}
 use engineering.partdown.export_mesh.{MeshSet, Placed3, single_mesh, write_stl, write_3mf, write_glb, write_scene}
 use engineering.partdown.step_file.{part_step, assembly_step}
-use engineering.partdown.drawing.{View, make_drawing, drawing_svg, drawing_dxf}
+use engineering.partdown.drawing.{View, fit_drawing, needs_projection, drawing_svg, drawing_dxf}
 use engineering.partdown.write.{conversion_losses, write_sdn, write_source}
 use engineering.partdown.edit.{EditSession}
 use engineering.partdown.linked.{LinkedView, linked_step, whole_numbers}
@@ -449,28 +449,54 @@ fn preview_command(l: Loaded, o: Options) -> Outcome:
     val view = read_view(o)
     if view.is_err(): return refuse_outcome(view.unwrap_err())
     if refuses_input(l, path): return refuse_outcome("{path} is an input of this design")
-    match l.bound:
-        case Bound.Parts(_): refuse_outcome("preview draws one part; build an assembly as .scene.sdn, .glb or .step")
-        case Bound.OnePart(m):
-            var lines = l.diagnostics.map(\d: diagnostic_line(l.path, d))
-            val incomplete = has_errors(l.diagnostics)
-            # A sketch may be looked at while the rest is unfinished. A body may not.
-            if incomplete and not o.view.starts_with("sketch"): return Outcome(code: 1, output: (lines + ["refused: nothing was written"]).join("\n"))
-            val d = make_drawing(m, view.unwrap())
-            if d.is_err(): return refuse_outcome(d.unwrap_err())
-            var body = ""
-            if path.to_lower().ends_with(".svg"):
-                body = drawing_svg(m, d.unwrap())
-            elif path.to_lower().ends_with(".dxf"):
-                val got = drawing_dxf(m, d.unwrap())
-                if got.is_err(): return refuse_outcome(got.unwrap_err())
-                body = got.unwrap()
-            else: return refuse_outcome("no drawing writer for {path}; use .svg or .dxf")
-            match publish([Artifact(path: path, data: text_bytes(body))]):
-                case Err(why): refuse_outcome(why)
-                case Ok(_):
-                    lines.push("{path}: {o.view}, scale {d.unwrap().scale.paper}:{d.unwrap().scale.model} on A3" + (if incomplete: "; the part itself is INCOMPLETE" else: ""))
-                    Outcome(code: 0, output: lines.join("\n"))
+    var lines = l.diagnostics.map(\d: diagnostic_line(l.path, d))
+    val incomplete = has_errors(l.diagnostics)
+    val whole = match l.bound:
+        case Bound.OnePart(m): needs_projection(m, view.unwrap())
+        case Bound.Parts(_): true
+    if whole and o.view.starts_with("sketch"): return refuse_outcome("an assembly has no sketch; use --view views, section-x or section-y")
+    # A sketch may be looked at while the rest is unfinished. A body may not.
+    if incomplete and not o.view.starts_with("sketch"): return Outcome(code: 1, output: (lines + ["refused: nothing was written"]).join("\n"))
+    val m = match l.bound:
+        case Bound.OnePart(one): one
+        case Bound.Parts(all): PartModel(name: all.name, material: "", unit: all.unit, params: [], sketches: [], solids: [], finish: [], frames: [], diagnostics: [])
+    var made: Projection? = None
+    if whole:
+        val ready = complete(l)
+        if has_errors(ready): return Outcome(code: 1, output: (ready.map(\d: diagnostic_line(l.path, d)) + ["refused: nothing was written"]).join("\n"))
+        match run_whole(l, view.unwrap()):
+            case Ok(p):
+                made = Some(p)
+            case Err(e): return Outcome(code: 1, output: (lines + [diagnostic_line(l.path, geometry_failure(l, e)), "refused: nothing was written"]).join("\n"))
+    val d = fit_drawing(m, view.unwrap(), made)
+    if d.is_err(): return refuse_outcome(d.unwrap_err())
+    var body = ""
+    if path.to_lower().ends_with(".svg"):
+        body = drawing_svg(m, d.unwrap())
+    elif path.to_lower().ends_with(".dxf"):
+        val got = drawing_dxf(m, d.unwrap())
+        if got.is_err(): return refuse_outcome(got.unwrap_err())
+        body = got.unwrap()
+    else: return refuse_outcome("no drawing writer for {path}; use .svg or .dxf")
+    match publish([Artifact(path: path, data: text_bytes(body))]):
+        case Err(why): refuse_outcome(why)
+        case Ok(_):
+            val by = if val p = made: ", by {p.by}" else: ""
+            lines.push("{path}: {o.view}, scale {d.unwrap().scale.paper}:{d.unwrap().scale.model} on A3{by}" + (if incomplete: "; the part itself is INCOMPLETE" else: ""))
+            Outcome(code: 0, output: lines.join("\n"))
+
+# The bodies of the design, as they stand, drawn by the geometry program.
+fn run_whole(l: Loaded, view: View) -> Result<Projection, Fault>:
+    val made = run_bodies(l, 0.0, false)?
+    val step = step_body(l, made)
+    if step.is_err(): return Err(Fault(step: "", why: step.unwrap_err()))
+    val how = match view:
+        case View.Section(plane):
+            match plane:
+                case SectionPlane.AtX(c): ["x", format_decimal(c.nm, 1000000, 6)]
+                case SectionPlane.AtY(c): ["y", format_decimal(c.nm, 1000000, 6)]
+        case _: ["views"]
+    run_drawing(step.unwrap(), how)
 
 # ---- conversion ----
 

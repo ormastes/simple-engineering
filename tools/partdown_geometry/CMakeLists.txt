@@ -10,7 +10,7 @@ endif()
 add_executable(partdown-geometry geometry.cpp)
 target_include_directories(partdown-geometry PRIVATE ${OpenCASCADE_INCLUDE_DIR})
 target_link_directories(partdown-geometry PRIVATE ${OpenCASCADE_LIBRARY_DIR})
-target_link_libraries(partdown-geometry PRIVATE TKDESTEP TKDE TKXSBase TKFillet TKMesh TKTopAlgo TKShHealing TKPrim TKBool TKBO TKGeomAlgo TKGeomBase TKBRep TKG3d TKG2d TKMath TKernel)
+target_link_libraries(partdown-geometry PRIVATE TKDESTEP TKDE TKXSBase TKFillet TKMesh TKHLR TKTopAlgo TKShHealing TKPrim TKBool TKBO TKGeomAlgo TKGeomBase TKBRep TKG3d TKG2d TKMath TKernel)
 # The libraries stand in ../lib, where anyone can put their own build of them.
 if(APPLE)
   set(own_libraries "@loader_path/../lib")

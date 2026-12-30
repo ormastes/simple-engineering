@@ -11,9 +11,11 @@ use engineering.partdown.assembly.{read_design}
 use engineering.partdown.model.{PartModel, bind_part, finished_solid}
 use engineering.partdown.write.{write_sdn, conversion_losses}
 use engineering.partdown.edit.{renamed_step}
-use engineering.partdown.drawing.{View, make_drawing}
+use engineering.partdown.drawing.{View, make_drawing, fit_drawing, needs_projection, drawing_svg, drawing_dxf}
 use engineering.partdown.mesh.{mesh_volume, triangle_count}
-use engineering.partdown.geometry.{finish_text, mesh_of}
+use engineering.partdown.geometry.{finish_text, mesh_of, projection_of}
+use engineering.mech.section.{SectionPlane}
+use engineering.core.units.{ExactLength}
 
 val ROUNDED = "test/fixtures/partdown/rounded.partdown.sdn"
 
@@ -73,6 +75,45 @@ describe "edges and imports in a design":
         expect(graph_digest(read_design(write_sdn(d)).unwrap())).to_equal(graph_digest(d))
         expect(finish_text(model_of(renamed_step(file_read_text(ROUNDED), "blank", "plate").unwrap()))).to_start_with("fillet\tpost\t2\tbetween\tplate.side0\tplate.side1")
         expect(conversion_losses(d, true).len()).to_equal(3)
+
+val BOX = "by\tTest\nvolume\t6\nbox\t-1.000000\t-2.000000\t0.000000\t3.000000\t4.000000\t5.000000\n"
+
+describe "drawings of the geometry program":
+    it "stands the top view above and the right view beside the front view":
+        val said = BOX + "line\tfront\tv\t-1.000000\t0.000000\t3.000000\t0.000000\ncircle\ttop\tv\t1.000000\t1.000000\t0.500000\nline\tright\th\t-2.000000\t0.000000\t-2.000000\t5.000000\narc\ttop\tv\t0.000000\t0.000000\t1.000000\t270.000000\t0.000000\ndone"
+        val p = projection_of(said.split("\n")).unwrap()
+        val m = model_of(file_read_text(ROUNDED))
+        val d = fit_drawing(m, View.ThreeViews, Some(p)).unwrap()
+        # 10:1, so text is 0.25 mm of the part high and a step is 0.75.
+        expect(d.scale.paper).to_equal(10)
+        val svg = drawing_svg(m, d)
+        expect(svg).to_contain("<line x1=\"0\" y1=\"0\" x2=\"4\" y2=\"0\"/>")
+        expect(svg).to_contain("<circle cx=\"2\" cy=\"-10.25\" r=\"0.5\"/>")
+        expect(svg).to_contain("<g class=\"PART-HIDDEN\" data-feature=\"right\"><line x1=\"6.25\" y1=\"0\" x2=\"6.25\" y2=\"-5\"/></g>")
+        expect(drawing_dxf(m, d).unwrap()).to_contain("PART-HIDDEN")
+
+    it "hatches a cut face around its opening":
+        val said = BOX + "piece\t1\nring\t-1.000000\t0.000000\t3.000000\t0.000000\t3.000000\t5.000000\t-1.000000\t5.000000\ndisc\t1.000000\t2.500000\t1.000000\npiece\t2\nring\t3.000000\t0.000000\t4.000000\t0.000000\t4.000000\t5.000000\ndone"
+        val p = projection_of(said.split("\n")).unwrap()
+        expect(p.curves.len()).to_equal(3)
+        expect(p.curves[2].body).to_equal(2)
+        val m = model_of(file_read_text(ROUNDED))
+        val svg = drawing_svg(m, fit_drawing(m, View.Section(SectionPlane.AtY(ExactLength(nm: 1000000))), Some(p)).unwrap())
+        expect(svg.split("class=\"PART-HATCH\"").len()).to_equal(3)
+        expect(svg).to_contain("<circle cx=\"2\" cy=\"-2.5\" r=\"1\"/>")
+        expect(svg).to_contain("AT Y 1")
+
+    it "asks the program only for what it cannot draw itself":
+        val m = model_of(file_read_text(ROUNDED))
+        expect(needs_projection(m, View.Sketch(""))).to_equal(false)
+        expect(needs_projection(m, View.ThreeViews)).to_equal(true)
+        val plain = model_of(file_read_text("test/fixtures/partdown/linkage/base.partdown.sdn"))
+        expect(needs_projection(plain, View.ThreeViews)).to_equal(false)
+        expect(needs_projection(plain, View.Section(SectionPlane.AtX(ExactLength(nm: 0))))).to_equal(false)
+
+    it "refuses an answer it cannot read":
+        for wrong in ["line\tfront\tv\t1\t2\t3", "line\tfront\tv\t1\t2\t3\tnan", "ring\t0\t0\t1\t0\t1\t1", "piece\t1\nring\t0\t0\t1\t0", "blob\t1", ""]:
+            expect(projection_of((BOX + wrong + "\ndone").split("\n")).is_err()).to_equal(true)
 
 describe "the mesh of the geometry program":
     it "joins the faces at their points":

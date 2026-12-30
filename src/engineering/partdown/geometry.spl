@@ -50,6 +50,23 @@ pub fn geometry_program() -> text?:
         if folder.starts_with("/") and file_exists("{folder}/{PROGRAM}"): return Some("{folder}/{PROGRAM}")
     None
 
+# A curve of a view, or a loop of a cut face: "line", "circle", "arc", "path",
+# "ring" or "disc", with its numbers in nanometres (angles in microdegrees).
+# `piece` counts the cut faces from 1 and `body` the solids; both are 0 in a view.
+struct Curve:
+    kind: text
+    view: text
+    hidden: bool
+    piece: i64
+    body: i64
+    at: [i64]
+
+struct Projection:
+    by: text
+    low: [i64]
+    high: [i64]
+    curves: [Curve]
+
 fn finish_line(f: Finish) -> text:
     val size = format_decimal(f.size.nm, 1000000, 6)
     if f.other == "": "{f.op}\t{f.id}\t{size}\taround\t{f.face}" else: "{f.op}\t{f.id}\t{size}\tbetween\t{f.face}\t{f.other}"
@@ -75,13 +92,75 @@ pub fn run_geometry(m: PartModel, root: text, tolerance: f64) -> Result<Finished
     else:
         if m.solids.len() == 0: return Err(fault("the part has no solid"))
         body = part_step(m.name, m.solids[0]).bytes()
-    val folder = secure_temp_dir_raw(env_get_or("TMPDIR", "/tmp"), "partdown-")
-    if folder.len() <= 0: return Err(fault("cannot make a private folder for the geometry program"))
+    val folder = private_folder()?
     val done = run_in(folder, program.unwrap(), m, body, tolerance)
+    clear_folder(folder)
+    done
+
+fn private_folder() -> Result<text, Fault>:
+    val folder = secure_temp_dir_raw(env_get_or("TMPDIR", "/tmp"), "partdown-")
+    if folder.len() <= 0: Err(fault("cannot make a private folder for the geometry program")) else: Ok(folder)
+
+fn clear_folder(folder: text):
     for name in ["job", "body.step", "out.step", "out.mesh"]:
         if file_exists("{folder}/{name}"): file_delete("{folder}/{name}")
     dir_remove(folder, false)
-    done
+
+# The answer of the program in lines, the last one "done".
+fn answer_of(program: text, words: [text]) -> Result<[text], Fault>:
+    val ran = process_run_bounded(program, words, TIME_LIMIT_MS, OUTPUT_LIMIT)
+    val lines = ran.0.trim().split("\n")
+    if ran.2 == 1:
+        val said = ran.1.trim().split("\t")
+        if said.len() == 2: return Err(Fault(step: said[0], why: said[1]))
+        if said.len() == 1 and ran.1.starts_with("\t"): return Err(fault(said[0]))
+    if ran.2 != 0 or lines[lines.len() - 1] != "done": return Err(fault("the geometry program stopped without an answer (exit code {ran.2}): {ran.1.trim()}"))
+    Ok(lines)
+
+# The outlines of the bodies in a STEP file: `how` is "views", or "x" or "y"
+# and where to cut in millimetres.
+pub fn run_drawing(step: [u8], how: [text]) -> Result<Projection, Fault>:
+    val program = geometry_program()
+    if program.is_none(): return Err(fault("this drawing " + NO_PROGRAM))
+    val folder = private_folder()?
+    val written = file_write_bytes("{folder}/body.step", step)
+    val got = if written: answer_of(program.unwrap(), ["draw", "{folder}/body.step"] + how) else: Err(fault("cannot write the files for the geometry program"))
+    clear_folder(folder)
+    projection_of(got?)
+
+pub fn projection_of(lines: [text]) -> Result<Projection, Fault>:
+    val bad = fault("the geometry program gave a drawing that cannot be read")
+    var out = Projection(by: "", low: [], high: [], curves: [])
+    var piece = 0
+    var body = 0
+    for line in lines:
+        val w = line.split("\t")
+        val kind = w[0]
+        if kind == "by" and w.len() == 2:
+            out.by = w[1]
+        elif kind == "box":
+            val v = all_nm(w, 1, 6)
+            if v.is_none(): return Err(bad)
+            out.low = v.unwrap().slice(0, 3)
+            out.high = v.unwrap().slice(3, 6)
+        elif kind == "piece" and w.len() == 2:
+            piece = piece + 1
+            val n = read_number(w[1])
+            if n.is_none(): return Err(bad)
+            body = n.unwrap() / 1000000
+        elif kind == "ring" or kind == "disc":
+            val v = all_nm(w, 1, w.len() - 1)
+            if v.is_none() or piece == 0 or (kind == "disc" and w.len() != 4) or (kind == "ring" and (w.len() < 7 or w.len() % 2 == 0)): return Err(bad)
+            out.curves.push(Curve(kind: kind, view: "", hidden: false, piece: piece, body: body, at: v.unwrap()))
+        elif kind == "line" or kind == "circle" or kind == "arc" or kind == "path":
+            if w.len() < 6: return Err(bad)
+            val v = all_nm(w, 3, w.len() - 3)
+            val count = w.len() - 3
+            if v.is_none() or (kind == "line" and count != 4) or (kind == "circle" and count != 3) or (kind == "arc" and count != 5) or (kind == "path" and (count < 4 or count % 2 == 1)): return Err(bad)
+            out.curves.push(Curve(kind: kind, view: w[1], hidden: w[2] == "h", piece: 0, body: 0, at: v.unwrap()))
+        elif kind != "volume" and kind != "done": return Err(bad)
+    if out.by == "" or out.low.len() != 3 or out.curves.len() == 0: return Err(bad)
+    Ok(out)
 
 fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64) -> Result<Finished, Fault>:
     val name = m.name.replace("\t", " ").replace("\n", " ").replace("\r", " ")
@@ -93,12 +172,7 @@ fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64)
     job.push("step\t{folder}/out.step")
     if tolerance > 0.0: job.push("mesh\t{folder}/out.mesh\t{tolerance}")
     if not file_write_bytes("{folder}/body.step", body) or not file_write_bytes("{folder}/job", (job.join("\n") + "\n").bytes()): return Err(fault("cannot write the files for the geometry program"))
-    val ran = process_run_bounded(program, ["run", "{folder}/job"], TIME_LIMIT_MS, OUTPUT_LIMIT)
-    val lines = ran.0.trim().split("\n")
-    if ran.2 == 1:
-        val said = ran.1.trim().split("\t")
-        if said.len() == 2: return Err(Fault(step: said[0], why: said[1]))
-    if ran.2 != 0 or lines[lines.len() - 1] != "done": return Err(fault("the geometry program stopped without an answer (exit code {ran.2}): {ran.1.trim()}"))
+    val lines = answer_of(program, ["run", "{folder}/job"])?
     val step = file_read_regular_no_follow_bounded_bytes("{folder}/out.step", RESULT_LIMIT)
     if step.is_err(): return Err(fault("the geometry program left no STEP file"))
     var out = Finished(by: "", volume: 0.0, low: [], high: [], faces: [], step: step.unwrap(), mesh: None)

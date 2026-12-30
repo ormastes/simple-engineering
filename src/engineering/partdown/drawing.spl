@@ -3,16 +3,17 @@
 # Curves stay analytic: a circle is a circle in both formats. Coordinates are
 # millimetres of the part; an SVG prints at the scale of the sheet.
 
-use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_decimal}
+use engineering.core.units.{ExactLength, ExactAngle, LengthUnit, format_decimal, format_length}
 use engineering.core.geom.{Point2, point_nm, round_nm, radians}
 use engineering.core.model.{Document, DocumentId, Revision, FeatureId, Record}
 use engineering.drafting.entities.{Entity, Shape, Layout, entity_record, layer_record, layout_record}
-use engineering.drafting.hatch.{HatchLoop, hatch_lines}
+use engineering.drafting.hatch.{HatchLoop, HatchFill, hatch_lines}
 use engineering.drafting.render.{dimension_shapes}
 use engineering.drafting.dxf_write.{write_dxf}
-use engineering.mech.views.{VISIBLE, SIZES, plate_views}
-use engineering.mech.section.{SectionPlane, plate_section, section_layers}
+use engineering.mech.views.{VISIBLE, HIDDEN, SIZES, plate_views}
+use engineering.mech.section.{SectionPlane, CUT_HATCH, plate_section, section_layers}
 use engineering.partdown.model.{PartModel, SketchModel, Solid, solid_plate, outline_box}
+use engineering.partdown.geometry.{Curve, Projection}
 use std.common.math.special.{sin_f64, cos_f64}
 
 enum View:
@@ -79,6 +80,94 @@ pub fn pick_sketch(m: PartModel, id: text) -> Result<SketchModel, text>:
     val last: SketchModel = all[all.len() - 1]
     Ok(last)
 
+# Whether the drawing has to come from the geometry program: it draws every
+# body, this program only its own, and three views only without hidden edges.
+pub fn needs_projection(m: PartModel, view: View) -> bool:
+    match view:
+        case View.Sketch(_): false
+        case View.Section(_): m.finish.len() > 0
+        case View.ThreeViews: m.finish.len() > 0 or (m.solids.len() > 0 and view_entities(m, view, ExactLength(nm: 2500000)).is_err())
+
+fn curve_shape(c: Curve, dx: i64, dy: i64) -> Shape:
+    if c.kind == "circle" or c.kind == "arc":
+        val center = point_nm(c.at[0] + dx, c.at[1] + dy)
+        if c.kind == "circle": return Shape.Circle(center, ExactLength(nm: c.at[2]))
+        return Shape.Arc(center, ExactLength(nm: c.at[2]), ExactAngle(udeg: c.at[3]), ExactAngle(udeg: c.at[4]))
+    val points = curve_points(c, dx, dy)
+    if c.kind == "line": Shape.Line(points[0], points[1]) else: Shape.Polyline(points, false)
+
+fn curve_points(c: Curve, dx: i64, dy: i64) -> [Point2]:
+    var out: [Point2] = []
+    var i = 0
+    while i + 1 < c.at.len():
+        out.push(point_nm(c.at[i] + dx, c.at[i + 1] + dy))
+        i = i + 2
+    out
+
+fn overall(out: [Entity], x: i64, y: i64, w: i64, h: i64, step: i64) -> [Entity]:
+    out + [
+        drawing_entity(SIZES, "overall", Shape.Dimension(point_nm(x, y), point_nm(x + w, y), point_nm(x, y - step), false)),
+        drawing_entity(SIZES, "overall", Shape.Dimension(point_nm(x, y), point_nm(x, y + h), point_nm(x - step, y), true))
+    ]
+
+# Third-angle layout as in views.spl, in the axes of the world: the front
+# view looks along +Y. Hidden lines come first, so that seen ones cover them.
+fn projected_views(name: text, p: Projection, height: ExactLength) -> [Entity]:
+    val step = height.nm * 3
+    val w = p.high[0] - p.low[0]
+    val d = p.high[1] - p.low[1]
+    val h = p.high[2] - p.low[2]
+    val top_y = h + step * 3
+    val right_x = w + step * 3
+    var out: [Entity] = []
+    for hidden in [true, false]:
+        for c in p.curves:
+            if c.hidden != hidden: continue
+            var dx = 0 - p.low[0]
+            var dy = 0 - p.low[2]
+            if c.view == "top":
+                dy = top_y - p.low[1]
+            elif c.view == "right":
+                dx = right_x - p.low[1]
+            out.push(drawing_entity(if hidden: HIDDEN else: VISIBLE, c.view, curve_shape(c, dx, dy)))
+    out = overall(out, 0, 0, w, h, step)
+    out.push(drawing_entity(SIZES, "overall", Shape.Dimension(point_nm(0, top_y), point_nm(0, top_y + d), point_nm(0 - step, top_y), true)))
+    out.push(drawing_entity(SIZES, "overall", Shape.Label(point_nm(right_x, top_y + d - step), height, name)))
+    out
+
+# Every cut face with its openings; neighbouring bodies are hatched across.
+fn projected_section(name: text, p: Projection, plane: SectionPlane, height: ExactLength, unit: LengthUnit) -> [Entity]:
+    var axis = "X"
+    var left = p.low[1]
+    var offset = ExactLength(nm: 0)
+    match plane:
+        case SectionPlane.AtX(c): offset = c
+        case SectionPlane.AtY(c):
+            axis = "Y"
+            left = p.low[0]
+            offset = c
+    var out: [Entity] = []
+    var piece = 1
+    while true:
+        var loops: [HatchLoop] = []
+        var body = 0
+        for c in p.curves:
+            if c.piece != piece: continue
+            body = c.body
+            if c.kind == "disc":
+                val center = point_nm(c.at[0] - left, c.at[1] - p.low[2])
+                loops.push(HatchLoop.Disc(center, ExactLength(nm: c.at[2])))
+                out.push(drawing_entity(VISIBLE, "body {body}", Shape.Circle(center, ExactLength(nm: c.at[2]))))
+            else:
+                val points = curve_points(c, 0 - left, 0 - p.low[2])
+                loops.push(HatchLoop.Ring(points))
+                out.push(drawing_entity(VISIBLE, "body {body}", Shape.Polyline(points, true)))
+        if loops.len() == 0: break
+        out.push(drawing_entity(CUT_HATCH, "body {body}", Shape.Hatch(HatchFill(loops: loops, angle: ExactAngle(udeg: if body % 2 == 1: 45000000 else: 135000000), spacing: height, origin: point_nm(0, 0)))))
+        piece = piece + 1
+    out.push(drawing_entity(SIZES, "section", Shape.Label(point_nm(0, 0 - height.nm * 2), height, "SECTION A  {name}  AT {axis} {format_length(offset, unit)}")))
+    out
+
 fn view_entities(m: PartModel, view: View, height: ExactLength) -> Result<[Entity], text>:
     val sketch = match view:
         case View.Sketch(_): true
@@ -109,10 +198,19 @@ fn shape_points(s: Shape) -> [Point2]:
         case Shape.Label(at, h, value): [at, point_nm(at.x.nm + h.nm * value.len(), at.y.nm + h.nm)]
         case _: []
 
-pub fn make_drawing(m: PartModel, view: View) -> Result<Drawing, text>:
+pub fn make_drawing(m: PartModel, view: View) -> Result<Drawing, text>: fit_drawing(m, view, None)
+
+# With `made` the body comes from the geometry program and `m` gives only the
+# name and the unit.
+pub fn fit_drawing(m: PartModel, view: View, made: Projection?) -> Result<Drawing, text>:
     for s in SCALES:
         val height = ExactLength(nm: 2500000 * s[1] / s[0])
-        val entities = view_entities(m, view, height)?
+        var entities: [Entity] = []
+        if val p = made:
+            match view:
+                case View.Section(plane): entities = projected_section(m.name, p, plane, height, m.unit)
+                case _: entities = projected_views(m.name, p, height)
+        else: entities = view_entities(m, view, height)?
         var points: [Point2] = []
         for e in entities:
             for shape in plain_shapes(e, height, m.unit): points = points + shape_points(shape)

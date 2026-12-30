@@ -4,6 +4,13 @@
 //   partdown-geometry version
 //   partdown-geometry run <job file>
 //   partdown-geometry measure <file.step>     solids, volume and box of any STEP file
+//   partdown-geometry draw <file.step> views
+//   partdown-geometry draw <file.step> x|y <mm>
+//
+// `draw` prints the curves of the front, top and right view, `v` seen or `h`
+// hidden, or for a cut across x or y the loops of every cut face:
+//   line|circle|arc|path  front|top|right  v|h  <numbers>     arcs run counterclockwise, in degrees
+//   piece <solid>, then ring|disc <numbers> for its outline and its openings
 //
 // A job is lines of words separated by one tab; lengths are millimetres. The
 // first line is `job<tab>1`.
@@ -19,16 +26,25 @@
 // Exit 0 means that every step gave one valid solid. Anything else is a
 // refusal with one line on stderr, `<id><tab><reason>`, and no files.
 #include <APIHeaderSection_MakeHeader.hxx>
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepAlgoAPI_Common.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
+#include <BRepLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepTools.hxx>
+#include <BRepTools_WireExplorer.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
+#include <GCPnts_QuasiUniformDeflection.hxx>
 #include <GProp_GProps.hxx>
+#include <HLRAlgo_Projector.hxx>
+#include <HLRBRep_Algo.hxx>
+#include <HLRBRep_HLRToShape.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <Interface_Static.hxx>
 #include <Message.hxx>
@@ -55,6 +71,8 @@
 #include <XSControl_TransferReader.hxx>
 #include <XSControl_TransferWriter.hxx>
 #include <XSControl_WorkSession.hxx>
+#include <gp_Circ.hxx>
+#include <gp_Pln.hxx>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -263,16 +281,152 @@ static void measured(const TopoDS_Shape& shape) {
 }
 
 // Every body counts where it stands, so a part used twice counts twice.
-static void measure(const std::string& path) {
+static TopoDS_Shape read_all(const std::string& path) {
     STEPControl_Reader r;
     if (r.ReadFile(path.c_str()) != IFSelect_RetDone) throw Refusal{"", "the STEP file could not be read"};
     r.TransferRoots();
     if (r.NbShapes() == 0) throw Refusal{"", "the STEP file holds no shape"};
     TopoDS_Shape all = r.OneShape();
     if (!BRepCheck_Analyzer(all).IsValid()) throw Refusal{"", "the STEP file holds a shape that is not valid"};
+    return all;
+}
+
+static void measure(const std::string& path) {
+    TopoDS_Shape all = read_all(path);
     int solids = 0; for (TopExp_Explorer e(all, TopAbs_SOLID); e.More(); e.Next()) solids++;
     measured(all);
     printf("solids\t%d\ndone\n", solids);
+}
+
+static std::string number(double v) {
+    char out[64]; snprintf(out, sizeof out, "\t%.6f", std::fabs(v) < 5e-7 ? 0.0 : v); return out;
+}
+
+// Points at most 0.01 mm off the curve, in the direction of the edge.
+static std::vector<gp_Pnt> points_of(const TopoDS_Edge& e) {
+    BRepAdaptor_Curve c(e); std::vector<gp_Pnt> out;
+    if (c.GetType() == GeomAbs_Line) out = {c.Value(c.FirstParameter()), c.Value(c.LastParameter())};
+    else {
+        GCPnts_QuasiUniformDeflection d(c, 0.01);
+        if (!d.IsDone()) throw Refusal{"", "a curve could not be drawn"};
+        for (int i = 1; i <= d.NbPoints(); i++) out.push_back(d.Value(i));
+    }
+    if (e.Orientation() == TopAbs_REVERSED) out.assign(out.rbegin(), out.rend());
+    return out;
+}
+
+static bool before(const gp_Pnt& a, const gp_Pnt& b) { return a.X() < b.X() - 1e-7 || (a.X() <= b.X() + 1e-7 && a.Y() < b.Y()); }
+
+// How far p lies from the line through a and b, seen along z.
+static double beside(const gp_Pnt& a, const gp_Pnt& b, const gp_Pnt& p) {
+    double x = b.X() - a.X(), y = b.Y() - a.Y(), size = std::hypot(x, y);
+    return size < 1e-9 ? 1e9 : std::fabs(x * (p.Y() - a.Y()) - y * (p.X() - a.X())) / size;
+}
+
+using Segment = std::pair<gp_Pnt, gp_Pnt>;
+
+// Whether lines that are seen lie over the whole of a hidden one.
+static bool covered(const Segment& s, const std::vector<Segment>& over) {
+    double size = s.first.Distance(s.second), done = 0; bool more = true;
+    auto along = [&](const gp_Pnt& p) { return ((p.X() - s.first.X()) * (s.second.X() - s.first.X()) + (p.Y() - s.first.Y()) * (s.second.Y() - s.first.Y())) / size; };
+    while (more && done < size - 1e-6) {
+        more = false;
+        for (auto& o : over) {
+            if (beside(s.first, s.second, o.first) > 1e-6 || beside(s.first, s.second, o.second) > 1e-6) continue;
+            double from = std::min(along(o.first), along(o.second)), to = std::max(along(o.first), along(o.second));
+            if (from <= done + 1e-6 && to > done + 1e-6) { done = to; more = true; }
+        }
+    }
+    return done >= size - 1e-6;
+}
+
+// One curve of a view that lies flat in x and y; straight ones also give
+// their ends, the one that sorts first in front, so equal lines are equal text.
+static std::pair<std::string, std::string> curve_text(const TopoDS_Edge& e, std::vector<Segment>& straight) {
+    BRepAdaptor_Curve c(e);
+    gp_Pnt a = c.Value(c.FirstParameter()), b = c.Value(c.LastParameter());
+    if (c.GetType() == GeomAbs_Circle && std::fabs(std::fabs(c.Circle().Axis().Direction().Z()) - 1) < 1e-9) {
+        gp_Circ k = c.Circle(); gp_Pnt m = k.Location();
+        std::string where = number(m.X()) + number(m.Y()) + number(k.Radius());
+        if (c.LastParameter() - c.FirstParameter() > 2 * M_PI - 1e-9) return {"circle", where};
+        if (k.Axis().Direction().Z() < 0) std::swap(a, b);
+        auto turn = [&](const gp_Pnt& p) { double t = std::atan2(p.Y() - m.Y(), p.X() - m.X()) * 180 / M_PI; return t < -5e-7 ? t + 360 : t; };
+        return {"arc", where + number(turn(a)) + number(turn(b))};
+    }
+    auto points = points_of(e);
+    // A curve seen from its side is a line.
+    gp_Pnt low = points[0], high = points[0];
+    for (auto& p : points) { if (before(p, low)) low = p; if (before(high, p)) high = p; }
+    bool flat = low.Distance(high) > 1e-7;
+    for (auto& p : points) if (flat && beside(low, high, p) > 1e-6) flat = false;
+    if (flat) { points = {low, high}; straight.push_back({low, high}); }
+    std::string out; for (auto& p : points) out += number(p.X()) + number(p.Y());
+    return {points.size() == 2 ? "line" : "path", out};
+}
+
+static void draw_views(const TopoDS_Shape& all) {
+    struct { const char* name; gp_Dir toward, right; } views[] = {{"front", gp_Dir(0, -1, 0), gp_Dir(1, 0, 0)}, {"top", gp_Dir(0, 0, 1), gp_Dir(1, 0, 0)}, {"right", gp_Dir(1, 0, 0), gp_Dir(0, 1, 0)}};
+    for (auto& v : views) {
+        Handle(HLRBRep_Algo) algo = new HLRBRep_Algo();
+        algo->Add(all); algo->Projector(HLRAlgo_Projector(gp_Ax2(gp_Pnt(0, 0, 0), v.toward, v.right)));
+        algo->Update(); algo->Hide();
+        HLRBRep_HLRToShape lines(algo);
+        std::set<std::string> seen; std::vector<Segment> over;
+        auto put = [&](TopoDS_Shape found, const char* kind) {
+            if (found.IsNull()) return;
+            BRepLib::BuildCurves3d(found);
+            for (TopExp_Explorer e(found, TopAbs_EDGE); e.More(); e.Next()) {
+                std::vector<Segment> straight;
+                auto text = curve_text(TopoDS::Edge(e.Current()), straight);
+                if (kind[0] == 'v') over.insert(over.end(), straight.begin(), straight.end());
+                else if (!straight.empty() && covered(straight[0], over)) continue;
+                if (seen.insert(text.first + text.second).second) printf("%s\t%s\t%s%s\n", text.first.c_str(), v.name, kind, text.second.c_str());
+            }
+        };
+        // Edges between tangent faces, such as the ends of a fillet, are left out.
+        put(lines.VCompound(), "v"); put(lines.OutLineVCompound(), "v");
+        put(lines.HCompound(), "h"); put(lines.OutLineHCompound(), "h");
+    }
+}
+
+// To the right is y for a cut across x, and x for a cut across y; z is up.
+static void draw_cut(const TopoDS_Shape& all, bool across_x, double at) {
+    TopoDS_Face plane = BRepBuilderAPI_MakeFace(across_x ? gp_Pln(gp_Pnt(at, 0, 0), gp_Dir(1, 0, 0)) : gp_Pln(gp_Pnt(0, at, 0), gp_Dir(0, 1, 0)), -1e6, 1e6, -1e6, 1e6);
+    int body = 0, pieces = 0;
+    for (TopExp_Explorer s(all, TopAbs_SOLID); s.More(); s.Next()) {
+        body++;
+        BRepAlgoAPI_Common common(s.Current(), plane);
+        if (!common.IsDone()) throw Refusal{"", "the solid could not be cut there"};
+        for (TopExp_Explorer f(common.Shape(), TopAbs_FACE); f.More(); f.Next()) {
+            pieces++; printf("piece\t%d\n", body);
+            for (TopExp_Explorer w(f.Current(), TopAbs_WIRE); w.More(); w.Next()) {
+                std::vector<gp_Pnt> loop; int edges = 0; std::string disc;
+                for (BRepTools_WireExplorer e(TopoDS::Wire(w.Current()), TopoDS::Face(f.Current())); e.More(); e.Next()) {
+                    edges++;
+                    BRepAdaptor_Curve c(e.Current());
+                    if (c.GetType() == GeomAbs_Circle && c.LastParameter() - c.FirstParameter() > 2 * M_PI - 1e-9) { gp_Pnt m = c.Circle().Location(); disc = number(across_x ? m.Y() : m.X()) + number(m.Z()) + number(c.Circle().Radius()); }
+                    auto points = points_of(e.Current());
+                    loop.insert(loop.end(), points.begin(), points.end() - 1);
+                }
+                if (edges == 1 && !disc.empty()) { printf("disc%s\n", disc.c_str()); continue; }
+                if (loop.size() < 3) throw Refusal{"", "the cut has an open outline"};
+                printf("ring"); for (auto& p : loop) printf("%s%s", number(across_x ? p.Y() : p.X()).c_str(), number(p.Z()).c_str());
+                printf("\n");
+            }
+        }
+    }
+    if (pieces == 0) throw Refusal{"", "the plane does not cut it"};
+}
+
+static void draw(const std::string& path, const Words& how) {
+    double at = 0; size_t used = 0;
+    bool views = how.size() == 1 && how[0] == "views", cut = how.size() == 2 && (how[0] == "x" || how[0] == "y");
+    if (cut) { try { at = std::stod(how[1], &used); } catch (const std::exception&) { used = 0; } cut = used > 0 && used == how[1].size() && std::isfinite(at); }
+    if (!views && !cut) throw Refusal{"", "expected views, x <mm> or y <mm>"};
+    TopoDS_Shape all = read_all(path);
+    measured(all);
+    if (views) draw_views(all); else draw_cut(all, how[0] == "x", at);
+    printf("done\n");
 }
 
 static void report(const Body& b) {
@@ -284,12 +438,13 @@ static void report(const Body& b) {
 int main(int n, char** a) {
     std::string verb = n > 1 ? a[1] : "";
     if (verb == "version" && n == 2) { printf("partdown-geometry 1\nOpen CASCADE %s\n", OCC_VERSION_COMPLETE); return 0; }
-    if ((verb != "run" && verb != "measure") || n != 3) { fprintf(stderr, "usage: partdown-geometry version | run <job file> | measure <file.step>\n"); return 2; }
+    if (!((verb == "run" || verb == "measure") && n == 3) && !(verb == "draw" && n >= 4)) { fprintf(stderr, "usage: partdown-geometry version | run <job file> | measure <file.step> | draw <file.step> views|x <mm>|y <mm>\n"); return 2; }
     // The library reports on stdout, which belongs to the answer.
     Message::DefaultMessenger()->ChangePrinters().Clear();
     std::set<std::string> made; std::string at;
     try {
         if (verb == "measure") { measure(a[2]); return 0; }
+        if (verb == "draw") { draw(a[2], Words(a + 3, a + n)); return 0; }
         std::ifstream job(a[2]); if (!job) throw Refusal{"", "the job file could not be read"};
         Body b; std::vector<Words> outputs; std::string line, name = "part";
         if (!std::getline(job, line) || split(line) != Words{"job", "1"}) throw Refusal{"", "this program reads jobs of version 1"};

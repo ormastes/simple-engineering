@@ -60,7 +60,7 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 
 ## The geometry program
 
-`fillet`, `bevel`, `import` and `check --geometry` need `partdown-geometry`, a separate optional program built on Open CASCADE. Everything else works without it and never starts it. Build it once (git, cmake, clang and, on Linux, lld; a few minutes and about 60 MB):
+`fillet`, `bevel`, `import`, `check --geometry` and drawings of assemblies need `partdown-geometry`, a separate optional program built on Open CASCADE. Everything else works without it and never starts it. Build it once (git, cmake, clang and, on Linux, lld; a few minutes and about 60 MB):
 
 ```sh
 sh scripts/build_geometry.shs build/geometry-work ~/.local/partdown-geometry
@@ -72,7 +72,8 @@ export PARTDOWN_GEOMETRY=~/.local/partdown-geometry/bin/partdown-geometry   # or
 - Every step must give one valid solid. An edge that runs into another feature is refused: Open CASCADE can return a solid there that is valid and still wrong. In one such case it was 0.9 mm³ too large.
 - `check --geometry` also measures bodies that need no such step and refuses if the two programs disagree by more than one part in 10⁹.
 - The STEP file is read back and compared before it is taken. The same part gives the same file.
-- Parts with these steps can be used in assemblies: their STEP files are taken over whole into the file of the assembly, and equal parts are made once. There is no three-view or section drawing of them.
+- Parts with these steps can be used in assemblies: their STEP files are taken over whole into the file of the assembly, and equal parts are made once.
+- It also draws what the workbench cannot: three views and sections of such parts and of whole assemblies, and three views of outlines with hidden edges. These drawings carry the overall sizes only. Curves other than lines and circles are drawn as short lines at most 0.01 mm off, and the borders between tangent faces are left out. In a section of an assembly every second body is hatched the other way.
 
 The libraries are unchanged Open CASCADE Technology 8.0.2 under the LGPL 2.1 with its exception, as separate shared libraries that you can replace. Their licence texts are installed beside the program. The published package does not contain them.
 
@@ -111,7 +112,7 @@ SIMPLE_SPL_WINIT_PATH=<libspl_winit of the SDK> build/partdown-window part.partd
 
 `partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload`, `measure`, `draw:box`, `draw:circle`, `draw:corners`, `finish`, `horizontal`, `vertical`, `distance:<value>` and the words of `simple model3d view`.
 
-`partdown new <file.partdown.sdn>` writes an empty part to draw in. Shapes are drawn only in the SDN form. The three-view drawing refuses outlines with hidden edges; sketch and section drawings take every outline.
+`partdown new <file.partdown.sdn>` writes an empty part to draw in. Shapes are drawn only in the SDN form. The three-view drawing of an outline with hidden edges needs the geometry program; sketch and section drawings take every outline.
 
 Not there yet: arcs, and constraints other than these three.
 

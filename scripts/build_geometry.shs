@@ -23,7 +23,7 @@ if [ ! -f "$work/occt/.finished-$commit" ]; then
   # shellcheck disable=SC2086
   cmake -S "$work/source" -B "$work/build" "$@" $off -DBUILD_LIBRARY_TYPE=Shared -DBUILD_RELEASE_DISABLE_EXCEPTIONS=OFF \
     -DBUILD_DOC_Overview=OFF -DBUILD_RESOURCES=OFF -DBUILD_GTEST=OFF -DINSTALL_DIR="$work/occt" -DCMAKE_INSTALL_PREFIX="$work/occt" \
-    "-DBUILD_ADDITIONAL_TOOLKITS=TKDESTEP;TKFillet;TKMesh;TKBO;TKPrim;TKShHealing" > "$work/configure.log"
+    "-DBUILD_ADDITIONAL_TOOLKITS=TKDESTEP;TKFillet;TKMesh;TKBO;TKPrim;TKShHealing;TKHLR" > "$work/configure.log"
   cmake --build "$work/build" --parallel "$jobs" > "$work/build.log" 2>&1 || { tail -40 "$work/build.log" >&2; exit 1; }
   cmake --install "$work/build" > "$work/install.log"
   : > "$work/occt/.finished-$commit"
