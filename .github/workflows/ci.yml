@@ -168,10 +168,41 @@ jobs:
             build/package/*.sha256
           if-no-files-found: error
 
+  # The optional geometry program, with the packed workbench.
+  geometry:
+    name: Geometry program (Open CASCADE)
+    needs: build-and-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-package
+          path: build/package
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/geometry-work/occt
+            build/geometry-work/source
+          key: occt-${{ runner.os }}-${{ hashFiles('scripts/build_geometry.shs') }}
+      - name: Build it with clang and try it
+        run: |
+          set -eu
+          command -v clang++ ld.lld cmake
+          sh scripts/build_geometry.shs build/geometry-work build/geometry
+          readelf -p .comment build/geometry/bin/partdown-geometry
+          ldd build/geometry/bin/partdown-geometry | grep -F 'not found' && exit 1
+          tar -xzf build/package/*.tar.gz -C build
+          sh scripts/check_geometry.shs build/simple-engineering-*/bin/simple-engineering build/geometry/bin/partdown-geometry
+          sh scripts/measure_package.shs build/simple-engineering-*/ build/geometry/bin/partdown-geometry 40
+
   publish:
     name: Publish the pre-release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-and-test
+    needs: [build-and-test, geometry]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

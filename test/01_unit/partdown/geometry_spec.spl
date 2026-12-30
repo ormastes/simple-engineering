@@ -1,0 +1,91 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/geometry.spl 0%
+#
+# The geometry program itself is tried by scripts/check_geometry.shs. These
+# examples need no such program.
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.core.geom.{six_places}
+use engineering.partdown.graph.{is_error, graph_digest}
+use engineering.partdown.assembly.{read_design}
+use engineering.partdown.model.{PartModel, bind_part, finished_solid}
+use engineering.partdown.write.{write_sdn, conversion_losses}
+use engineering.partdown.edit.{renamed_step}
+use engineering.partdown.drawing.{View, make_drawing}
+use engineering.partdown.mesh.{mesh_volume, triangle_count}
+use engineering.partdown.geometry.{finish_text, mesh_of}
+
+val ROUNDED = "test/fixtures/partdown/rounded.partdown.sdn"
+
+fn model_of(source: text) -> PartModel: bind_part(read_design(source).unwrap(), [], false)
+
+fn first_problem(source: text) -> text:
+    val read = read_design(source)
+    if read.is_err(): return read.unwrap_err().id
+    for d in bind_part(read.unwrap(), [], false).diagnostics:
+        if is_error(d): return "{d.id}@{d.line}"
+    "none"
+
+fn rounded_with(old: text, new_text: text) -> text: file_read_text(ROUNDED).replace(old, new_text)
+
+# A box of 1 x 2 x 3 mm in the words of the geometry program.
+fn box_mesh() -> text:
+    val p = ["0.000000\t0.000000\t0.000000", "1.000000\t0.000000\t0.000000", "1.000000\t2.000000\t0.000000", "-0.000000\t2.000000\t0.000000", "0.000000\t0.000000\t3.000000", "1.000000\t0.000000\t3.000000", "1.000000\t2.000000\t3.000000", "0.000000\t2.000000\t3.000000"]
+    val sides = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]
+    var out = ""
+    for i in 0..6:
+        val s = sides[i]
+        out = out + "face\tf{i}\n{p[s[0]]}\t{p[s[1]]}\t{p[s[2]]}\n{p[s[0]]}\t{p[s[2]]}\t{p[s[3]]}\n"
+    out
+
+describe "edges and imports in a design":
+    it "keeps them in order for the geometry program":
+        val m = model_of(file_read_text(ROUNDED))
+        expect(finish_text(m)).to_equal("fillet\tpost\t2\tbetween\tblank.side0\tblank.side1\nbevel\trim\t0.5\taround\tblank.top\nbevel\tsink\t0.5\tbetween\tblank.top\tbore.wall")
+        expect(m.solids[0].holes.len()).to_equal(1)
+
+    it "never passes the unfinished body off as the part":
+        val m = model_of(file_read_text(ROUNDED))
+        expect(finished_solid(m).unwrap_err()).to_start_with("post needs the geometry program")
+        expect(make_drawing(m, View.ThreeViews).unwrap_err()).to_contain("cannot show post")
+        expect(make_drawing(m, View.Sketch("")).is_ok()).to_equal(true)
+
+    it "knows the end of the body by both its names":
+        expect(finish_text(model_of(rounded_with("bevel: \{face: \"blank.top\", size", "bevel: \{face: \"blank.end\", size")))).to_contain("around\tblank.top")
+
+    it "refuses faces that are not there yet":
+        expect(first_problem(rounded_with("with: \"blank.side1\"", "with: \"blank.side7\""))).to_equal("PD-REFERENCE@19")
+        expect(first_problem(rounded_with("with: \"blank.side1\"", "with: \"rim.face1\""))).to_equal("PD-REFERENCE@19")
+        expect(first_problem(rounded_with("with: \"bore.wall\"", "with: \"rim.face1\""))).to_equal("none")
+        expect(first_problem(rounded_with("size: 2\}", "size: 0\}"))).to_equal("PD-SIZE@19")
+
+    it "takes holes only before the first of them":
+        expect(first_problem(file_read_text(ROUNDED) + "    - id: late\n      hole: \{face: \"blank.top\", at: [0, 0], d: 2\}\n")).to_equal("PD-ORDER@25")
+
+    it "takes an imported body only alone":
+        val alone = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Taken\"\n  steps:\n    - id: base\n      import: \{file: \"base.step\"\}\n    - id: soft\n      fillet: \{face: \"base.face1\", size: 1\}\n"
+        expect(first_problem(alone)).to_equal("none")
+        expect(finish_text(model_of(alone))).to_equal("import\tbase\tbase.step\nfillet\tsoft\t1\taround\tbase.face1")
+        expect(first_problem(file_read_text(ROUNDED) + "    - id: base\n      import: \{file: \"base.step\"\}\n")).to_equal("PD-UNSUPPORTED@25")
+
+    it "writes, renames and refuses to convert them":
+        val d = read_design(file_read_text(ROUNDED)).unwrap()
+        expect(graph_digest(read_design(write_sdn(d)).unwrap())).to_equal(graph_digest(d))
+        expect(finish_text(model_of(renamed_step(file_read_text(ROUNDED), "blank", "plate").unwrap()))).to_start_with("fillet\tpost\t2\tbetween\tplate.side0\tplate.side1")
+        expect(conversion_losses(d, true).len()).to_equal(3)
+
+describe "the mesh of the geometry program":
+    it "joins the faces at their points":
+        val m = mesh_of(box_mesh(), 0.05).unwrap()
+        expect(m.points.len()).to_equal(8)
+        expect(m.faces.len()).to_equal(6)
+        expect(triangle_count(m)).to_equal(12)
+        expect(six_places(mesh_volume(m))).to_equal("6")
+
+    it "refuses a mesh with a gap, a turned triangle or a bad number":
+        val whole = box_mesh()
+        val lines = whole.split("\n")
+        expect(mesh_of(lines.slice(0, lines.len() - 2).join("\n"), 0.05).unwrap_err()).to_contain("not closed")
+        expect(mesh_of(whole + lines[1] + "\n", 0.05).is_err()).to_equal(true)
+        expect(mesh_of(whole.replace("3.000000", "nan"), 0.05).unwrap_err()).to_contain("cannot be read")
+        expect(mesh_of("", 0.05).is_err()).to_equal(true)

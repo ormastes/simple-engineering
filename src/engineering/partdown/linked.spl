@@ -19,12 +19,13 @@ use engineering.drafting.entities.{Shape}
 use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.views.{VISIBLE}
 use engineering.partdown.quantity.{Quantity, quantity_text}
-use engineering.partdown.graph.{Design, Step, ShapeStep, Diagnostic, is_error, arg_exprs, arg_word, is_constraint, find_step}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Diagnostic, is_error, arg_exprs, arg_word, is_constraint, is_finish, find_step}
 use engineering.partdown.expression.{is_plain_number, expression_text}
 use engineering.partdown.insert.{Drawn, insert_shape, insert_constraint, remove_constraint, constraint_between}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, geometry_digest}
 use engineering.partdown.assembly.{Pose, JointState, read_design, bind_assembly, identity_pose, move_point, folder_of, file_of}
 use engineering.partdown.mesh.{Mesh, solid_mesh}
+use engineering.partdown.geometry.{geometry_program, finish_text, run_geometry}
 use engineering.partdown.measure.{Surface, solid_surface, between, alone}
 use engineering.partdown.export_mesh.{scene_point}
 use engineering.partdown.drawing.{View, Drawing, make_drawing, pick_sketch, plain_shapes}
@@ -72,6 +73,8 @@ struct Picture:
     stands: [Stand]
     joints: [JointState]
     parts: [Part3]
+    # What of the design the picture does not show, or "".
+    note: text
 
 struct Row:
     line: i64
@@ -166,26 +169,34 @@ fn make_picture(path: text, source: text, revision: text, sets: [Override], befo
     val design = got.unwrap()
     var stands: [Stand] = []
     var joints: [JointState] = []
-    var model = PartModel(name: design.name, material: "", unit: design.unit, params: [], sketches: [], solids: [], frames: [], diagnostics: [])
+    var model = PartModel(name: design.name, material: "", unit: design.unit, params: [], sketches: [], solids: [], finish: [], frames: [], diagnostics: [])
     if design.kind == "part":
         model = bind_part(design, sets, false)
         if model.solids.len() > 0: stands.push(Stand(id: "", solid: model.solids[0], pose: identity_pose()))
     else:
         val m = bind_assembly(design, folder_of(path), file_of(path), sets, [], false)
-        model = PartModel(name: m.name, material: "", unit: m.unit, params: m.params, sketches: [], solids: [], frames: [], diagnostics: m.diagnostics)
+        model = PartModel(name: m.name, material: "", unit: m.unit, params: m.params, sketches: [], solids: [], finish: [], frames: [], diagnostics: m.diagnostics)
         joints = m.joints
         for o in m.occurrences: stands.push(Stand(id: o.id, solid: m.components[o.component].solid, pose: o.pose))
     val wrong = first_error(model.diagnostics)
     if wrong != "": return Err(wrong)
     val shapes = stands.map(\s: shape_key(s.solid))
-    var digest = ""
+    var digest = finish_text(model)
     for i in 0..stands.len(): digest = digest + "{stands[i].id}:{shapes[i]}:{pose_key(stands[i].pose)};"
     var parts: [Part3] = []
     if val old = before:
-        if old.digest == digest:
+        # An imported file may have changed.
+        if old.digest == digest and not digest.starts_with("import"):
             parts = old.parts
+    var note = ""
+    if model.finish.len() > 0 and geometry_program().is_none():
+        note = "; {model.finish[0].id} is not shown: the geometry program is not installed"
+    elif model.finish.len() > 0 and parts.len() == 0:
+        match run_geometry(model, folder_of(path), 0.05):
+            case Err(e): return Err("line {line_of(design, e.step)}: {e.why}")
+            case Ok(f): parts = placed_mesh(f.mesh.unwrap(), "", identity_pose(), 0)
     if parts.len() == 0: parts = placed_faces(stands, shapes)?
-    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts))
+    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, note: note))
 
 fn shape_key(s: Solid) -> text:
     val holes = s.holes.map(\h: h.name).join(",")
@@ -204,10 +215,14 @@ fn placed_faces(stands: [Stand], shapes: [text]) -> Result<[Part3], text>:
             at = keys.len()
             keys.push(shapes[i])
             meshes.push(solid_mesh(stands[i].solid, 0.05)?)
-        val pose = stands[i].pose
-        val points = meshes[at].points.map(\p: scene_point(move_point(pose, p))).map(\p: vec3(p[0], p[1], p[2]))
-        for f in meshes[at].faces: out.push(Part3(name: if stands[i].id == "": f.name else: "{stands[i].id}/{f.name}", color: BODY[i % BODY.len()], corners: f.corners.map(\c: points[c])))
+        out = out + placed_mesh(meshes[at], stands[i].id, stands[i].pose, i)
     Ok(out)
+
+fn placed_mesh(m: Mesh, id: text, pose: Pose, color: i64) -> [Part3]:
+    val points = m.points.map(\p: scene_point(move_point(pose, p))).map(\p: vec3(p[0], p[1], p[2]))
+    var out: [Part3] = []
+    for f in m.faces: out.push(Part3(name: if id == "": f.name else: "{id}/{f.name}", color: BODY[color % BODY.len()], corners: f.corners.map(\c: points[c])))
+    out
 
 # The step a face belongs to: bore.wall is made by bore, lever/arm.top is
 # there because of lever.
@@ -251,7 +266,7 @@ class LinkedView:
         val made = make_picture(path, session.source, session.revision(), [], None)
         if made.is_err(): return Err("{path}: {made.unwrap_err()}")
         val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
-        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: false, problem: "", status: "click a face, an edge, a line or a value", typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
+        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: false, problem: "", status: "click a face, an edge, a line or a value" + made.unwrap().note, typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
 
     fn unsaved() -> bool: self.session.source != self.disk
     fn seen() -> Picture: self.trial ?? self.picture
@@ -264,8 +279,8 @@ class LinkedView:
             case Ok(p):
                 self.picture = p
                 self.problem = ""
-                self.status = done
-                Ok(done)
+                self.status = done + p.note
+                Ok(self.status)
             case Err(why):
                 self.problem = why
                 Err(why)
@@ -805,7 +820,7 @@ class LinkedView:
             if s.id != step: continue
             if s.op == "hole": return ("{step}.d", self.typed.trim())
             if s.op == "extrude": return ("{step}.height", self.typed.trim())
-            if s.op == "chamfer": return ("{step}.size", self.typed.trim())
+            if s.op == "chamfer" or is_finish(s.op): return ("{step}.size", self.typed.trim())
             if s.op == "revolute": return ("{step}.at", self.typed.trim())
         (step, self.typed.trim())
 

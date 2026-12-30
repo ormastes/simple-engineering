@@ -1,7 +1,7 @@
 #!/bin/sh
 # Times `partdown check` on a generated part, a new process for each run.
 #
-# usage: sh scripts/check_times.shs <workbench> <steps> <runs>   (GNU date)
+# usage: sh scripts/check_times.shs <workbench> <steps> <runs> [<file to keep the part in>]   (GNU date)
 set -eu
 bench=$1; steps=$2; runs=$3
 dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
@@ -12,6 +12,7 @@ awk -v n="$steps" 'BEGIN {
     print "    - id: outline\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: boundary\n            rect: {width: \"v0\", height: 36, center: [0, 0]}"
     print "    - id: blank\n      extrude: {profile: \"outline\", height: 5}"
 }' > "$dir/part.partdown.sdn"
+[ $# -lt 4 ] || cp "$dir/part.partdown.sdn" "$4"
 "$bench" partdown check "$dir/part.partdown.sdn" > "$dir/out" || { cat "$dir/out"; exit 1; }
 i=0
 while [ "$i" -lt "$runs" ]; do

@@ -10,7 +10,7 @@ The graph, not the text, is bound, built and compared. Nothing in a file can run
 ## Commands
 
 ```
-partdown check <file>                 read, bind and check
+partdown check <file>                 read, bind and check; --geometry also checks the body in the geometry program
 partdown inspect <file>               parameters, bodies, parts, joints, digests
 partdown preview <file> --out x.svg   --view sketch[:name] | views | section-x | section-y, --at <mm>
 partdown build <file> --out x.step    .step .stl .3mf .glb .scene.sdn, several --out at once
@@ -45,7 +45,9 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 | `material` | a label; no density or strength is looked up | - |
 | `color`, `made`, `mass`, `check`, `tolerance` and similar | a warning; the shape is not affected, and a conversion is refused | - |
 | `chamfer: {corners: "blank", size: 3}`, once for each part | 45 degrees on the four upright corners of a rectangular body; the sides keep their names, the new faces are `<step>.side0` to `side3` | own to the SDN form: no Partdown 2 spelling was seen, so writing `.part` source is refused |
-| every other feature: arcs, slots, fillets, other chamfers, booleans, blind holes, patterns, mirrors, sliding joints, nested assemblies | refused by name and line | - |
+| `fillet: {face, with, size}`, `bevel: {face, with, size}` | round or 45 degree edges: the outer rim of `face`, or with `with` the edges both faces share. They come after the holes. Old faces keep their names, new ones are `<step>.face1` and so on. **Needs the geometry program**, see below | own to the SDN form: writing `.part` source is refused |
+| `import: {file: "x.step"}` | one solid from a STEP file inside the folder of the design, at most 64 MiB, as the only body; its faces are `<step>.face1` and so on, in the order of the file. **Needs the geometry program** | own to the SDN form |
+| every other feature: arcs, slots, booleans, blind holes, patterns, mirrors, sliding joints, nested assemblies | refused by name and line | - |
 
 ## Exactness
 
@@ -55,6 +57,26 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 - STL, 3MF, GLB and the viewer scene are meshes. `--tolerance` (0.05 mm) limits how far a chord may be from its circle; `build` prints the largest distance.
 - STEP, STL and 3MF are Z up in millimetres. GLB is Y up in metres. The scene is Y up in millimetres.
 - STEP does not carry parameters, history, joints, limits, material or colour. Placed parts keep one shared shape and a transform for each use.
+
+## The geometry program
+
+`fillet`, `bevel`, `import` and `check --geometry` need `partdown-geometry`, a separate optional program built on Open CASCADE. Everything else works without it and never starts it. Build it once (git, cmake, clang and, on Linux, lld; a few minutes and about 60 MB):
+
+```sh
+sh scripts/build_geometry.shs build/geometry-work ~/.local/partdown-geometry
+export PARTDOWN_GEOMETRY=~/.local/partdown-geometry/bin/partdown-geometry   # or put it on PATH
+```
+
+- Without it, `check` says that the body was not built, `build` is refused, and the linked view shows the body before these steps and says so. No output passes the unfinished body off as the part.
+- Each job is one process with a limit of two minutes. A crash, a time-out or an unreadable answer is a refusal that writes nothing.
+- Every step must give one valid solid. An edge that runs into another feature is refused: Open CASCADE can return a solid there that is valid and still wrong. In one such case it was 0.9 mm³ too large.
+- `check --geometry` also measures bodies that need no such step and refuses if the two programs disagree by more than one part in 10⁹.
+- The STEP file is read back and compared before it is taken. The same part gives the same file.
+- A part with these steps stands alone so far: it cannot be used in an assembly, and there is no three-view or section drawing of it.
+
+The libraries are unchanged Open CASCADE Technology 8.0.2 under the LGPL 2.1 with its exception, as separate shared libraries that you can replace. Their licence texts are installed beside the program. The published package does not contain them.
+
+`scripts/check_geometry.shs <workbench> <program>` tries all of this and compares volumes with closed forms.
 
 ## Edits
 
@@ -70,7 +92,7 @@ The text is the only editable copy. `edit` replaces the characters of one value 
 |---|---|
 | click a face, an edge, a hole, a line or a value | the face, the edge that makes it and the lines behind both are marked |
 | drag an edge or a circle | the one length parameter that moves it follows, in steps of 0.5 mm or 1/16 inch and inside its range; letting go is one change in the text |
-| Enter, a value, Enter | changes the selected parameter, the diameter of a hole, the height of the body, the size of a chamfer or the angle of a joint; `at=[pitch, 4]` names another value of the same step |
+| Enter, a value, Enter | changes the selected parameter, the diameter of a hole, the height of the body, the size of a chamfer, fillet or bevel or the angle of a joint; `at=[pitch, 4]` names another value of the same step |
 | B, O or P, then clicks in the sketch | draws a rectangle, a circle or an outline through corners, on a grid of 0.5 mm or 1/16 inch. A circle on the body is a hole. Anything else replaces the outline of the sketch; a part without one gets a sketch and a body. Each shape is one change |
 | drag a corner | moves it, when its place is written as two numbers |
 | L, U or D on a selected edge or corner | holds its ends level, upright or at a distance; D asks for the value. Two corners selected one after the other are taken as the pair, one corner alone is tied to the origin. The same key again takes L or U away, D with nothing typed takes the distance away. Drawing another outline drops the constraints of the old one |
@@ -103,7 +125,7 @@ On macOS arm64, 2026-12-30, Open CASCADE 8.0.2 read a drawn L-shaped part with a
 
 The window opened on the plate on macOS arm64, 2026-12-30, and followed a change that another program saved. Its clicks, drags and keys are tested without a window; nobody has used it by hand yet, and it was not opened on Linux.
 
-Not checked: other CAD programs, printers and slicers, Windows, and an installed package.
+Each build also unpacks the Linux package in a clean Ubuntu 24.04 without network and runs `check`, `build`, `preview` and `new` there. Not checked: other CAD programs, printers and slicers, and Windows.
 
 ## Speed
 
@@ -118,7 +140,7 @@ A new process for each command, on an Apple M5 Max with macOS, 2026-12-30, from 
 
 In the linked view, one step of a drag recomputes sketch and body in about 1 ms, and drawing 1440x860 points takes about 90 ms (mean of ten, on the same machine under load). That is inside the 120 ms for an edit, but not within one frame of a 60 Hz screen. CI prints the times of `check` on its shared Linux x86-64 machine for comparison.
 
-Labels and comments in other scripts take the same time. The table is older than the present word scanner. With it, `check` at 1,000 steps takes 80 ms instead of 94 ms (medians, both measured side by side on 2026-12-30 with other work running). The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on Linux x86-64; that was not measured.
+Labels and comments in other scripts take the same time. The table is older than the present word scanner. With it, `check` at 1,000 steps takes 80 ms instead of 94 ms (medians, both measured side by side on 2026-12-30 with other work running). The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on a named Linux x86-64 machine. The nearest there is: the package of 2026-12-30 in a container on a shared build machine (AMD EPYC 7763) takes 15.8 ms for `check` at 100 steps and 155.8 ms at 1,000 steps (medians of 40 runs, 95th percentile 16.1 ms and 159.4 ms). Such a machine is not a fixed reference.
 
 ## Limits
 

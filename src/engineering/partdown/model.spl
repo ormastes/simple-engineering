@@ -14,7 +14,7 @@ use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.part.{Plate, Hole, Box3, PI, plate_error}
 use engineering.partdown.quantity.{Quantity, Grid, as_length, as_declared, compare, quantity_text}
 use engineering.partdown.expression.{Expr, Scope, empty_scope, NATIVE_UNITS, read_expression, evaluate, expression_names, is_constant}
-use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors, is_constraint}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors, is_constraint, is_finish}
 use engineering.partdown.constrain.{Rule, hold}
 
 # One `--set name=value` for a single run.
@@ -68,6 +68,17 @@ struct NamedFrame:
     id: text
     frame: Frame3
 
+# What is left for the geometry program after the exact body: `op` is
+# "fillet", "bevel" or, in the first place, "import" of `file`.
+struct Finish:
+    id: text
+    op: text
+    line: i64
+    face: text
+    other: text
+    size: ExactLength
+    file: text
+
 struct PartModel:
     name: text
     material: text
@@ -75,6 +86,7 @@ struct PartModel:
     params: [ParamValue]
     sketches: [SketchModel]
     solids: [Solid]
+    finish: [Finish]
     frames: [NamedFrame]
     diagnostics: [Diagnostic]
 
@@ -399,6 +411,41 @@ fn missing(b: Binder, name: text, wanted: text, step: Step):
     elif later: b.report("PD-ORDER", "{name} is defined after this step", step)
     else: b.report("PD-REFERENCE", "there is no {name}", step)
 
+# The name under which the geometry program knows a face of the body so far.
+# It checks for itself that a face made by an earlier step is there.
+fn known_face(raw: text, solids: [Solid], done: [Finish]) -> text?:
+    for f in done:
+        if raw.starts_with("{f.id}."): return Some(raw)
+    for s in solids:
+        val up = s.basis.name == "xy"
+        if raw == "{s.feature}.end" or (up and raw == "{s.feature}.top"): return Some("{s.feature}." + (if up: "top" else: "end"))
+        if raw == "{s.feature}.start" or (up and raw == "{s.feature}.bottom"): return Some("{s.feature}." + (if up: "bottom" else: "start"))
+        for name in s.sides:
+            if raw == name: return Some(raw)
+        for h in s.holes:
+            if raw == "{h.name}.wall": return Some(raw)
+    None
+
+fn bind_finish(b: Binder, step: Step, solids: [Solid], done: [Finish]) -> Finish?:
+    val size = b.size(step.args, "size", step)
+    var names: [text] = []
+    for key in ["face", "with"]:
+        val raw = arg_word(step.args, key)
+        if raw == "" and key == "with": continue
+        val name = known_face(raw, solids, done)
+        if name.is_none():
+            b.report("PD-REFERENCE", "there is no face {raw} before this step", step)
+            return None
+        names.push(name.unwrap())
+    if size.is_none(): return None
+    Some(Finish(id: step.id, op: step.op, line: step.line, face: names[0], other: if names.len() == 2: names[1] else: "", size: size.unwrap(), file: ""))
+
+fn bind_import(b: Binder, step: Step, solids: [Solid], done: [Finish]) -> Finish?:
+    if solids.len() + done.len() > 0:
+        b.report("PD-UNSUPPORTED", "an imported body must be the only body of its part", step)
+        return None
+    Some(Finish(id: step.id, op: step.op, line: step.line, face: "", other: "", size: ExactLength(nm: 0), file: arg_word(step.args, "file")))
+
 fn bind_extrude(b: Binder, step: Step, sketches: [SketchModel], solids: [Solid]) -> Solid?:
     val profile = arg_word(step.args, "profile")
     val height = b.size(step.args, "height", step)
@@ -521,10 +568,13 @@ pub fn bind_part(design: Design, overrides: [Override], nearest: bool) -> PartMo
     var params: [ParamValue] = []
     var sketches: [SketchModel] = []
     var solids: [Solid] = []
+    var finish: [Finish] = []
     var frames: [NamedFrame] = []
     for step in design.steps:
         if not b.declare(step.id, step) or step.op == "opaque": continue
-        if step.op == "param":
+        if finish.len() > 0 and (step.op == "extrude" or step.op == "hole" or step.op == "chamfer"):
+            b.report("PD-ORDER", "{step.op} must stand before {finish[0].id}: after an import, a fillet or a bevel only more fillets and bevels can follow", step)
+        elif step.op == "param":
             if val p = b.param(step, overrides): params.push(p)
         elif step.op == "let": bind_value(b, step)
         elif step.op == "sketch":
@@ -538,14 +588,19 @@ pub fn bind_part(design: Design, overrides: [Override], nearest: bool) -> PartMo
         elif step.op == "chamfer":
             if val s = bind_chamfer(b, step, solids):
                 solids = [s]
+        elif is_finish(step.op):
+            if val f = bind_finish(b, step, solids, finish): finish.push(f)
+        elif step.op == "import":
+            if val f = bind_import(b, step, solids, finish): finish.push(f)
         elif step.op == "frame":
             if val f = b.frame(step): frames.push(f)
-    PartModel(name: design.name, material: design.material, unit: design.unit, params: params, sketches: sketches, solids: solids, frames: frames, diagnostics: b.diagnostics)
+    PartModel(name: design.name, material: design.material, unit: design.unit, params: params, sketches: sketches, solids: solids, finish: finish, frames: frames, diagnostics: b.diagnostics)
 
 # The finished body, or why there is none. An incomplete design never gives
 # one, even when an earlier step produced a shape.
 pub fn finished_solid(m: PartModel) -> Result<Solid, text>:
     if has_errors(m.diagnostics): return Err("the part is incomplete")
+    if m.finish.len() > 0: return Err("{m.finish[0].id} needs the geometry program, which works on single parts so far")
     if m.solids.len() == 0: return Err("the part has no solid")
     Ok(m.solids[0])
 

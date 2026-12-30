@@ -17,7 +17,7 @@ struct ReadProgram:
     moves: [ReadMove]
 
 # Millimetres with up to six decimals to whole nanometres.
-fn read_number(raw: text) -> i64?:
+pub fn read_number(raw: text) -> i64?:
     var sign = 1
     var whole = 0
     var decimals = -1
