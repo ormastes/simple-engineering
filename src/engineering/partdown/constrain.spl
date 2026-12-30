@@ -83,7 +83,7 @@ pub fn hold(names: [text], ring: [Point2], rules: [Rule]) -> Result<Held, Broken
         val b = all.index_of(r.b) ?? 0
         val dx = (x[b] - x[a]) as f64
         val dy = (y[b] - y[a]) as f64
-        val off = if r.op == "horizontal": dy elif r.op == "vertical": dx else: sqrt_f64(dx * dx + dy * dy) - (r.value_nm as f64)
+        val off: f64 = if r.op == "horizontal": dy elif r.op == "vertical": dx else: sqrt_f64(dx * dx + dy * dy) - (r.value_nm as f64)
         if off.abs() > (if r.op == "distance": SLANTED_NM else: 0.0): return Err(Broken(rule: r.id, why: "it holds only to {off.abs()} nm"))
     var out: [Point2] = []
     for i in 0..names.len(): out.push(point_nm(x[i], y[i]))
