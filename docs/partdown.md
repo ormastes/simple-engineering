@@ -119,7 +119,7 @@ Not there yet: constraints between arcs or on their radius, and chamfered corner
 
 ## How it was checked
 
-CI builds the program natively on Linux and runs the specs in `test/01_unit/partdown` and `test/03_system/partdown_spec.spl`.
+CI builds the program natively on Linux and on Windows Server 2025 and runs the specs in `test/01_unit/partdown` and `test/03_system/partdown_spec.spl`.
 
 By hand on macOS arm64, 2026-12-29, not part of CI: Open CASCADE 8.0.1 read the STEP files of four fixtures (a plate at width 72, an inch block on XZ, a disc on YZ, a two-part assembly) as valid solids in millimetres. Volumes agreed with the closed form to a millionth of a mm³, and boxes and placements were as expected. trimesh 5.2.6 found the STL, 3MF and GLB meshes watertight with outward normals. ezdxf 1.4.5 found no errors in the three drawings.
 
@@ -127,7 +127,7 @@ On macOS arm64, 2026-12-30, Open CASCADE 8.0.2 read a drawn L-shaped part with a
 
 The window opened on the plate on macOS arm64, 2026-12-30, and followed a change that another program saved. Its clicks, drags and keys are tested without a window; nobody has used it by hand yet, and it was not opened on Linux.
 
-Each build also unpacks the Linux package in a clean Ubuntu 24.04 without network and runs `check`, `build`, `preview` and `new` there. Not checked: other CAD programs, printers and slicers, and Windows.
+Each build also unpacks the Linux package in a clean Ubuntu 24.04 without network and runs `check`, `build`, `preview` and `new` there. The Windows package is unpacked on the machine that built it and does the same with only the folders of Windows on the path. Not checked: other CAD programs, printers and slicers, other versions of Windows, and the window and the geometry program on Windows.
 
 ## Speed
 
