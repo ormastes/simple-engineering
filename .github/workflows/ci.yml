@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
-    # A version tag publishes the package as a pre-release.
+    # A version tag publishes the packages as a pre-release.
     tags: ['v*-pre.*']
   pull_request:
     branches: [main]
@@ -141,11 +141,7 @@ jobs:
           COMPILER: ${{ steps.sdk.outputs.tag }}
         run: |
           set -eu
-          version=$(sed -n 's/^  version: *//p' package.sdn)
-          case "$GITHUB_REF" in refs/tags/*)
-            case "$GITHUB_REF_NAME" in "v$version-pre."*) version=${GITHUB_REF_NAME#v} ;;
-              *) echo "::error::tag $GITHUB_REF_NAME is not a pre-release of version $version"; exit 1 ;; esac ;;
-          esac
+          version=$(sh scripts/package_version.shs)
           pack=$(sh scripts/package.shs linux build/workbench "$version" "$COMPILER" "$(git -C _simple_stdlib rev-parse HEAD)" build/package)
           cat "${pack%.tar.gz}/README.txt"
           docker run --rm --network none -v "$PWD/build/package:/pack:ro" -v "$PWD/scripts:/scripts:ro" ubuntu:24.04 sh -euc '
@@ -249,7 +245,7 @@ jobs:
       - name: Pack the workbench and try it with nothing else on the path
         run: |
           set -eu
-          version=$(sed -n 's/^  version: *//p' package.sdn | tr -d '\r')
+          version=$(sh scripts/package_version.shs)
           pack=$(sh scripts/package.shs windows build/workbench.exe "$version" "$TAG" "$(git -C _simple_stdlib rev-parse HEAD) (two thread files from $TAG)" build/package)
           cat "${pack%.zip}/README.txt"
           (cd build/package && sha256sum -c ./*.sha256)
@@ -311,24 +307,81 @@ jobs:
           tar -xzf build/package/*.tar.gz -C build
           sh scripts/check_geometry.shs build/simple-engineering-*/bin/simple-engineering build/geometry/bin/partdown-geometry
           sh scripts/measure_package.shs build/simple-engineering-*/ build/geometry/bin/partdown-geometry 40
+      - name: Pack it and try it in a clean container
+        run: |
+          set -eu
+          version=$(sh scripts/package_version.shs)
+          pack=$(sh scripts/package_geometry.shs build/geometry build/geometry-work/source "$version" build/geometry-package)
+          cat "${pack%.tar.gz}/README.txt"
+          readelf -d build/geometry/bin/partdown-geometry build/geometry/lib/libTKDESTEP.so | grep -E 'File|NEEDED|RPATH|RUNPATH'
+          docker run --rm --network none -v "$PWD/build/package:/pack:ro" -v "$PWD/build/geometry-package:/geometry:ro" -v "$PWD/scripts:/repo/scripts:ro" -v "$PWD/test:/repo/test:ro" ubuntu:24.04 sh -euc '
+            (cd /geometry && sha256sum -c ./*.sha256)
+            cd /tmp && tar -xzf /pack/*.tar.gz && tar -xzf /geometry/partdown-geometry-*.tar.gz
+            export PATH="$PATH:$(echo /tmp/simple-engineering-*/bin)"
+            cd partdown-geometry-*; export PARTDOWN_GEOMETRY=$PWD/bin/partdown-geometry
+            simple-engineering partdown build examples/rounded.partdown.sdn --out rounded.step; [ -s rounded.step ]
+            sh /repo/scripts/check_geometry.shs /tmp/simple-engineering-*/bin/simple-engineering "$PARTDOWN_GEOMETRY"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: geometry-package
+          path: |
+            build/geometry-package/*.tar.gz
+            build/geometry-package/*.sha256
+          if-no-files-found: error
+
+  # Everything of a release but publishing it, so that a pull request tries it.
+  release-files:
+    name: Files and notes of a release
+    needs: [build-and-test, windows, geometry]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-package'
+          merge-multiple: true
+          path: release/files
+      - run: |
+          set -eu
+          version=$(sh scripts/package_version.shs)
+          cd release/files
+          sha256sum -c ./*.sha256
+          linux=simple-engineering-$version-linux-x86_64; windows=simple-engineering-$version-windows-x86_64; geometry=partdown-geometry-$version-linux-x86_64
+          for f in "$linux.tar.gz" "$windows.zip" "$geometry.tar.gz"; do [ -s "$f" ] || { echo "::error::$f is missing"; exit 1; }; done
+          [ "$(ls | wc -l)" = 8 ] || { echo "::error::not the 8 files expected"; ls; exit 1; }
+          # Without a tag, the notes at the top stand in.
+          case "$GITHUB_REF" in refs/tags/*) of=$version ;; *) of=$(sed -n 's/^## //p' ../../docs/release_notes.md | head -n 1) ;; esac
+          awk -v h="## $of" '$0 == h {on = 1; next} /^## / {on = 0} on' ../../docs/release_notes.md > ../notes.md
+          grep -q '[a-z]' ../notes.md || { echo "::error::docs/release_notes.md has nothing on $of"; exit 1; }
+          {
+            printf '\n```text\n'; tar -xzOf "$linux.tar.gz" "$linux/README.txt"
+            printf '```\n\n```text\n'; unzip -p "$windows.zip" "$windows/README.txt" | tr -d '\r'
+            printf '```\n\n```text\n'; tar -xzOf "$geometry.tar.gz" "$geometry/README.txt"; echo '```'
+          } >> ../notes.md
+          cat ../notes.md; ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
 
   publish:
     name: Publish the pre-release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-and-test, geometry]
+    needs: release-files
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: linux-package
+          name: release
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          sha256sum -c ./*.sha256
-          tar -xzOf ./*.tar.gz --wildcards '*/README.txt' > notes.txt
-          { echo '```text'; cat notes.txt; echo '```'; } > notes.md
+          (cd files && sha256sum -c ./*.sha256)
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "Simple Engineering ${GITHUB_REF_NAME#v} for Linux x86-64 (pre-release)" --notes-file notes.md ./*.tar.gz ./*.sha256
+            --title "Simple Engineering ${GITHUB_REF_NAME#v} (pre-release)" --notes-file notes.md files/*

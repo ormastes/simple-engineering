@@ -11,10 +11,14 @@ linux)
   title="Linux x86-64"; program=bin/simple-engineering; run=./bin/simple-engineering
   glibc=$(grep -aoE 'GLIBC_[0-9]+\.[0-9]+' "$bench" | sort -t_ -k2 -Vu | tail -n 1)
   [ -n "$glibc" ] || { echo "ERROR: cannot tell the C library that $bench needs" >&2; exit 1; }
-  needs="Needs glibc ${glibc#GLIBC_} or newer (built on Ubuntu 24.04)." ;;
+  needs="Needs glibc ${glibc#GLIBC_} or newer (built on Ubuntu 24.04)."
+  geometry="Fillets, bevels, STEP import and drawings of assemblies need the optional
+geometry program, partdown-geometry-$version-linux-x86_64.tar.gz." ;;
 windows)
   title="Windows x86-64"; program=bin/simple-engineering.exe; run='bin\simple-engineering.exe'
-  needs="Tried on Windows Server 2025 only. The program is not signed, so Windows may warn." ;;
+  needs="Tried on Windows Server 2025 only. The program is not signed, so Windows may warn."
+  geometry="Fillets, bevels, STEP import and drawings of assemblies need the geometry
+program, which there is none of for Windows yet; here they are refused." ;;
 *) echo "ERROR: $system is neither linux nor windows" >&2; exit 2 ;;
 esac
 cp "$bench" "$out/$name/$program"; chmod 755 "$out/$name/$program"
@@ -27,6 +31,7 @@ Simple Engineering $version for $title: a pre-release
 
 The command-line workbench: parts written as text, drawings, and exports to
 STEP, 3MF, STL, SVG and DXF. The drawing window is not in this package.
+$geometry
 
 $needs No installation:
 

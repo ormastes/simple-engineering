@@ -60,7 +60,7 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 
 ## The geometry program
 
-`fillet`, `bevel`, `import`, `check --geometry` and drawings of assemblies need `partdown-geometry`, a separate optional program built on Open CASCADE. Everything else works without it and never starts it. Build it once (git, cmake, clang and, on Linux, lld; a few minutes and about 60 MB):
+`fillet`, `bevel`, `import`, `check --geometry` and drawings of assemblies need `partdown-geometry`, a separate optional program built on Open CASCADE. Everything else works without it and never starts it. For Linux x86-64 it is a file of its own in the [pre-releases](https://github.com/ormastes/simple-engineering/releases) from 0.1.0-pre.2 on, with a README that tells how to use it. There is none for Windows yet. Or build it once (git, cmake, clang and, on Linux, lld; a few minutes and about 60 MB):
 
 ```sh
 sh scripts/build_geometry.shs build/geometry-work ~/.local/partdown-geometry
@@ -75,7 +75,7 @@ export PARTDOWN_GEOMETRY=~/.local/partdown-geometry/bin/partdown-geometry   # or
 - Parts with these steps can be used in assemblies: their STEP files are taken over whole into the file of the assembly, and equal parts are made once.
 - It also draws what the workbench cannot: three views and sections of such parts and of whole assemblies, and three views of outlines with hidden edges. These drawings carry the overall sizes only. Curves other than lines and circles are drawn as short lines at most 0.01 mm off, and the borders between tangent faces are left out. In a section of an assembly every second body is hatched the other way.
 
-The libraries are unchanged Open CASCADE Technology 8.0.2 under the LGPL 2.1 with its exception, as separate shared libraries that you can replace. Their licence texts are installed beside the program. The published package does not contain them.
+The libraries are unchanged Open CASCADE Technology 8.0.2 under the LGPL 2.1 with its exception, as separate shared libraries that you can replace. Their licence texts are installed beside the program. A pre-release has them only in the file of the geometry program, with their source in another file beside it.
 
 `scripts/check_geometry.shs <workbench> <program>` tries all of this and compares volumes with closed forms.
 
