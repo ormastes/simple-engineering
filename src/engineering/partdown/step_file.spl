@@ -271,12 +271,79 @@ pub fn part_step(name: text, s: Solid) -> text:
     write_part(out, setup, name, s)
     finished(out, name)
 
+# The entities a line refers to, its own number first.
+fn refs_in(line: text) -> [i64]:
+    var out: [i64] = []
+    val pieces = line.split("'")
+    for i in 0..pieces.len():
+        if i % 2 == 1: continue
+        val marks = pieces[i].split("#")
+        for k in 1..marks.len():
+            val digits = leading_digits(marks[k])
+            out.push(part(marks[k], 0, digits).to_i64())
+    out
+
+fn leading_digits(raw: text) -> i64:
+    var n = 0
+    while n < raw.len() and "0123456789".contains(part(raw, n, n + 1)): n = n + 1
+    n
+
+fn entity_is(line: text, kind: text) -> bool:
+    val cut = line.index_of("=") ?? -1
+    cut > 0 and part(line, cut + 1, line.len()).trim().starts_with(kind + "(")
+
+fn all_within(numbers: [i64], above: i64, last: i64) -> bool:
+    for n in numbers:
+        if n <= above or n > last: return false
+    true
+
+# Takes over the one part of a STEP file of the geometry program. Its entities
+# are numbered from 1 without a gap, so a constant is added to every number.
+fn take_part(out: StepOut, source: text) -> Result<Shown, text>:
+    val bad = "the STEP file of the geometry program is not laid out as expected"
+    val halves = source.split("\nDATA;\n")
+    if halves.len() != 2: return Err(bad)
+    val shift = out.lines.len()
+    # Between quotes nothing is changed but the line breaks of the writer.
+    var pieces = halves[1].split("'")
+    for i in 0..pieces.len():
+        pieces[i] = pieces[i].replace("\n", "")
+        if i % 2 == 1: continue
+        val marks = pieces[i].replace(";", ";\n").split("#")
+        var text_out = marks[0]
+        for k in 1..marks.len():
+            val digits = leading_digits(marks[k])
+            if digits == 0 or digits > 9: return Err(bad)
+            text_out = text_out + "#{part(marks[k], 0, digits).to_i64() + shift}" + part(marks[k], digits, marks[k].len())
+        pieces[i] = text_out
+    var shown = -1
+    for line in pieces.join("'").split("\n"):
+        if line == "ENDSEC;": break
+        val n = out.lines.len() + 1
+        if not line.starts_with("#{n} ") and not line.starts_with("#{n}="): return Err(bad)
+        if entity_is(line, "SHAPE_DEFINITION_REPRESENTATION"):
+            if shown >= 0: return Err(bad)
+            shown = n
+        out.lines.push(line)
+    if shown < 0: return Err(bad)
+    val both = refs_in(out.lines[shown - 1])
+    if both.len() != 3 or not all_within(both, shift, out.lines.len()): return Err(bad)
+    val shape = refs_in(out.lines[both[1] - 1])
+    val held = refs_in(out.lines[both[2] - 1])
+    if shape.len() != 2 or held.len() < 3 or not all_within(shape + held, shift, out.lines.len()): return Err(bad)
+    if not entity_is(out.lines[shape[1] - 1], "PRODUCT_DEFINITION") or not entity_is(out.lines[held[1] - 1], "AXIS2_PLACEMENT_3D"): return Err(bad)
+    Ok(Shown(definition: shape[1], representation: both[2], axes: held[1]))
+
 # Each distinct part is written once and placed as often as it is used.
-pub fn assembly_step(name: text, components: [Component], occurrences: [Occurrence]) -> text:
+# `made` has for each part the STEP file of the geometry program, or "" for a
+# body that is written here.
+pub fn assembly_step(name: text, components: [Component], occurrences: [Occurrence], made: [text]) -> Result<text, text>:
     val out = StepOut(lines: [])
     val setup = write_setup(out)
     var shown: [Shown] = []
-    for c in components: shown.push(write_part(out, setup, c.model.name, c.solid))
+    for i in 0..components.len():
+        val m = components[i].model
+        shown.push(if made[i] == "": write_part(out, setup, m.name, m.solids[0]) else: take_part(out, made[i])?)
     val definition = out.product(name, setup.application)
     var places = [out.axes(Basis(name: "xy", offset: 0), 0, 0, 0, 1.0)]
     for o in occurrences: places.push(out.placement(o.pose))
@@ -290,4 +357,4 @@ pub fn assembly_step(name: text, components: [Component], occurrences: [Occurren
         val move = out.add("ITEM_DEFINED_TRANSFORMATION('','',#{child.axes},#{places[i + 1]})")
         val relation = out.add("(REPRESENTATION_RELATIONSHIP('','',#{child.representation},#{representation})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{move})SHAPE_REPRESENTATION_RELATIONSHIP())")
         out.add("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relation},#{shape})")
-    finished(out, name)
+    Ok(finished(out, name))

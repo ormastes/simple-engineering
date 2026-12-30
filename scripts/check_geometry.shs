@@ -92,6 +92,70 @@ grep -q "^geometry_program: .*: 2 valid\$" "$dir/out" || { cat "$dir/out" >&2; b
 holds "$dir/links.stl" 13711.266 8
 checked=$((checked + 2))
 
+# Finished parts in an assembly: a rounded lever used twice, and an imported
+# plate from a folder of its own that finds its file there.
+mkdir "$dir/set" "$dir/set/sub"; cp "$dir/rim.step" "$dir/set/sub/"
+cp "$links/base.partdown.sdn" "$dir/set/"
+{ cat "$links/lever.partdown.sdn"; printf '    - id: soft\n      fillet: {face: "arm.side0", with: "arm.side1", size: 2}\n'; } > "$dir/set/lever.partdown.sdn"
+{ cat "$dir/taken.partdown.sdn"; printf '    - id: foot\n      frame: {origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0]}\n'; } > "$dir/set/sub/cover.partdown.sdn"
+{ cat "$links/plate_and_lever.partdown.sdn"
+  printf '    - id: spare\n      use: {part: "lever.partdown.sdn"}\n    - id: cover\n      use: {part: "sub/cover.partdown.sdn"}\n'
+  printf '    - id: hold\n      joint:\n        fixed: {parent: "lever.pivot", child: "spare.pivot"}\n    - id: lid\n      joint:\n        fixed: {parent: "world", child: "cover.foot", same_way: true}\n'; } > "$dir/set/all.partdown.sdn"
+"$bench" partdown check "$dir/set/all.partdown.sdn" > "$dir/out" || { cat "$dir/out" >&2; bad "an assembly of finished parts does not check"; }
+grep -q "^body: not built: lever.partdown.sdn: soft" "$dir/out" || { cat "$dir/out" >&2; bad "a volume is given without the finished parts"; }
+volume set/all 27316.997
+"$bench" partdown build "$dir/set/all.partdown.sdn" --out "$dir/all.step" --out "$dir/all.stl" --out "$dir/all.3mf" --out "$dir/all.glb" > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly was not built"; }
+holds "$dir/all.stl" 27316.997 12
+"$program" measure "$dir/all.step" > "$dir/out" || bad "the STEP file of the assembly cannot be read"
+grep -q "^solids	4\$" "$dir/out" || { cat "$dir/out" >&2; bad "the STEP file of the assembly does not hold four bodies"; }
+awk -F'\t' '$1 == "volume" { d = $2 - 27316.997; ok = d < 0.001 && d > -0.001 } END { exit !ok }' "$dir/out" || { cat "$dir/out" >&2; bad "the STEP file of the assembly holds another volume"; }
+"$bench" partdown view "$dir/set/all.partdown.sdn" --out "$dir/all.ppm" > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly is not shown"; }
+
+# Drawings. A cut across y through the hole leaves two pieces, each with one
+# bevel of 1 mm; across x it is one plate with both.
+drawn() { # drawn <file> <view> <text in the drawing> [options]
+  file=$1; view=$2; want=$3; shift 3
+  "$bench" partdown preview "$dir/$file.partdown.sdn" --view "$view" --out "$dir/drawn.svg" "$@" > "$dir/out" || { cat "$dir/out" >&2; bad "$file is not drawn as $view"; }
+  grep -qF -- "$want" "$dir/drawn.svg" || { cat "$dir/drawn.svg" >&2; bad "$file, $view: not in the drawing: $want"; }
+  checked=$((checked + 1))
+}
+said() { grep -qF -- "$1" "$dir/out" || { cat "$dir/out" >&2; bad "the program did not say: $1"; }; }
+"$program" draw "$dir/rim.step" y -7 > "$dir/out" || bad "the part cannot be cut"
+[ "$(grep -c '^piece' "$dir/out")" = 2 ] || { cat "$dir/out" >&2; bad "the hole does not part the cut"; }
+"$program" draw "$dir/rim.step" views > "$dir/out" || bad "the part cannot be projected"
+said "$(printf 'circle\ttop\tv\t16.000000\t-7.000000\t3.000000')"
+said "$(printf 'line\tfront\th\t13.000000\t0.000000\t13.000000\t5.000000')"
+# On XZ the hole runs along y, so a cut across y shows it as a circle.
+part upright ''
+sed -i.bak -e 's/on: "xy"/on: "xz"/' -e 's/blank.top/blank.end/' "$dir/upright.partdown.sdn"
+"$bench" partdown build "$dir/upright.partdown.sdn" --out "$dir/upright.step" > "$dir/out" || { cat "$dir/out" >&2; bad "a plate on XZ is not built"; }
+middle=$("$program" measure "$dir/upright.step" | awk -F'\t' '$1 == "box" { print ($3 + $6) / 2 }')
+"$program" draw "$dir/upright.step" y "$middle" > "$dir/out" || bad "the plate on XZ cannot be cut"
+said "$(printf 'disc\t16.000000\t-7.000000\t3.000000')"
+[ "$(grep -c '^ring' "$dir/out")" = 1 ] || { cat "$dir/out" >&2; bad "the plate on XZ has not one outline"; }
+checked=$((checked + 1))
+for at in 99 32 -32; do if "$program" draw "$dir/rim.step" x "$at" > "$dir/out" 2>&1; then bad "a plane at x $at, beside the part or on its outer face, cuts it"; fi; done
+checked=$((checked + 5))
+drawn rim views '<circle cx="48" '
+drawn rim section-x 'points="' --at 0
+grep -oE 'points="[^"]*"' "$dir/drawn.svg" | tr ' "' '\n\n' | grep , | sort > "$dir/corners"
+printf '0,-4\n0,0\n1,-5\n35,-5\n36,-4\n36,0\n' | sort | cmp - "$dir/corners" || { cat "$dir/corners" >&2; bad "the section has other corners"; }
+drawn set/all views 'PART-HIDDEN'
+drawn set/all section-y 'AT Y -7' --at -7
+# Twelve bodies: an answer of more than 12000 bytes has to arrive whole.
+{ printf 'format: "partdown"\nversion: 1\nunits: {length: "mm", angle: "deg"}\nassembly:\n  name: "Row"\n  steps:\n'
+  for i in 0 1 2 3 4 5 6 7 8 9 10 11; do
+    printf '    - id: f%s\n      frame: {origin: [%s, 0, 0], z: [0, 0, 1], x: [1, 0, 0]}\n    - id: p%s\n      use: {part: "sub/cover.partdown.sdn"}\n    - id: j%s\n      joint:\n        fixed: {parent: "f%s", child: "p%s.foot", same_way: true}\n' "$i" $((i * 70)) "$i" "$i" "$i" "$i"
+  done; } > "$dir/set/row.partdown.sdn"
+drawn set/row views '<circle cx="818" '
+if PARTDOWN_GEOMETRY=$dir/not-there "$bench" partdown preview "$dir/set/all.partdown.sdn" --view views --out "$dir/none.svg" > "$dir/out"; then bad "an assembly was drawn without the program"; fi
+[ ! -e "$dir/none.svg" ] || bad "a refused drawing left a file"
+said 'is not installed'
+if "$bench" partdown preview "$dir/set/all.partdown.sdn" --view sketch --out "$dir/none.svg" > "$dir/out"; then bad "an assembly has a sketch"; fi
+sed -i.bak 's/size: 2}/size: 50}/' "$dir/set/lever.partdown.sdn"
+refused set/all 'lever.partdown.sdn: soft'
+checked=$((checked + 4))
+
 part big '    - id: soft\n      fillet: {face: "blank.top", size: 40}\n'
 refused big 'step soft'
 part meets '    - id: edge\n      bevel: {face: "blank.top", size: 4.9}\n    - id: more\n      fillet: {face: "blank.top", with: "bore.wall", size: 4}\n'
