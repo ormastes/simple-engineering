@@ -301,7 +301,9 @@ describe "drawing in the sketch":
         expect(told(v, "click:" + spot(v, -20, -20))).to_start_with("a sketch and a body")
         expect(volume(v)).to_equal(12000000)
         expect(v.picture.edges.len()).to_equal(6)
-        val inner = v.picture.edges.filter(\e: e.a.x.nm == 0 and e.a.y.nm == 0)[0].corner
+        var inner = ""
+        for e in v.picture.edges:
+            if e.a.x.nm == 0 and e.a.y.nm == 0: inner = e.corner
         expect(told(v, "drag:" + spot(v, 0, 0) + "," + spot(v, 5, 5))).to_start_with("{inner}.at = [5, 5]")
         # Two triangles of 20 x 5 / 2 mm2 more, 10 mm high.
         expect(volume(v)).to_equal(13000000)

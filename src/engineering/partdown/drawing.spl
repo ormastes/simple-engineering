@@ -142,7 +142,9 @@ fn svg_shape(s: Shape) -> text:
         case Shape.Line(a, b): "<line x1=\"{svg_mm(a.x.nm)}\" y1=\"{svg_mm(0 - a.y.nm)}\" x2=\"{svg_mm(b.x.nm)}\" y2=\"{svg_mm(0 - b.y.nm)}\"/>"
         case Shape.Circle(c, r): "<circle cx=\"{svg_mm(c.x.nm)}\" cy=\"{svg_mm(0 - c.y.nm)}\" r=\"{svg_mm(r.nm)}\"/>"
         case Shape.Polyline(points, closed):
-            val joined = points.map(\p: "{svg_mm(p.x.nm)},{svg_mm(0 - p.y.nm)}").join(" ")
+            var pairs: [text] = []
+            for p in points: pairs.push("{svg_mm(p.x.nm)},{svg_mm(0 - p.y.nm)}")
+            val joined = pairs.join(" ")
             val tag = if closed: "polygon" else: "polyline"
             "<{tag} points=\"{joined}\"/>"
         case Shape.Arc(c, r, start, end):
