@@ -5,7 +5,7 @@
 
 use engineering.core.units.{LengthUnit}
 use engineering.partdown.quantity.{Quantity, parse_number, with_unit, negated, sum, product, quotient, compare, floored}
-use engineering.partdown.tokens.{Token, TokenKind, SourceError, tokenize, token_text, is_kind}
+use engineering.partdown.tokens.{Token, NAME_WORD, NUMBER_WORD, QUOTED_WORD, SYMBOL_WORD, END_WORD, SourceError, tokenize, token_text, is_kind}
 
 # num, name, neg, call, + - * /. `value` is the number as written, the name,
 # or the function.
@@ -46,10 +46,10 @@ class Cursor:
         if i < self.tokens.len(): self.tokens[i] else: self.tokens[self.tokens.len() - 1]
 
     fn sees(symbol: text) -> bool:
-        is_kind(self.now(), TokenKind.Symbol) and self.now().value == symbol
+        is_kind(self.now(), SYMBOL_WORD) and self.now().value == symbol
 
     fn sees_word(word: text) -> bool:
-        is_kind(self.now(), TokenKind.Name) and self.now().value == word
+        is_kind(self.now(), NAME_WORD) and self.now().value == word
 
     fn failure(message: text) -> SourceError:
         SourceError(message: message, line: self.now().line, column: self.now().column)
@@ -70,11 +70,11 @@ class Cursor:
         Ok(nil)
 
     me name() -> Result<text, SourceError>:
-        if not is_kind(self.now(), TokenKind.Name): return Err(self.failure("expected a name, found {token_text(self.now())}"))
+        if not is_kind(self.now(), NAME_WORD): return Err(self.failure("expected a name, found {token_text(self.now())}"))
         Ok(self.step().value)
 
     me quoted() -> Result<text, SourceError>:
-        if not is_kind(self.now(), TokenKind.Quoted): return Err(self.failure("expected text in quotes, found {token_text(self.now())}"))
+        if not is_kind(self.now(), QUOTED_WORD): return Err(self.failure("expected text in quotes, found {token_text(self.now())}"))
         Ok(self.step().value)
 
     # One complete expression.
@@ -115,7 +115,7 @@ class Cursor:
 
     me atom() -> Result<Nil, SourceError>:
         val t = self.now()
-        if is_kind(t, TokenKind.Number):
+        if is_kind(t, NUMBER_WORD):
             self.step()
             return self.number(t)
         if self.take("("):
@@ -124,7 +124,7 @@ class Cursor:
             self.sum_level()?
             self.depth = self.depth - 1
             return self.expect_symbol(")")
-        if is_kind(t, TokenKind.Name):
+        if is_kind(t, NAME_WORD):
             self.step()
             if self.sees("("): return self.call(t)
             return self.emit(plain_op("name", t.value))
@@ -133,7 +133,7 @@ class Cursor:
     me number(t: Token) -> Result<Nil, SourceError>:
         var unit = ""
         # `64 in 50..80` is a range and `1 in` a length: only native text has inches.
-        if is_kind(self.now(), TokenKind.Name) and self.units.contains(self.now().value):
+        if is_kind(self.now(), NAME_WORD) and self.units.contains(self.now().value):
             unit = self.step().value
         val parsed = parse_number(t.value)
         if parsed.is_err(): return Err(SourceError(message: parsed.unwrap_err(), line: t.line, column: t.column))
@@ -161,7 +161,7 @@ class Cursor:
 pub fn read_expression(source: text, line: i64, units: [text]) -> Result<Expr, SourceError>:
     val cursor = Cursor.over(tokenize(source, line)?, units)
     val out = cursor.expression()?
-    if not is_kind(cursor.now(), TokenKind.End): return Err(cursor.failure("unexpected {token_text(cursor.now())}"))
+    if not is_kind(cursor.now(), END_WORD): return Err(cursor.failure("unexpected {token_text(cursor.now())}"))
     Ok(out)
 
 pub fn whole_expression(n: i64) -> Expr:
@@ -227,7 +227,9 @@ pub fn canonical_expression(e: Expr) -> text:
     for op in e.ops:
         if op.kind == "num":
             val q = op.number
-            out.push("{q.num}/{q.den}:{q.length}:{q.angle}")
+            # The same text as below, for most numbers.
+            if q.den == 1 and q.length == 0 and q.angle == 0: out.push("{q.num}/1:0:0")
+            else: out.push("{q.num}/{q.den}:{q.length}:{q.angle}")
         else: out.push(op.kind + op.value)
     out.join(" ")
 

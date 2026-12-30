@@ -9,7 +9,7 @@ use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
 use engineering.core.slices.{part}
 use engineering.core.units.{unit_from_name}
-use engineering.partdown.tokens.{TokenKind, tokenize, is_name, is_kind}
+use engineering.partdown.tokens.{END_WORD, tokenize, is_name, is_kind}
 use engineering.partdown.expression.{Expr, Cursor, NATIVE_UNITS, read_expression}
 use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, NATIVE_FORMAT, STEP_LIMIT, rules_for, step_allowed, is_constraint, checked_args, word_arg, expr_arg, failure, notice}
 
@@ -112,7 +112,7 @@ fn plane_args(source: text, line: i64) -> Result<[Arg], text>:
         if offset.is_err(): return Err("on: {offset.unwrap_err().message}")
         out.push(expr_arg("offset", [offset.unwrap()]))
         if not cursor.take(")"): return Err("on: expected ) in {source}")
-    if not is_kind(cursor.now(), TokenKind.End): return Err("on: expected a plane like xy or xy(6), got {source}")
+    if not is_kind(cursor.now(), END_WORD): return Err("on: expected a plane like xy or xy(6), got {source}")
     Ok(out)
 
 struct Named:
