@@ -109,6 +109,8 @@ describe "a chamfer of the upright corners":
         val svg = drawing_svg(m, make_drawing(m, View.ThreeViews).unwrap())
         # From the left in the front view: 3 and 61 of 64; in the right view 3 and 33 of 36.
         for size in ["61", "33"]: expect(svg).to_contain(">{size}<")
+        # The top view has the cut corners at their own places.
+        expect(svg).to_contain("points=\"3,-16.25 61,-16.25 64,-19.25 64,-49.25 61,-52.25 3,-52.25 0,-49.25 0,-19.25\"")
 
 # The record that a reference such as "12," or "12)" names.
 fn line_of_id(lines: [text], reference: text) -> text:
