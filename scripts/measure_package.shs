@@ -1,0 +1,35 @@
+#!/bin/sh
+# Measures an installed package on Linux: time and peak memory of each command,
+# a new process for each run, and the first run after the file cache is dropped.
+#
+# usage: sh scripts/measure_package.shs <package folder> <geometry program> <runs>
+# Needs GNU time and date, and sudo to drop the file cache.
+set -eu
+bench=$(cd "$1" && pwd -P)/bin/simple-engineering; runs=$3
+PARTDOWN_GEOMETRY=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2"); export PARTDOWN_GEOMETRY
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+once() { # milliseconds and KiB of one run
+  a=$(date +%s%N); /usr/bin/time -o "$dir/mem" -f %M "$@" > "$dir/out" || { cat "$dir/out" >&2; exit 1; }; b=$(date +%s%N)
+  echo "$(((b - a) / 100000)) $(tail -n 1 "$dir/mem")"
+}
+measure() { # measure <label> <command>...
+  label=$1; shift
+  sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+  cold=$(once "$@")
+  i=0; while [ "$i" -lt "$runs" ]; do once "$@"; i=$((i + 1)); done | sort -n > "$dir/runs"
+  awk -v l="$label" -v c="${cold%% *}" '{ t[NR] = $1 / 10; if ($2 > m) m = $2 }
+    END { printf "| %s | %.1f ms | %.1f ms | %.1f ms | %.1f MiB | %d |\n", l, c / 10, t[int((NR + 1) / 2)], t[int(NR * 0.95 + 0.999)], m / 1024, NR }' "$dir/runs"
+}
+fixtures=$here/test/fixtures/partdown
+echo "HOST: $(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -n 1), $(nproc) processors, $(uname -sr)"
+echo "| Command | First, cold | Median | 95th percentile | Peak memory | Runs |"
+echo "|---|---|---|---|---|---|"
+for n in 100 1000; do
+  sh "$here/scripts/check_times.shs" "$bench" "$n" 1 "$dir/$n.partdown.sdn" > /dev/null
+  measure "check, $n steps" "$bench" partdown check "$dir/$n.partdown.sdn"
+done
+measure "build the plate with a new width, STEP and scene" "$bench" partdown build "$fixtures/gauge.part" --set width=72 --out "$dir/a.step" --out "$dir/a.scene.sdn"
+measure "the same plate with a fillet and two bevels, in the geometry program" "$bench" partdown build "$fixtures/rounded.partdown.sdn" --set width=72 --out "$dir/b.step" --out "$dir/b.scene.sdn"
+measure "check --geometry of the plate" "$bench" partdown check "$fixtures/gauge.part" --geometry
+measure "the geometry program alone, version" "$PARTDOWN_GEOMETRY" version

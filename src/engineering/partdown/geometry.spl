@@ -6,7 +6,7 @@
 # One job is one process with a time limit: it reads a job file in a private
 # folder, writes its results there and ends. A crash or a hang is a refusal.
 
-use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_timeout}
+use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_bounded}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, secure_temp_dir_raw, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.sffi.io.{dir_remove, file_write_bytes}
 use engineering.core.units.{format_decimal}
@@ -34,6 +34,8 @@ struct Fault:
 val PROGRAM = "partdown-geometry"
 val TIME_LIMIT_MS = 120000
 val RESULT_LIMIT = 268435456
+val OUTPUT_LIMIT = 16777216
+
 val IMPORT_LIMIT = 67108864
 val NO_PROGRAM = "needs the geometry program, which is not installed; docs/partdown.md tells how to build it"
 
@@ -91,7 +93,7 @@ fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64)
     job.push("step\t{folder}/out.step")
     if tolerance > 0.0: job.push("mesh\t{folder}/out.mesh\t{tolerance}")
     if not file_write_bytes("{folder}/body.step", body) or not file_write_bytes("{folder}/job", (job.join("\n") + "\n").bytes()): return Err(fault("cannot write the files for the geometry program"))
-    val ran = process_run_timeout(program, ["run", "{folder}/job"], TIME_LIMIT_MS)
+    val ran = process_run_bounded(program, ["run", "{folder}/job"], TIME_LIMIT_MS, OUTPUT_LIMIT)
     val lines = ran.0.trim().split("\n")
     if ran.2 == 1:
         val said = ran.1.trim().split("\t")

@@ -8,6 +8,6 @@ package:
     - src/main.spl
   donor_repository: https://github.com/ormastes/simple
   donor_branch: release/1.0.0
-  tested_sdk_commit: 26cd118c5cb6a2027dde33586213d7d7dbb2924d
-  tested_sdk_mode: seed-interpreter-diagnostic
-  tested_target: windows-x86_64
+  tested_sdk_commit: a6133f6e657b7fd4f5498d37fded35fb6f205a3b
+  tested_sdk_mode: native-rc-1.0.0-rc.87
+  tested_target: linux-x86_64

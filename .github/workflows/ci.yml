@@ -197,6 +197,7 @@ jobs:
           ldd build/geometry/bin/partdown-geometry | grep -F 'not found' && exit 1
           tar -xzf build/package/*.tar.gz -C build
           sh scripts/check_geometry.shs build/simple-engineering-*/bin/simple-engineering build/geometry/bin/partdown-geometry
+          sh scripts/measure_package.shs build/simple-engineering-*/ build/geometry/bin/partdown-geometry 40
 
   publish:
     name: Publish the pre-release
