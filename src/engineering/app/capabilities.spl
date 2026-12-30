@@ -18,7 +18,7 @@ pub fn capabilities() -> [Capability]:
         Capability(name: "assembly", available: true, note: "planar and concentric mates between plates, BOM"),
         Capability(name: "part-views", available: true, note: "top, front and right view of plates that are rectangular or have cut corners"),
         Capability(name: "part-section", available: true, note: "full section of a plate parallel to X or Y, cut material hatched; no edges behind the plane"),
-        Capability(name: "partdown", available: true, note: "part and assembly text as SDN or a Partdown 2 subset: parameters, one extruded rectangle or disc with through holes, frames, fixed and revolute joints"),
+        Capability(name: "partdown", available: true, note: "part and assembly text as SDN or a Partdown 2 subset: parameters, one extruded rectangle, disc or outline through corners, with through holes, frames, fixed and revolute joints"),
         Capability(name: "partdown-corner-chamfer", available: true, note: "one 45 degree cut of the four upright corners of a rectangular body, in SDN only; no rims, no hole edges, no fillets"),
         Capability(name: "partdown-export", available: true, note: "exact STEP AP242 of those bodies; STL, 3MF, GLB and viewer meshes; SVG and DXF drawings"),
         Capability(name: "surface-evaluation", available: true, note: "non-rational B-spline curves and surfaces; sampled position, normal and curvature gap at a seam"),
@@ -28,7 +28,7 @@ pub fn capabilities() -> [Capability]:
         Capability(name: "machine-program", available: false, note: "no output can run a machine; simulation text only"),
         Capability(name: "solid-brep", available: false, note: "needs a geometry provider"),
         Capability(name: "solid-boolean", available: false, note: "needs a geometry provider"),
-        Capability(name: "partdown-view", available: true, note: "source, sketch and body of one part linked: select, drag a value, type, undo, save; the window is a separate program"),
+        Capability(name: "partdown-view", available: true, note: "source, sketch and body of one part linked: select, draw shapes, drag a value or corner, type, undo, save; the window is a separate program"),
         Capability(name: "step-exchange", available: false, note: "needs a geometry provider; partdown writes STEP for its own bodies and reads none"),
         Capability(name: "dwg", available: false, note: "needs a licensed DWG library; use DXF"),
         Capability(name: "graphical-editor", available: false, note: "not built; headless replay only")

@@ -56,6 +56,7 @@ val VALUE_FLAGS = ["--out", "--set", "--pose", "--view", "--at", "--tolerance", 
 
 val USAGE_LINES = [
     "usage: partdown <command> <file> [options]",
+    "  new <file.partdown.sdn>  write an empty part to draw in",
     "  check <file>            read, bind and check the design",
     "  inspect <file>          list parameters, bodies, parts, joints and digests",
     "  preview <file> --out <file.svg|file.dxf> [--view sketch[:name]|views|section-x|section-y] [--at <mm>]",
@@ -492,6 +493,18 @@ fn edit_command(o: Options) -> Outcome:
         case Err(why): refuse_outcome(why)
         case Ok(_): Outcome(code: 0, output: "{path}: {o.words[2]} {o.words[3]} {o.words[4]}\nrevision: {done.unwrap()}")
 
+# ---- new ----
+
+fn new_command(path: text) -> Outcome:
+    if not path.ends_with(".partdown.sdn"): return refuse_outcome("a new part is a .partdown.sdn file, got {path}")
+    if file_exists(path): return refuse_outcome("{path} exists")
+    val name = file_of(path).replace(".partdown.sdn", "").replace("\\", "").replace("\"", "")
+    if name == "": return refuse_outcome("{path} has no name")
+    val source = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"{name}\"\n  steps: []\n"
+    match publish([Artifact(path: path, data: text_bytes(source))]):
+        case Err(why): refuse_outcome(why)
+        case Ok(_): Outcome(code: 0, output: "{path}: an empty part in mm; draw in it with the linked view")
+
 # ---- view ----
 
 # The window program without its window: the same clicks, drags and changes,
@@ -525,6 +538,7 @@ pub fn run_partdown(args: [text]) -> Outcome:
     if o.words.len() < 2: return Outcome(code: 2, output: usage())
     val command = o.words[0]
     if command == "edit": return edit_command(o)
+    if command == "new" and o.words.len() == 2: return new_command(o.words[1])
     if o.words.len() != 2 or not ["check", "inspect", "preview", "build", "convert", "view"].contains(command): return Outcome(code: 2, output: usage())
     if command == "view": return view_command(o.words[1], o)
     if command == "convert": return convert_command(o.words[1], o)

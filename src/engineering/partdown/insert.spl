@@ -1,0 +1,140 @@
+# Puts a drawn shape into the text of a part: a circle on the body becomes a
+# hole, any other shape becomes the outline of the sketch, and a part without
+# a sketch gets one and a body.
+
+use engineering.core.units.{LengthUnit, unit_nm, format_decimal}
+use engineering.core.geom.{Point2, doubled_area, inside_outline}
+use engineering.drafting.hatch.{HatchLoop}
+use engineering.partdown.graph.{Design, SOURCE_FORMAT, find_step, graph_text}
+use engineering.partdown.model.{PartModel}
+use engineering.partdown.assembly.{read_design}
+use engineering.partdown.edit.{block_end, indent_of, without_step}
+
+enum Drawn:
+    Box(a: Point2, b: Point2)
+    Round(center: Point2, radius_nm: i64)
+    Corners(points: [Point2])
+
+fn free_name(d: Design, stem: text) -> text:
+    var n = 1
+    while find_step(d, "{stem}{n}").is_some(): n = n + 1
+    "{stem}{n}"
+
+fn pad(n: i64) -> text: " ".repeat(n)
+
+fn magnitude(n: i64) -> i64: if n < 0: 0 - n else: n
+
+# The entries under `shapes:`, or why this is no shape.
+fn shape_lines(s: Drawn, unit: LengthUnit) -> Result<[text], text>:
+    match s:
+        case Drawn.Box(a, b):
+            val w = magnitude(b.x.nm - a.x.nm)
+            val h = magnitude(b.y.nm - a.y.nm)
+            if w == 0 or h == 0: return Err("the rectangle has no area")
+            Ok(["- id: boundary", "  rect: \{width: {shown(w, unit)}, height: {shown(h, unit)}, center: [{middle(a.x.nm, b.x.nm, unit)}, {middle(a.y.nm, b.y.nm, unit)}]\}"])
+        case Drawn.Round(c, r):
+            if r <= 0: return Err("the circle has no radius")
+            Ok(["- id: boundary", "  circle: \{r: {shown(r, unit)}, center: [{shown(c.x.nm, unit)}, {shown(c.y.nm, unit)}]\}"])
+        case Drawn.Corners(points):
+            if points.len() < 3: return Err("an outline needs three corners")
+            # The outline is kept counterclockwise.
+            val ring = if doubled_area(points) < 0.0: points.reverse() else: points
+            var out: [text] = []
+            for i in 0..ring.len():
+                out.push("- id: p{i}")
+                out.push("  corner: \{at: [{shown(ring[i].x.nm, unit)}, {shown(ring[i].y.nm, unit)}]\}")
+            Ok(out)
+
+fn shown(nm: i64, unit: LengthUnit) -> text: format_decimal(nm, unit_nm(unit), 12)
+fn middle(a: i64, b: i64, unit: LengthUnit) -> text: format_decimal(a + b, unit_nm(unit) * 2, 12)
+
+fn on_body(m: PartModel, c: Point2) -> bool:
+    if m.solids.len() == 0: return false
+    match m.solids[0].outline.edge:
+        case HatchLoop.Ring(points): inside_outline(points, c)
+        case HatchLoop.Disc(o, r):
+            val x = ((c.x.nm - o.x.nm) as f64) / (r.nm as f64)
+            val y = ((c.y.nm - o.y.nm) as f64) / (r.nm as f64)
+            x * x + y * y < 1.0
+
+fn indented(lines: [text], n: i64) -> [text]: lines.map(\l: pad(n) + l)
+
+# Behind the last step, in front of blank lines and of what follows.
+fn with_steps(lines: [text], d: Design, added: [text]) -> Result<[text], text>:
+    var at = 0
+    var out = lines
+    var indent = 4
+    if d.steps.len() > 0:
+        val last = d.steps[d.steps.len() - 1].line - 1
+        indent = indent_of(lines[last])
+        at = block_end(lines, last)
+        while at > last + 1 and lines[at - 1].trim() == "": at = at - 1
+    else:
+        for i in 0..lines.len():
+            if lines[i].trim().starts_with("steps:"):
+                indent = indent_of(lines[i]) + 2
+                out[i] = pad(indent - 2) + "steps:"
+                at = i + 1
+        if at == 0: return Err("the text has no steps to add to")
+    Ok(out.slice(0, at) + indented(added, indent) + out.slice(at, out.len()))
+
+fn height_text(unit: LengthUnit) -> text:
+    match unit:
+        case LengthUnit.Inch: "0.5"
+        case LengthUnit.Foot: "0.05"
+        case _: shown(10000000, unit)
+
+struct Inserted:
+    source: text
+    # What to select afterwards.
+    name: text
+    told: text
+
+pub fn insert_shape(source: text, d: Design, m: PartModel, sketch: text, s: Drawn) -> Result<Inserted, text>:
+    if d.kind != "part": return Err("shapes are drawn in a part, not in an assembly")
+    if d.format == SOURCE_FORMAT: return Err("shapes are drawn only in the SDN form; partdown convert writes it")
+    val lines = source.split("\n")
+    val body = shape_lines(s, d.unit)?
+    var next = lines
+    var changed = ""
+    var name = ""
+    var said = ""
+    var hole: [text] = []
+    match s:
+        case Drawn.Round(c, r):
+            if on_body(m, c):
+                name = free_name(d, "hole")
+                hole = ["- id: {name}", "  hole: \{face: \"{m.solids[0].feature}.end\", at: [{shown(c.x.nm, d.unit)}, {shown(c.y.nm, d.unit)}], d: {shown(r * 2, d.unit)}\}"]
+        case _: pass_do_nothing
+    if hole.len() > 0:
+        next = with_steps(lines, d, hole)?
+        said = "a hole, {name}"
+        name = "{name}.wall"
+    elif sketch == "":
+        val outline = free_name(d, "outline")
+        name = free_name(d, "body")
+        next = with_steps(lines, d, ["- id: {outline}", "  sketch:", "    on: \"xy\"", "    shapes:"] + indented(body, 6) + ["- id: {name}", "  extrude: \{profile: \"{outline}\", height: {height_text(d.unit)}\}"])?
+        said = "a sketch and a body {height_text(d.unit)} high; Enter changes the height"
+    else:
+        changed = sketch
+        name = sketch
+        said = "the outline of {sketch}"
+        val first = find_step(d, sketch).unwrap().line - 1
+        val end = block_end(lines, first)
+        var at = -1
+        for i in first..end:
+            if lines[i].trim() == "shapes:": at = i
+        if at < 0: return Err("the shapes of {sketch} do not stand on lines of their own; change them in the text")
+        var stop = at + 1
+        # The entries may stand as deep as the word `shapes` itself.
+        while stop < end and (lines[stop].trim() == "" or indent_of(lines[stop]) > indent_of(lines[at]) or lines[stop].trim().starts_with("- ")): stop = stop + 1
+        while stop > at + 1 and lines[stop - 1].trim() == "": stop = stop - 1
+        next = lines.slice(0, at + 1) + indented(body, indent_of(lines[at]) + 2) + lines.slice(stop, lines.len())
+    val out = next.join("\n") + (if source.ends_with("\n") or source == "": "" else: "\n")
+    val after = read_design(out)
+    if after.is_err(): return Err("the shape would damage the file: {after.unwrap_err().message}")
+    val now = after.unwrap()
+    # Whatever was added stands at the end, and nothing else is different.
+    val kept = Design(format: now.format, kind: now.kind, name: now.name, material: now.material, unit: now.unit, steps: now.steps.slice(0, d.steps.len()), notes: [])
+    if now.notes.len() > d.notes.len() or without_step(kept, changed) != without_step(d, changed): return Err("the shape would change another step; add it in the text")
+    Ok(Inserted(source: out, name: name, told: said))

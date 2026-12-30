@@ -77,8 +77,13 @@ fn all_edges_face(plate: Plate) -> bool:
         val turn = length_mm(ExactLength(nm: b.x.nm - a.x.nm)) * length_mm(ExactLength(nm: c.y.nm - b.y.nm)) - length_mm(ExactLength(nm: b.y.nm - a.y.nm)) * length_mm(ExactLength(nm: c.x.nm - b.x.nm))
         if turn <= 0.0: return false
     val box = plate_box(plate)
-    val front = plate.outline.filter(\p: p.y.nm == box.low_y).map(\p: p.x.nm)
-    val right = plate.outline.filter(\p: p.x.nm == box.high_x).map(\p: p.y.nm)
+    # A loop: built with 1.0.0-rc.87 on Linux, `p.y` in a lambda over the
+    # outline of a plate is `p.x`. So no lambda in this program reads `y`.
+    var front: [i64] = []
+    var right: [i64] = []
+    for p in plate.outline:
+        if p.y.nm == box.low_y: front.push(p.x.nm)
+        if p.x.nm == box.high_x: right.push(p.y.nm)
     for p in plate.outline:
         if p.x.nm > box.low_x and p.x.nm < box.high_x and not front.contains(p.x.nm): return false
         if p.y.nm > box.low_y and p.y.nm < box.high_y and not right.contains(p.y.nm): return false
@@ -108,7 +113,14 @@ pub fn plate_views(plate: Plate, at: Point2, origin: text, text_height: ExactLen
     val d = b.high_y - b.low_y
     val t = plate.thickness.nm
     val step = text_height.nm * 3
-    val rows = distinct(plate.holes.map(\h: h.center.y.nm - b.low_y))
+    var hole_rows: [i64] = []
+    for h in plate.holes: hole_rows.push(h.center.y.nm - b.low_y)
+    val rows = distinct(hole_rows)
+    var seen_from_above: [Point2] = []
+    var depths: [i64] = []
+    for p in plate.outline:
+        seen_from_above.push(point_nm(at.x.nm + p.x.nm - b.low_x, at.y.nm + t + step * 3 + p.y.nm - b.low_y))
+        depths.push(p.y.nm - b.low_y)
     val columns = distinct(plate.holes.map(\h: h.center.x.nm - b.low_x))
     val gap = step * (rows.len() + 3)
     val fx = at.x.nm
@@ -118,11 +130,11 @@ pub fn plate_views(plate: Plate, at: Point2, origin: text, text_height: ExactLen
     val sheet = Sheet(shapes: [], origin: origin)
     sheet.add(VISIBLE, rectangle(fx, fy, w, t))
     if plain: sheet.add(VISIBLE, rectangle(fx, ty, w, d))
-    else: sheet.add(VISIBLE, Shape.Polyline(plate.outline.map(\p: point_nm(fx + p.x.nm - b.low_x, ty + p.y.nm - b.low_y)), true))
+    else: sheet.add(VISIBLE, Shape.Polyline(seen_from_above, true))
     sheet.add(VISIBLE, rectangle(rx, fy, d, t))
     # Upright edges between the ends, each measured from the left.
     val across = distinct(plate.outline.map(\p: p.x.nm - b.low_x)).filter(\x: x > 0 and x < w)
-    val deep = distinct(plate.outline.map(\p: p.y.nm - b.low_y)).filter(\y: y > 0 and y < d)
+    val deep = distinct(depths).filter(\y: y > 0 and y < d)
     for i in 0..across.len():
         sheet.line(VISIBLE, fx + across[i], fy, fx + across[i], fy + t)
         sheet.size(fx, fy, fx + across[i], fy, point_nm(fx, fy - step * (i + 2)), false)

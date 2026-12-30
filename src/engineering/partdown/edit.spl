@@ -30,7 +30,7 @@ fn replaced(lines: [text], r: Region, value: text) -> [text]:
 
 fn word_char(c: text) -> bool: is_name(c) or (c >= "0" and c <= "9")
 
-fn indent_of(line: text) -> i64: line.len() - line.trim_start().len()
+pub fn indent_of(line: text) -> i64: line.len() - line.trim_start().len()
 
 # The end of a value that starts at `from_index`: a comma or bracket outside
 # its own brackets and quotes, a comment, or the end of the line.
@@ -76,7 +76,7 @@ fn find_value(lines: [text], from_line: i64, to_line: i64, key: text) -> Region?
             return Some(Region(line: n, from_index: start, to_index: value_end(chars, start)))
     None
 
-fn block_end(lines: [text], from_line: i64) -> i64:
+pub fn block_end(lines: [text], from_line: i64) -> i64:
     val own = indent_of(lines[from_line])
     var n = from_line + 1
     while n < lines.len():
@@ -152,7 +152,7 @@ pub fn edited_value(source: text, target: text, value: text) -> Result<text, tex
     if without_step(design, s.id) != without_step(after.unwrap(), s.id): return Err("the edit would change another step")
     Ok(out)
 
-fn without_step(d: Design, id: text) -> text:
+pub fn without_step(d: Design, id: text) -> text:
     graph_text(Design(format: d.format, kind: d.kind, name: d.name, material: d.material, unit: d.unit, steps: d.steps.filter(\s: s.id != id), notes: []))
 
 # Partdown 2: `= value` of param and let, or `key: value` of a call.

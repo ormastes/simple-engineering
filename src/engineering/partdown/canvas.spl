@@ -143,7 +143,8 @@ pub fn draw_body(c: Canvas, a: Area, parts: [Part3], cam: Camera3, selected: tex
                 seen.push(vec3(dot3(v, side), dot3(v, above), dot3(v, ahead)))
             val color = shaded_color(own, p.corners[i], p.corners[i + 1], p.corners[i + 2], cam)
             # x and y on the picture; z is one over the distance.
-            val flat = in_front(seen).map(\v: vec3(middle_x + v.x * scale / v.z, middle_y - v.y * scale / v.z, 1.0 / v.z))
+            var flat: [Vec3] = []
+            for v in in_front(seen): flat.push(vec3(middle_x + v.x * scale / v.z, middle_y - v.y * scale / v.z, 1.0 / v.z))
             for k in 2..flat.len(): c.triangle(a, flat[0], flat[k - 1], flat[k], color)
             i = i + 3
 

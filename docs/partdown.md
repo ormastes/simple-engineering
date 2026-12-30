@@ -33,6 +33,7 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 | `let` | yes | observed |
 | planes `xy`, `xz`, `yz` with an offset | X-Y with normal +Z, X-Z with normal -Y, Y-Z with normal +X; the offset follows the normal | observed |
 | `rect`, full sides about `center`; `circle` with `d` or `r` | yes; the first two sides are positional, the centre defaults to the origin | observed |
+| `corner: {at: [x, y]}`, three or more in a sketch | one closed outline through the corners in their order, counterclockwise; it may go in and out but not cross itself | own to the SDN form: writing `.part` source is refused |
 | `extrude` along the normal | yes, one for each part, from a sketch with one shape | observed |
 | `hole` through the body | from `.end`, or `.top` on XY; `at` is in sketch axes | observed; the axes of a bottom face are only inferred, so holes from there are refused |
 | `place` (frame) with origin, z, x | yes; without x, global X is used, or global Y when z is within 0.9 of X | default inferred |
@@ -43,7 +44,7 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 | `material` | a label; no density or strength is looked up | - |
 | `color`, `made`, `mass`, `check`, `tolerance` and similar | a warning; the shape is not affected, and a conversion is refused | - |
 | `chamfer: {corners: "blank", size: 3}`, once for each part | 45 degrees on the four upright corners of a rectangular body; the sides keep their names, the new faces are `<step>.side0` to `side3` | own to the SDN form: no Partdown 2 spelling was seen, so writing `.part` source is refused |
-| every other feature: polygons, slots, fillets, other chamfers, booleans, blind holes, patterns, mirrors, sliding joints, nested assemblies | refused by name and line | - |
+| every other feature: arcs, slots, fillets, other chamfers, booleans, blind holes, patterns, mirrors, sliding joints, nested assemblies | refused by name and line | - |
 
 ## Exactness
 
@@ -69,6 +70,8 @@ The text is the only editable copy. `edit` replaces the characters of one value 
 | click a face, an edge, a hole, a line or a value | the face, the edge that makes it and the lines behind both are marked |
 | drag an edge or a circle | the one length parameter that moves it follows, in steps of 0.5 mm or 1/16 inch and inside its range; letting go is one change in the text |
 | Enter, a value, Enter | changes the selected parameter, the diameter of a hole, the height of the body, the size of a chamfer or the angle of a joint; `at=[pitch, 4]` names another value of the same step |
+| B, O or P, then clicks in the sketch | draws a rectangle, a circle or an outline through corners, on a grid of 0.5 mm or 1/16 inch. A circle on the body is a hole. Anything else replaces the outline of the sketch; a part without one gets a sketch and a body. Each shape is one change |
+| drag a corner | moves it, when its place is written as two numbers |
 | M on a selected face, then click others | the distance or angle to each, or the diameter of a round face; M on the same face ends it |
 | Ctrl+Z, Ctrl+Y, Ctrl+S (or Cmd) | undo, redo, save |
 | drag, wheel, 1-7, F, X Y Z, [ ], C, H, I, A, W on the part | turn, zoom, standard views, fit, section, move it, no section, hide, isolate, show all, wider selection |
@@ -82,15 +85,19 @@ simple compile src/window/main.spl --format=native -o build/partdown-window
 SIMPLE_SPL_WINIT_PATH=<libspl_winit of the SDK> build/partdown-window part.partdown.sdn
 ```
 
-`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload`, `measure` and the words of `simple model3d view`.
+`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload`, `measure`, `draw:box`, `draw:circle`, `draw:corners`, `finish` and the words of `simple model3d view`.
 
-Not there yet: drawing new shapes and adding constraints.
+`partdown new <file.partdown.sdn>` writes an empty part to draw in. Shapes are drawn only in the SDN form. The three-view drawing refuses outlines with hidden edges; sketch and section drawings take every outline.
+
+Not there yet: arcs and constraints.
 
 ## How it was checked
 
 CI builds the program natively on Linux and runs the specs in `test/01_unit/partdown` and `test/03_system/partdown_spec.spl`.
 
 By hand on macOS arm64, 2026-12-29, not part of CI: Open CASCADE 8.0.1 read the STEP files of four fixtures (a plate at width 72, an inch block on XZ, a disc on YZ, a two-part assembly) as valid solids in millimetres. Volumes agreed with the closed form to a millionth of a mm³, and boxes and placements were as expected. trimesh 5.2.6 found the STL, 3MF and GLB meshes watertight with outward normals. ezdxf 1.4.5 found no errors in the three drawings.
+
+On macOS arm64, 2026-12-30, Open CASCADE 8.0.2 read a drawn L-shaped part with a hole and the plate with cut corners as valid solids, with the same volumes and boxes.
 
 The window opened on the plate on macOS arm64, 2026-12-30, and followed a change that another program saved. Its clicks, drags and keys are tested without a window; nobody has used it by hand yet, and it was not opened on Linux.
 

@@ -72,10 +72,12 @@ fn larger_of(a: i64, b: i64) -> i64: if a > b: a else: b
 pub fn pick_sketch(m: PartModel, id: text) -> Result<SketchModel, text>:
     if m.sketches.len() == 0: return Err("there is no sketch to draw")
     val wanted = if id == "" and m.solids.len() > 0: m.solids[0].sketch else: id
-    for s in m.sketches:
-        if s.id == wanted: return Ok(s)
+    val all: [SketchModel] = m.sketches
+    for one in all:
+        if one.id == wanted: return Ok(one)
     if id != "": return Err("there is no sketch {id}")
-    Ok(m.sketches[m.sketches.len() - 1])
+    val last: SketchModel = all[all.len() - 1]
+    Ok(last)
 
 fn view_entities(m: PartModel, view: View, height: ExactLength) -> Result<[Entity], text>:
     match view:
@@ -140,7 +142,9 @@ fn svg_shape(s: Shape) -> text:
         case Shape.Line(a, b): "<line x1=\"{svg_mm(a.x.nm)}\" y1=\"{svg_mm(0 - a.y.nm)}\" x2=\"{svg_mm(b.x.nm)}\" y2=\"{svg_mm(0 - b.y.nm)}\"/>"
         case Shape.Circle(c, r): "<circle cx=\"{svg_mm(c.x.nm)}\" cy=\"{svg_mm(0 - c.y.nm)}\" r=\"{svg_mm(r.nm)}\"/>"
         case Shape.Polyline(points, closed):
-            val joined = points.map(\p: "{svg_mm(p.x.nm)},{svg_mm(0 - p.y.nm)}").join(" ")
+            var pairs: [text] = []
+            for p in points: pairs.push("{svg_mm(p.x.nm)},{svg_mm(0 - p.y.nm)}")
+            val joined = pairs.join(" ")
             val tag = if closed: "polygon" else: "polyline"
             "<{tag} points=\"{joined}\"/>"
         case Shape.Arc(c, r, start, end):

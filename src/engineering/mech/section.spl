@@ -105,7 +105,8 @@ pub fn plate_section(plate: Plate, name: text, plane: SectionPlane, at: Point2, 
     if pieces.len() == 0: return Err("part {plate.name}: the plane at {format_length(offset, unit)} does not cut it")
     var out: [Entity] = []
     for piece in pieces:
-        val placed = piece.map(\p: point_nm(at.x.nm + p.x.nm - left, at.y.nm + p.y.nm))
+        var placed: [Point2] = []
+        for p in piece: placed.push(point_nm(at.x.nm + p.x.nm - left, at.y.nm + p.y.nm))
         out.push(drawn(VISIBLE, origin, Shape.Polyline(placed, true)))
         # Pattern lines one text height apart, 2.5 mm on paper; the same
         # pattern runs through every piece of the part.
