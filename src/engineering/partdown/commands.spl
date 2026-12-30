@@ -18,6 +18,7 @@ use engineering.partdown.quantity.{quantity_text}
 use engineering.partdown.graph.{Design, Diagnostic, Step, Arg, is_error, has_errors, graph_digest, source_revision, arg_word, failure}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, finished_solid, solid_volume, solid_box, geometry_digest}
 use engineering.partdown.assembly.{AssemblyModel, bind_assembly, read_design, read_inside, exploded, folder_of, file_of}
+use engineering.partdown.geometry.{Finished, run_geometry}
 use engineering.partdown.mesh.{Mesh, solid_mesh, triangle_count}
 use engineering.partdown.export_mesh.{MeshSet, Placed3, single_mesh, write_stl, write_3mf, write_glb, write_scene}
 use engineering.partdown.step_file.{part_step, assembly_step}
@@ -34,6 +35,7 @@ struct Outcome:
 struct Options:
     words: [text]
     json: bool
+    geometry: bool
     replace: bool
     nearest: bool
     outs: [text]
@@ -57,7 +59,7 @@ val VALUE_FLAGS = ["--out", "--set", "--pose", "--view", "--at", "--tolerance", 
 val USAGE_LINES = [
     "usage: partdown <command> <file> [options]",
     "  new <file.partdown.sdn>  write an empty part to draw in",
-    "  check <file>            read, bind and check the design",
+    "  check <file> [--geometry]   read, bind and check the design; with --geometry also its body, in the geometry program",
     "  inspect <file>          list parameters, bodies, parts, joints and digests",
     "  preview <file> --out <file.svg|file.dxf> [--view sketch[:name]|views|section-x|section-y] [--at <mm>]",
     "  build <file> --out <file.step|file.stl|file.3mf|file.glb|file.scene.sdn> [--out ...] [--tolerance <mm>] [--explode <mm>]",
@@ -83,13 +85,16 @@ fn millimetres(raw: text, flag: text) -> Result<f64, text>:
         case Err(_): Err("{flag} needs a length in millimetres, got {raw}")
 
 fn read_options(args: [text]) -> Result<Options, text>:
-    var o = Options(words: [], json: false, replace: false, nearest: false, outs: [], sets: [], poses: [], view: "sketch", at: "0", tolerance: 0.05, explode: 0.0, expect_revision: "", steps: "", size: "1440x860")
+    var o = Options(words: [], json: false, geometry: false, replace: false, nearest: false, outs: [], sets: [], poses: [], view: "sketch", at: "0", tolerance: 0.05, explode: 0.0, expect_revision: "", steps: "", size: "1440x860")
     var i = 0
     while i < args.len():
         val a = args[i]
         i = i + 1
         if a == "--json":
             o.json = true
+            continue
+        if a == "--geometry":
+            o.geometry = true
             continue
         if a == "--replace":
             o.replace = true
@@ -135,6 +140,8 @@ struct Loaded:
     design: Design
     bound: Bound
     diagnostics: [Diagnostic]
+    # What the geometry program made of each body, once it was asked.
+    checked: [Finished]
 
 fn load(path: text, o: Options) -> Result<Loaded, Diagnostic>:
     val got = file_read_regular_no_follow_bounded(path, SOURCE_LIMIT)
@@ -145,9 +152,9 @@ fn load(path: text, o: Options) -> Result<Loaded, Diagnostic>:
         val m = bind_part(design, o.sets, o.nearest)
         var all = m.diagnostics
         if o.poses.len() > 0: all.push(failure("PD-OVERRIDE", "--pose needs an assembly", 0, 1, ""))
-        return Ok(Loaded(path: path, source: source, design: design, bound: Bound.OnePart(m), diagnostics: all))
+        return Ok(Loaded(path: path, source: source, design: design, bound: Bound.OnePart(m), diagnostics: all, checked: []))
     val m = bind_assembly(design, folder_of(path), file_of(path), o.sets, o.poses, o.nearest)
-    Ok(Loaded(path: path, source: source, design: design, bound: Bound.Parts(m), diagnostics: m.diagnostics))
+    Ok(Loaded(path: path, source: source, design: design, bound: Bound.Parts(m), diagnostics: m.diagnostics, checked: []))
 
 fn diagnostic_line(path: text, d: Diagnostic) -> text:
     val kind = if is_error(d): "error" else: "warning"
@@ -216,6 +223,8 @@ fn facts(l: Loaded, full: bool) -> [Fact]:
                 if s.freedom >= 0: out.push(Fact(key: "freedom {s.id}", value: "{s.freedom}", json: "{s.freedom}"))
             if val s = finished_solid(m).ok():
                 out = out + solid_facts("", s)
+            elif l.checked.len() > 0: out = out + finished_facts(l.checked[0])
+            elif m.finish.len() > 0 and not has_errors(l.diagnostics): out.push(word_fact("body", "not built: {m.finish[0].id} is for the geometry program; check --geometry runs it"))
         case Bound.Parts(m):
             if full:
                 out = out + param_facts(m.params, m.unit)
@@ -238,13 +247,44 @@ fn facts(l: Loaded, full: bool) -> [Fact]:
                         limit = " in {format_decimal(j.low.udeg, 1000000, 6)}..{format_decimal(j.high.udeg, 1000000, 6)}"
                     val turn = if j.kind == "revolute": " at {format_decimal(j.angle.udeg, 1000000, 6)}{limit} deg" else: ""
                     out.push(word_fact("joint {j.id}", "{j.kind} {j.parent} to {j.child}{turn}"))
+    if l.checked.len() > 0: out.push(word_fact("geometry_program", "{l.checked[0].by}: {l.checked.len()} valid"))
     out
+
+fn finished_facts(f: Finished) -> [Fact]:
+    val low = f.low.map(\n: (n as f64) / 1000000.0)
+    val high = f.high.map(\n: (n as f64) / 1000000.0)
+    [
+        Fact(key: "volume_mm3", value: mm3(f.volume), json: mm3(f.volume)),
+        Fact(key: "box_mm", value: "{triple(low)} to {triple(high)}", json: "[{triple(low)},{triple(high)}]"),
+        Fact(key: "faces", value: f.faces.join(" "), json: json_list(f.faces.map(\n: js(n))))
+    ]
+
+# The bodies of the design in the geometry program.
+fn with_geometry(l: Loaded) -> Loaded:
+    if has_errors(complete(l)): return l
+    val models = match l.bound:
+        case Bound.OnePart(m): [m]
+        case Bound.Parts(m): m.components.map(\c: c.model)
+    var checked: [Finished] = []
+    var all = l.diagnostics
+    for m in models:
+        match run_geometry(m, folder_of(l.path), 0.0):
+            case Ok(f): checked.push(f)
+            case Err(e): all.push(failure("PD-GEOMETRY", e.why, line_of_step(l.design, e.step), 1, e.step))
+    if has_errors(all):
+        checked = []
+    Loaded(path: l.path, source: l.source, design: l.design, bound: l.bound, diagnostics: all, checked: checked)
+
+fn line_of_step(d: Design, id: text) -> i64:
+    for s in d.steps:
+        if s.id == id: return s.line
+    0
 
 # A design without a body is readable but not complete.
 fn complete(l: Loaded) -> [Diagnostic]:
     if has_errors(l.diagnostics): return l.diagnostics
     match l.bound:
-        case Bound.OnePart(m): if m.solids.len() == 0: l.diagnostics + [failure("PD-GEOMETRY", "the part has no solid", 1, 1, "")] else: l.diagnostics
+        case Bound.OnePart(m): if m.solids.len() == 0 and m.finish.len() == 0: l.diagnostics + [failure("PD-GEOMETRY", "the part has no solid", 1, 1, "")] else: l.diagnostics
         case Bound.Parts(_): l.diagnostics
 
 fn report(l: Loaded, o: Options, full: bool) -> Outcome:
@@ -298,10 +338,11 @@ fn publish(list: [Artifact]) -> Result<Nil, text>:
 
 fn text_bytes(raw: text) -> [u8]: raw.bytes()
 
-fn mesh_set(l: Loaded, o: Options) -> Result<MeshSet, text>:
+fn mesh_set(l: Loaded, o: Options, made: Finished?) -> Result<MeshSet, text>:
     match l.bound:
         case Bound.OnePart(m):
             if o.explode > 0.0: return Err("--explode needs an assembly")
+            if val f = made: return Ok(single_mesh(m.name, f.mesh.unwrap()))
             Ok(single_mesh(m.name, solid_mesh(finished_solid(m)?, o.tolerance)?))
         case Bound.Parts(m):
             var meshes: [Mesh] = []
@@ -319,6 +360,15 @@ fn build_command(l: Loaded, o: Options) -> Outcome:
     if has_errors(all): return Outcome(code: 1, output: (lines + ["refused: nothing was written"]).join("\n"))
     var made: [Artifact] = []
     var set: MeshSet? = None
+    var finished: Finished? = None
+    match l.bound:
+        case Bound.OnePart(m):
+            if m.finish.len() > 0:
+                match run_geometry(m, folder_of(l.path), if needs_mesh(o.outs): o.tolerance else: 0.0):
+                    case Ok(f):
+                        finished = Some(f)
+                    case Err(e): return Outcome(code: 1, output: (lines + [diagnostic_line(l.path, failure("PD-GEOMETRY", e.why, line_of_step(l.design, e.step), 1, e.step)), "refused: nothing was written"]).join("\n"))
+        case Bound.Parts(_): pass_do_nothing
     for path in o.outs:
         val name = path.to_lower()
         if refuses_input(l, path): return refuse_outcome("{path} is an input of this design")
@@ -326,6 +376,10 @@ fn build_command(l: Loaded, o: Options) -> Outcome:
             if a.path == path: return refuse_outcome("{path} is named twice")
         if name.ends_with(".step") or name.ends_with(".stp"):
             if o.explode > 0.0: return refuse_outcome("--explode is for viewing; STEP holds the real positions")
+            if val f = finished:
+                made.push(Artifact(path: path, data: f.step))
+                lines.push("{path}: exact STEP AP242, mm, by {f.by}")
+                continue
             val body = match l.bound:
                 case Bound.OnePart(m): part_step(m.name, m.solids[0])
                 case Bound.Parts(m): assembly_step(m.name, m.components, m.occurrences)
@@ -334,7 +388,7 @@ fn build_command(l: Loaded, o: Options) -> Outcome:
             continue
         if not (name.ends_with(".stl") or name.ends_with(".3mf") or name.ends_with(".glb") or name.ends_with(".scene.sdn")): return refuse_outcome("no writer for {path}; use .step, .stl, .3mf, .glb or .scene.sdn")
         if set.is_none():
-            val got = mesh_set(l, o)
+            val got = mesh_set(l, o, finished)
             if got.is_err(): return refuse_outcome(got.unwrap_err())
             set = Some(got.unwrap())
         val s = set.unwrap()
@@ -354,10 +408,17 @@ fn build_command(l: Loaded, o: Options) -> Outcome:
         for m in s.meshes:
             if m.deviation > deviation:
                 deviation = m.deviation
-        lines.push("{path}: mesh, {triangles} triangles, at most {report_mm(deviation)} mm off the round faces")
+        if val f = finished: lines.push("{path}: mesh, {triangles} triangles, made to {report_mm(deviation)} mm by {f.by}")
+        else: lines.push("{path}: mesh, {triangles} triangles, at most {report_mm(deviation)} mm off the round faces")
     match publish(made):
         case Ok(_): Outcome(code: 0, output: lines.join("\n"))
         case Err(why): refuse_outcome(why)
+
+fn needs_mesh(outs: [text]) -> bool:
+    for path in outs:
+        val name = path.to_lower()
+        if not name.ends_with(".step") and not name.ends_with(".stp"): return true
+    false
 
 fn read_view(o: Options) -> Result<View, text>:
     if o.view == "sketch": return Ok(View.Sketch(""))
@@ -525,6 +586,7 @@ fn view_command(path: text, o: Options) -> Outcome:
             case Ok(done): said.push("{word}: {done}")
     said.push("revision: {v.picture.revision}")
     said.push("saved: {not v.unsaved()}")
+    if v.picture.note != "": said.push("note{v.picture.note.replace("; ", ": ")}")
     said.push("selected: {v.selected}")
     said.push("lines: {v.lines().map(\n: "{n}").join(",")}")
     if o.outs.len() == 1:
@@ -546,7 +608,8 @@ pub fn run_partdown(args: [text]) -> Outcome:
     if command == "convert": return convert_command(o.words[1], o)
     val got = load(o.words[1], o)
     if got.is_err(): return unread(o.words[1], got.unwrap_err(), o)
-    val l = got.unwrap()
+    if o.geometry and command != "check" and command != "inspect": return Outcome(code: 2, output: "--geometry belongs to check and inspect\n{usage()}")
+    val l = if o.geometry: with_geometry(got.unwrap()) else: got.unwrap()
     if command == "check": return report(l, o, false)
     if command == "inspect": return report(l, o, true)
     if command == "preview": preview_command(l, o) else: build_command(l, o)

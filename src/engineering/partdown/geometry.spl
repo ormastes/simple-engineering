@@ -1,0 +1,176 @@
+# The geometry program: an optional program of its own, built on Open CASCADE
+# from tools/partdown_geometry. It rounds and bevels edges and reads STEP
+# files. Everything else works without it, and nothing here starts it unless a
+# design needs it or `check --geometry` asks.
+#
+# One job is one process with a time limit: it reads a job file in a private
+# folder, writes its results there and ends. A crash or a hang is a refusal.
+
+use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_timeout}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, secure_temp_dir_raw, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.sffi.io.{dir_remove, file_write_bytes}
+use engineering.core.units.{format_decimal}
+use engineering.cam.program_read.{read_number}
+use engineering.partdown.model.{Finish, PartModel, Solid, solid_volume}
+use engineering.partdown.assembly.{bytes_inside}
+use engineering.partdown.step_file.{part_step}
+use engineering.partdown.mesh.{Mesh, MeshFace}
+
+# What the program made of a part; the box is in nanometres.
+struct Finished:
+    by: text
+    volume: f64
+    low: [i64]
+    high: [i64]
+    faces: [text]
+    step: [u8]
+    mesh: Mesh?
+
+# `step` is the step that could not be carried out, or "".
+struct Fault:
+    step: text
+    why: text
+
+val PROGRAM = "partdown-geometry"
+val TIME_LIMIT_MS = 120000
+val RESULT_LIMIT = 268435456
+val IMPORT_LIMIT = 67108864
+val NO_PROGRAM = "needs the geometry program, which is not installed; docs/partdown.md tells how to build it"
+
+fn fault(why: text) -> Fault: Fault(step: "", why: why)
+
+# PARTDOWN_GEOMETRY names the program; otherwise it is looked for on PATH.
+# A design file cannot choose it.
+pub fn geometry_program() -> text?:
+    val named = env_get_or("PARTDOWN_GEOMETRY", "")
+    if named != "": return if file_exists(named): Some(named) else: None
+    for folder in env_get_or("PATH", "").split(":"):
+        if folder.starts_with("/") and file_exists("{folder}/{PROGRAM}"): return Some("{folder}/{PROGRAM}")
+    None
+
+fn finish_line(f: Finish) -> text:
+    val size = format_decimal(f.size.nm, 1000000, 6)
+    if f.other == "": "{f.op}\t{f.id}\t{size}\taround\t{f.face}" else: "{f.op}\t{f.id}\t{size}\tbetween\t{f.face}\t{f.other}"
+
+# The steps for the program; the same text gives the same shape as long as the
+# body and the imported file are the same.
+pub fn finish_text(m: PartModel) -> text:
+    var out: [text] = []
+    for f in m.finish: out.push(if f.op == "import": "import\t{f.id}\t{f.file}" else: finish_line(f))
+    out.join("\n")
+
+# Runs the steps of `m` that are left. `root` is the folder of the design. A
+# mesh is made only for a tolerance above zero.
+pub fn run_geometry(m: PartModel, root: text, tolerance: f64) -> Result<Finished, Fault>:
+    val first = if m.finish.len() > 0: m.finish[0].id else: ""
+    val program = geometry_program()
+    if program.is_none(): return Err(Fault(step: first, why: if first == "": "this " + NO_PROGRAM else: "{first} " + NO_PROGRAM))
+    var body: [u8] = []
+    if m.finish.len() > 0 and m.finish[0].op == "import":
+        val got = bytes_inside(root, m.finish[0].file, IMPORT_LIMIT)
+        if got.is_err(): return Err(Fault(step: first, why: got.unwrap_err()))
+        body = got.unwrap()
+    else:
+        if m.solids.len() == 0: return Err(fault("the part has no solid"))
+        body = part_step(m.name, m.solids[0]).bytes()
+    val folder = secure_temp_dir_raw(env_get_or("TMPDIR", "/tmp"), "partdown-")
+    if folder.len() <= 0: return Err(fault("cannot make a private folder for the geometry program"))
+    val done = run_in(folder, program.unwrap(), m, body, tolerance)
+    for name in ["job", "body.step", "out.step", "out.mesh"]:
+        if file_exists("{folder}/{name}"): file_delete("{folder}/{name}")
+    dir_remove(folder, false)
+    done
+
+fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64) -> Result<Finished, Fault>:
+    val name = m.name.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    var job = ["job\t1", "name\t{name}"]
+    val imported = m.finish.len() > 0 and m.finish[0].op == "import"
+    job.push(if imported: "import\t{m.finish[0].id}\t{folder}/body.step" else: "body\t{folder}/body.step")
+    for f in m.finish:
+        if f.op != "import": job.push(finish_line(f))
+    job.push("step\t{folder}/out.step")
+    if tolerance > 0.0: job.push("mesh\t{folder}/out.mesh\t{tolerance}")
+    if not file_write_bytes("{folder}/body.step", body) or not file_write_bytes("{folder}/job", (job.join("\n") + "\n").bytes()): return Err(fault("cannot write the files for the geometry program"))
+    val ran = process_run_timeout(program, ["run", "{folder}/job"], TIME_LIMIT_MS)
+    val lines = ran.0.trim().split("\n")
+    if ran.2 == 1:
+        val said = ran.1.trim().split("\t")
+        if said.len() == 2: return Err(Fault(step: said[0], why: said[1]))
+    if ran.2 != 0 or lines[lines.len() - 1] != "done": return Err(fault("the geometry program stopped without an answer (exit code {ran.2}): {ran.1.trim()}"))
+    val step = file_read_regular_no_follow_bounded_bytes("{folder}/out.step", RESULT_LIMIT)
+    if step.is_err(): return Err(fault("the geometry program left no STEP file"))
+    var out = Finished(by: "", volume: 0.0, low: [], high: [], faces: [], step: step.unwrap(), mesh: None)
+    for line in lines:
+        val w = line.split("\t")
+        if w[0] == "by" and w.len() == 2:
+            out.by = w[1]
+        elif w[0] == "volume" and w.len() == 2:
+            out.volume = w[1].to_float()
+        elif w[0] == "box" and w.len() == 7:
+            if val v = all_nm(w, 1, 6):
+                out.low = v.slice(0, 3)
+                out.high = v.slice(3, 6)
+        elif w[0] == "face" and w.len() == 2: out.faces.push(w[1])
+    if out.by == "" or out.volume <= 0.0 or out.low.len() != 3 or out.faces.len() == 0: return Err(fault("the geometry program gave an answer that cannot be read"))
+    # The one body that both can measure must come out the same.
+    if m.finish.len() == 0:
+        val own = solid_volume(m.solids[0])
+        val off = out.volume - own
+        if off > own * 0.000000001 or off < 0.0 - own * 0.000000001: return Err(fault("the geometry program measures {out.volume} mm3 and this program {own} mm3"))
+    if tolerance > 0.0:
+        val read = file_read_regular_no_follow_bounded("{folder}/out.mesh", RESULT_LIMIT)
+        if read.is_err(): return Err(fault("the geometry program left no mesh"))
+        val mesh = mesh_of(read.unwrap(), tolerance)
+        if mesh.is_err(): return Err(fault(mesh.unwrap_err()))
+        out.mesh = Some(mesh.unwrap())
+    Ok(out)
+
+fn all_nm(words: [text], start: i64, count: i64) -> [i64]?:
+    if words.len() != start + count: return None
+    var out: [i64] = []
+    for i in start..words.len():
+        val n = read_number(words[i])
+        if n.is_none(): return None
+        out.push(n.unwrap())
+    Some(out)
+
+# Points have six decimals, so whole nanometres, and the same point of two faces is one. Each edge must then be used once in each
+# direction, or the mesh is refused.
+pub fn mesh_of(source: text, tolerance: f64) -> Result<Mesh, text>:
+    var points: [[f64]] = []
+    var faces: [MeshFace] = []
+    var known: Dict<text, i64> = {}
+    var open: Dict<text, i64> = {}
+    var corners: [i64] = []
+    var name = ""
+    for line in source.split("\n"):
+        if line == "": continue
+        val w = line.split("\t")
+        if w[0] == "face" and w.len() == 2:
+            if name != "": faces.push(MeshFace(name: name, corners: corners))
+            name = w[1]
+            corners = []
+            continue
+        val at = all_nm(w, 0, 9)
+        if at.is_none() or name == "": return Err("the mesh of the geometry program cannot be read")
+        var three: [i64] = []
+        for k in 0..3:
+            val x = at.unwrap()[k * 3]
+            val y = at.unwrap()[k * 3 + 1]
+            val z = at.unwrap()[k * 3 + 2]
+            val key = "{x},{y},{z}"
+            if not known.contains_key(key):
+                known[key] = points.len()
+                points.push([(x as f64) / 1000000.0, (y as f64) / 1000000.0, (z as f64) / 1000000.0])
+            three.push(known[key])
+        if three[0] == three[1] or three[1] == three[2] or three[2] == three[0]: continue
+        for c in three: corners.push(c)
+        for k in 0..3:
+            val there = "{three[k]}>{three[(k + 1) % 3]}"
+            val back = "{three[(k + 1) % 3]}>{three[k]}"
+            if open.contains_key(back): open.remove(back)
+            elif open.contains_key(there): return Err("the mesh of the geometry program uses an edge twice")
+            else: open[there] = 1
+    if name != "": faces.push(MeshFace(name: name, corners: corners))
+    if faces.len() == 0 or open.keys().len() > 0: return Err("the mesh of the geometry program is not closed")
+    Ok(Mesh(points: points, faces: faces, deviation: tolerance))

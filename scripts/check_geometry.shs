@@ -1,0 +1,109 @@
+#!/bin/sh
+# Tries the geometry program through the workbench, end to end.
+#
+# usage: sh scripts/check_geometry.shs <workbench> <geometry program>
+#
+# The expected volumes are closed forms: a plate 64 x 36 x 5 with a hole of 6
+# holds 11520 - 45 pi; a corner of radius r takes h r^2 (1 - pi/4); a bevel c
+# around a rectangle takes c^2/2 times its perimeter less 4 c^3 / 3.
+set -eu
+[ $# -eq 2 ] || { echo "usage: $0 <workbench> <geometry program>" >&2; exit 2; }
+bench=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+program=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT; mkdir "$dir/tmp"
+TMPDIR=$dir/tmp; export TMPDIR
+checked=0
+bad() { echo "FAIL - $1" >&2; exit 1; }
+part() { # part <file> <steps in SDN>: the plate with more steps
+  { cat <<'EOF'
+format: "partdown"
+version: 1
+units: {length: "mm", angle: "deg"}
+part:
+  name: "Plate é"
+  steps:
+    - id: size
+      param: {type: "length", value: 1, in: [0.1, 90]}
+    - id: outline
+      sketch:
+        on: "xy"
+        shapes:
+          - id: boundary
+            rect: {width: 64, height: 36, center: [0, 0]}
+    - id: blank
+      extrude: {profile: "outline", height: 5}
+    - id: bore
+      hole: {face: "blank.top", at: [16, -7], d: 6}
+EOF
+  printf '%b' "$2"; } > "$dir/$1.partdown.sdn"
+}
+volume() { # volume <file> <mm3> [options]: checked by the program, within 0.001
+  file=$1; want=$2; shift 2
+  PARTDOWN_GEOMETRY=$program "$bench" partdown check "$dir/$file.partdown.sdn" --geometry "$@" > "$dir/out" || { cat "$dir/out" >&2; bad "$file does not check"; }
+  got=$(sed -n 's/^volume_mm3: //p' "$dir/out")
+  awk -v g="$got" -v w="$want" 'BEGIN { d = g - w; exit !(g != "" && d < 0.001 && d > -0.001) }' || bad "$file holds $got mm3, not $want"
+  checked=$((checked + 1))
+}
+refused() { # refused <file> <reason> [options]
+  file=$1; why=$2; shift 2
+  if PARTDOWN_GEOMETRY=$program "$bench" partdown build "$dir/$file.partdown.sdn" --out "$dir/$file.step" "$@" > "$dir/out"; then bad "$file was built"; fi
+  grep -q "$why" "$dir/out" || { cat "$dir/out" >&2; bad "$file was not refused because: $why"; }
+  [ ! -e "$dir/$file.step" ] || bad "$file left a file"
+  checked=$((checked + 1))
+}
+
+part plain ''
+volume plain 11378.628
+part corner '    - id: soft\n      fillet: {face: "blank.side0", with: "blank.side1", size: 2}\n'
+volume corner 11374.336
+part rim '    - id: edge\n      bevel: {face: "blank.top", size: "size"}\n'
+volume rim 11279.962
+volume rim 11353.795 --set size=0.5
+part sink '    - id: sunk\n      bevel: {face: "blank.top", with: "bore.wall", size: 0.5}\n'
+volume sink 11376.141
+# Two steps: the corner is round when the rim is cut, so its bevel turns.
+part both '    - id: soft\n      fillet: {face: "blank.side0", with: "blank.side1", size: 2}\n    - id: edge\n      bevel: {face: "blank.top", size: 0.5}\n    - id: again\n      fillet: {face: "blank.bottom", with: "bore.wall", size: 0.3}\n'
+PARTDOWN_GEOMETRY=$program "$bench" partdown check "$dir/both.partdown.sdn" --geometry > "$dir/out" || { cat "$dir/out"; bad "both does not check"; }
+for face in soft.face1 edge.face5 again.face1 blank.side3 bore.wall; do grep -E "^faces:.* $face( |\$)" "$dir/out" > /dev/null || bad "the face $face is gone"; done
+checked=$((checked + 1))
+
+# What was exported and read again is the same solid, twice the same file.
+export PARTDOWN_GEOMETRY="$program"
+"$bench" partdown build "$dir/rim.partdown.sdn" --out "$dir/rim.step" --out "$dir/rim.stl" --out "$dir/rim.3mf" --out "$dir/rim.glb" > /dev/null
+"$bench" partdown build "$dir/rim.partdown.sdn" --out "$dir/rim2.step" > /dev/null
+cmp "$dir/rim.step" "$dir/rim2.step" || bad "the STEP file changes from run to run"
+awk '$1 == "vertex" { for (i = 2; i <= 4; i++) p[n++] = $i }
+  END { for (i = 0; i < n; i += 9) v += p[i]*(p[i+4]*p[i+8]-p[i+5]*p[i+7]) - p[i+1]*(p[i+3]*p[i+8]-p[i+5]*p[i+6]) + p[i+2]*(p[i+3]*p[i+7]-p[i+4]*p[i+6])
+        v /= 6; print "mesh volume", v; exit !(v > 11276 && v < 11284) }' "$dir/rim.stl" || bad "the mesh does not hold the part"
+checked=$((checked + 2))
+printf 'format: "partdown"\nversion: 1\nunits: {length: "mm", angle: "deg"}\npart:\n  name: "Taken over"\n  steps:\n    - id: base\n      import: {file: "rim.step"}\n' > "$dir/taken.partdown.sdn"
+volume taken 11279.962
+
+part big '    - id: soft\n      fillet: {face: "blank.top", size: 40}\n'
+refused big 'step soft'
+part meets '    - id: edge\n      bevel: {face: "blank.top", size: 4.9}\n    - id: more\n      fillet: {face: "blank.top", with: "bore.wall", size: 4}\n'
+refused meets 'it runs into edge'
+part apart '    - id: soft\n      fillet: {face: "blank.top", with: "blank.bottom", size: 1}\n'
+refused apart 'there is no such edge'
+part gone '    - id: soft\n      fillet: {face: "blank.top", size: 1}\n    - id: next\n      fillet: {face: "soft.face9", size: 0.1}\n'
+refused gone 'there is no face soft.face9'
+sed 's/rim.step/none.step/' "$dir/taken.partdown.sdn" > "$dir/absent.partdown.sdn"
+refused absent 'cannot read none.step'
+echo 'ISO-10303-21; not really' > "$dir/junk.step"
+sed 's/rim.step/junk.step/' "$dir/taken.partdown.sdn" > "$dir/junky.partdown.sdn"
+refused junky 'STEP file'
+
+# A program that dies or is not there is a refusal; plain parts never ask it.
+printf '#!/bin/sh\nkill -SEGV $$\n' > "$dir/dies"; chmod 755 "$dir/dies"
+cp "$dir/rim.partdown.sdn" "$dir/lone.partdown.sdn"
+good=$program; program=$dir/dies; refused lone 'stopped without an answer'
+program=$dir/not-there; refused lone 'is not installed'
+printf '#!/bin/sh\ntouch "%s/asked"\n' "$dir" > "$dir/spy"; chmod 755 "$dir/spy"
+PARTDOWN_GEOMETRY=$dir/spy "$bench" partdown check "$dir/rim.partdown.sdn" > /dev/null
+PARTDOWN_GEOMETRY=$dir/spy "$bench" partdown build "$dir/plain.partdown.sdn" --out "$dir/plain.step" > /dev/null
+[ ! -e "$dir/asked" ] || bad "the program was started without need"
+program=$good; checked=$((checked + 1))
+
+[ -z "$(ls "$dir/tmp")" ] || bad "files are left in the temporary folder"
+echo "PASS - $checked geometry checks"

@@ -1,0 +1,24 @@
+format: "partdown"
+version: 1
+units: {length: "mm", angle: "deg"}
+part:
+  name: "Gauge plate, rounded"
+  steps:
+    - id: width
+      param: {type: "length", value: 64, in: [50, 80]}
+    - id: outline
+      sketch:
+        on: "xy"
+        shapes:
+          - id: boundary
+            rect: {width: "width", height: 36, center: [0, 0]}
+    - id: blank
+      extrude: {profile: "outline", height: 5}
+    - id: bore
+      hole: {face: "blank.top", at: ["width / 4", -7], d: 6}
+    - id: post
+      fillet: {face: "blank.side0", with: "blank.side1", size: 2}
+    - id: rim
+      bevel: {face: "blank.top", size: 0.5}
+    - id: sink
+      bevel: {face: "blank.top", with: "bore.wall", size: 0.5}

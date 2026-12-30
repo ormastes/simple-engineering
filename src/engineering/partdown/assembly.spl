@@ -118,14 +118,17 @@ pub fn read_design(source: text) -> Result<Design, Diagnostic>:
 # A part file must stand inside the folder of the assembly. Links are refused
 # at every step of the path when the file is opened, not by looking first.
 pub fn read_inside(root: text, path: text) -> Result<text, text>:
+    Ok(bytes_to_text(bytes_inside(root, path, PART_BYTES_LIMIT)?))
+
+pub fn bytes_inside(root: text, path: text, limit: i64) -> Result<[u8], text>:
     if path == "" or path.starts_with("/") or path.contains("\\") or path.contains(":"): return Err("{path} is not a relative path with forward slashes")
     for piece in path.split("/"):
-        if piece == ".." or piece == "." or piece == "": return Err("{path} leaves the folder of the assembly")
-    match file_read_under_root_bytes(root, path, PART_BYTES_LIMIT):
+        if piece == ".." or piece == "." or piece == "": return Err("{path} leaves the folder of the design")
+    match file_read_under_root_bytes(root, path, limit):
         case Ok(bytes):
             if bytes.len() == 0: Err("{path} is missing or empty")
-            else: Ok(bytes_to_text(bytes))
-        case Err(why): if why == "under-root-link": Err("{path} goes through a link") else: Err("cannot read {path}, or it is larger than 1 MiB")
+            else: Ok(bytes)
+        case Err(why): if why == "under-root-link": Err("{path} goes through a link") else: Err("cannot read {path}, or it is larger than {limit / 1048576} MiB")
 
 fn find_component(list: [Component], key: text) -> i64:
     for i in 0..list.len():

@@ -36,8 +36,8 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 
 | Capability | Reason |
 |---|---|
-| General B-rep solids, booleans, fillets, chamfers | Needs a geometry provider; none is connected |
-| STEP import, and STEP export of plate parts and scripts | Needs a geometry provider. `partdown` writes STEP for its own prisms and cylinders only |
+| Booleans and general B-rep solids | Not built. Fillets and bevels on `partdown` parts need the optional [geometry program](docs/partdown.md#the-geometry-program) |
+| STEP import into scripts, and STEP export of plate parts and scripts | Not built. `partdown` writes STEP for its own parts and, with the geometry program, takes one solid from a STEP file |
 | DWG | Needs a licensed DWG library; use DXF |
 | Graphical editor for drawings, selection, grips | Not built; `snap` is a query only. Parts as text have the linked view |
 | Machine programs | Deliberately absent |

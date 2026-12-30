@@ -80,18 +80,25 @@ pub fn rules_for(op: text) -> [ArgRule]:
     if op == "extrude": return [need_arg("profile", "word"), need_arg("height", "expr")]
     if op == "hole": return [need_arg("face", "word"), need_arg("at", "pair"), need_arg("d", "expr")]
     if op == "chamfer": return [need_arg("corners", "word"), need_arg("size", "expr")]
+    # `face` alone is its outer rim; `with` picks the edges both faces share.
+    if is_finish(op): return [need_arg("face", "word"), may_arg("with", "word"), need_arg("size", "expr")]
+    if op == "import": return [need_arg("file", "text")]
     if op == "frame": return [need_arg("origin", "triple"), need_arg("z", "triple"), may_arg("x", "triple")]
     if op == "use": return [need_arg("part", "text")]
     if op == "fixed": return [need_arg("parent", "word"), need_arg("child", "word"), may_arg("same_way", "word")]
     if op == "revolute": return [need_arg("parent", "word"), need_arg("child", "word"), may_arg("same_way", "word"), may_arg("at", "expr"), may_arg("low", "expr"), may_arg("high", "expr")]
     []
 
+# These round or bevel edges of the body. They and `import` need the geometry
+# program.
+pub fn is_finish(op: text) -> bool: op == "fillet" or op == "bevel"
+
 # These stand under `constraints` of a sketch and hold its corners.
 pub fn is_constraint(op: text) -> bool: op == "horizontal" or op == "vertical" or op == "distance"
 
 pub fn step_allowed(kind: text, op: text) -> bool:
     if op == "param" or op == "let" or op == "frame": return true
-    if kind == "part": return op == "sketch" or op == "extrude" or op == "hole" or op == "chamfer"
+    if kind == "part": return op == "sketch" or op == "extrude" or op == "hole" or op == "chamfer" or op == "import" or is_finish(op)
     op == "use" or op == "fixed" or op == "revolute"
 
 pub fn arity(kind: text) -> i64:

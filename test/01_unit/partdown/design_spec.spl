@@ -137,7 +137,7 @@ describe "a design that cannot be built":
         expect(graph_digest(read_design(write_sdn(read_design(good).unwrap())).unwrap())).to_equal(graph_digest(read_design(good).unwrap()))
 
     it "refuses features it does not have":
-        expect(first_problem(file_read_text(NATIVE) + "    - id: soft\n      fillet: \{edges: \"blank\", r: 1\}\n")).to_start_with("PD-UNSUPPORTED@")
+        expect(first_problem(file_read_text(NATIVE) + "    - id: soft\n      shell: \{face: \"blank.top\", thickness: 1\}\n")).to_start_with("PD-UNSUPPORTED@")
         expect(first_problem(native_with("blank.top", "blank.bottom"))).to_start_with("PD-UNSUPPORTED@")
         expect(first_problem(native_with("d: 6\}", "d: 6, depth: 2\}"))).to_start_with("PD-")
         expect(first_problem(file_read_text(SOURCE).replace("  bore =", "  copies(bore, 3)\n  bore ="))).to_start_with("PD-")

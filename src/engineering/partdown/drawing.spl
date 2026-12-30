@@ -80,6 +80,10 @@ pub fn pick_sketch(m: PartModel, id: text) -> Result<SketchModel, text>:
     Ok(last)
 
 fn view_entities(m: PartModel, view: View, height: ExactLength) -> Result<[Entity], text>:
+    val sketch = match view:
+        case View.Sketch(_): true
+        case _: false
+    if not sketch and m.finish.len() > 0: return Err("this drawing cannot show {m.finish[0].id}; build the part and look at its STEP file")
     match view:
         case View.Sketch(id): Ok(sketch_entities(pick_sketch(m, id)?, m.solids, height.nm * 3))
         case View.ThreeViews:

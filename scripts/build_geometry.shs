@@ -1,0 +1,48 @@
+#!/bin/sh
+# Builds the optional geometry program and the parts of Open CASCADE it uses.
+#
+# usage: sh scripts/build_geometry.shs <work folder> <install folder>
+#
+# Needs git, cmake, clang and, on Linux, lld. Open CASCADE is fetched from its
+# own repository at a fixed commit. A finished Open CASCADE build in the work
+# folder is used again.
+set -eu
+[ $# -eq 2 ] || { echo "usage: $0 <work folder> <install folder>" >&2; exit 2; }
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+mkdir -p "$1" "$2"; work=$(cd "$1" && pwd -P); out=$(cd "$2" && pwd -P)
+tag=V8_0_2 commit=83f9abe9477af36e4ca218e1468068aed052779f
+link=; [ "$(uname -s)" = Darwin ] || link=-fuse-ld=lld
+set -- -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="${CC:-clang}" -DCMAKE_CXX_COMPILER="${CXX:-clang++}" -DCMAKE_EXE_LINKER_FLAGS="$link" -DCMAKE_SHARED_LINKER_FLAGS="$link"
+jobs=$(getconf _NPROCESSORS_ONLN)
+
+if [ ! -f "$work/occt/.finished-$commit" ]; then
+  [ -d "$work/source" ] || git clone --quiet --depth 1 --branch "$tag" https://github.com/Open-Cascade-SAS/OCCT.git "$work/source"
+  [ "$(git -C "$work/source" rev-parse HEAD)" = "$commit" ] || { echo "ERROR: $tag is not $commit" >&2; exit 1; }
+  off=; for m in ApplicationFramework DETools DataExchange Draw FoundationClasses ModelingAlgorithms ModelingData Visualization; do off="$off -DBUILD_MODULE_$m=OFF"; done
+  for u in FREEIMAGE FREETYPE OPENVR TBB TCL XLIB FFMPEG; do off="$off -DUSE_$u=OFF"; done
+  # shellcheck disable=SC2086
+  cmake -S "$work/source" -B "$work/build" "$@" $off -DBUILD_LIBRARY_TYPE=Shared -DBUILD_RELEASE_DISABLE_EXCEPTIONS=OFF \
+    -DBUILD_DOC_Overview=OFF -DBUILD_RESOURCES=OFF -DBUILD_GTEST=OFF -DINSTALL_DIR="$work/occt" -DCMAKE_INSTALL_PREFIX="$work/occt" \
+    "-DBUILD_ADDITIONAL_TOOLKITS=TKDESTEP;TKFillet;TKMesh;TKBO;TKPrim;TKShHealing" > "$work/configure.log"
+  cmake --build "$work/build" --parallel "$jobs" > "$work/build.log" 2>&1 || { tail -40 "$work/build.log" >&2; exit 1; }
+  cmake --install "$work/build" > "$work/install.log"
+  : > "$work/occt/.finished-$commit"
+fi
+
+config=$(find "$work/occt" -name OpenCASCADEConfig.cmake | head -n 1)
+cmake -S "$here/tools/partdown_geometry" -B "$work/program" "$@" -DCMAKE_INSTALL_PREFIX="$out" -DOpenCASCADE_DIR="${config%/*}" > "$work/program.log"
+cmake --build "$work/program" --parallel "$jobs"
+cmake --install "$work/program" > /dev/null
+mkdir -p "$out/lib" "$out/licenses"
+find "$work/occt/lib" -maxdepth 1 \( -name 'libTK*.so*' -o -name 'libTK*.dylib' \) -exec cp -P {} "$out/lib/" \;
+cp "$work/source/LICENSE_LGPL_21.txt" "$work/source/OCCT_LGPL_EXCEPTION.txt" "$out/licenses/"
+cat > "$out/licenses/README.txt" <<EOF
+partdown-geometry is part of simple-engineering (Apache-2.0).
+
+The libraries in lib/ are Open CASCADE Technology $tag, unchanged, under the
+LGPL 2.1 with the Open CASCADE exception; both texts are in this folder.
+Source: https://github.com/Open-Cascade-SAS/OCCT at $commit
+They are separate shared libraries, so you can replace them with your own
+build. scripts/build_geometry.shs of simple-engineering builds them.
+EOF
+"$out/bin/partdown-geometry" version
