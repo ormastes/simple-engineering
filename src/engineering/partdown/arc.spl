@@ -27,6 +27,7 @@ pub fn has_arcs(o: Outline) -> bool: o.through.len() > 0
 
 fn turned(from_angle: f64, to_angle: f64) -> f64:
     val d = to_angle - from_angle
+    if d >= 2.0 * PI: return d - 2.0 * PI
     if d < 0.0: d + 2.0 * PI else: d
 
 # None when the three points lie on one line.

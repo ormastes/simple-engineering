@@ -141,7 +141,9 @@ pub fn watched(program: text, words: [text], limit_ms: i64, patience_ms: i64, go
     val pid = process_spawn_piped_split_result(program, words)?
     val done = watch(pid, limit_ms, patience_ms, going)
     val closed = process_close_piped_result(pid)
-    if done.is_ok() and closed.is_err(): return Err("the geometry program cannot be ended")
+    if closed.is_err():
+        val why = if done.is_err(): " ({done.unwrap_err()})" else: ""
+        return Err("the geometry program cannot be ended" + why)
     done
 
 fn watch(pid: i64, limit_ms: i64, patience_ms: i64, going: fn() -> bool) -> Result<(text, text, i64), text>:

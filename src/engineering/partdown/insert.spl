@@ -216,10 +216,15 @@ pub fn bend_edge(source: text, d: Design, sketch: text, corner: text, past: Poin
             if not whole.contains("corner:"): continue
             if not whole.ends_with("\}"): break
             var head = part(whole, 0, whole.len() - 1)
-            val old = head.index_of(", through:") ?? -1
+            val old = head.index_of("through:") ?? -1
             if old >= 0:
+                # It may stand before or behind `at`, with any blanks.
                 val rest = part(head, old, head.len())
-                head = part(head, 0, old) + part(rest, (rest.index_of("]") ?? rest.len() - 1) + 1, rest.len())
+                val before = part(head, 0, old).trim_end()
+                val behind = part(rest, (rest.index_of("]") ?? rest.len() - 1) + 1, rest.len()).trim()
+                if before.ends_with(","): head = part(before, 0, before.len() - 1) + behind
+                elif behind.starts_with(","): head = before + part(behind, 1, behind.len()).trim()
+                else: head = before + behind
             if val p = past: head = head + ", through: [{shown(p.x.nm, unit)}, {shown(p.y.nm, unit)}]"
             return kept_rest((lines.slice(0, i) + [head + "\}"] + lines.slice(i + 1, lines.len())).join("\n"), d, sketch)
     Err("{corner} is not written on one line; make the arc in the text")

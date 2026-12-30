@@ -13,9 +13,14 @@ use engineering.partdown.linked.{LinkedView}
 val WIDE = 1440
 val TALL = 860
 
+# The window was closed while the geometry program worked.
+class Closing:
+    asked: bool
+
 # Asked while the geometry program works, after half a second: says so in the
-# window, and stops at Esc or when the window is closed.
-fn still_wanted(gui: GuiRenderer, v: LinkedView) -> bool:
+# window, and stops at Esc or when the window is closed. Other keys and clicks
+# made while it works are dropped: they were meant for the picture before it.
+fn still_wanted(gui: GuiRenderer, v: LinkedView, closing: Closing) -> bool:
     val working = "the geometry program works; Esc stops it"
     if v.status != working:
         v.status = working
@@ -23,7 +28,10 @@ fn still_wanted(gui: GuiRenderer, v: LinkedView) -> bool:
     while true:
         val e = gui.poll_event()
         if e.kind == GUI_EVT_NONE: return true
-        if e.kind == GUI_EVT_CLOSE or (e.kind == GUI_EVT_KEYBOARD and e.pressed and e.keycode == 27): return false
+        if e.kind == GUI_EVT_CLOSE:
+            closing.asked = true
+            return false
+        if e.kind == GUI_EVT_KEYBOARD and e.pressed and e.keycode == 27: return false
     true
 
 fn main() -> i64:
@@ -41,7 +49,8 @@ fn main() -> i64:
         print "error: no window could be opened; partdown view <file> --out <file.ppm> draws into a file"
         return 1
     val gui = made.unwrap()
-    v.watch_with(\: still_wanted(gui, v))
+    val closing = Closing(asked: false)
+    v.watch_with(\: still_wanted(gui, v, closing))
     print "drag an edge: change its value; click: select; Enter: type a value; Ctrl+Z, Ctrl+Y, Ctrl+S: undo, redo, save"
     print "draw: B rectangle, O circle or hole, P outline through corners; drag a corner to move it"
     print "constrain an edge or two corners: L level, U upright, N on the origin, D distance; again takes it away; E bends an edge"
@@ -56,7 +65,7 @@ fn main() -> i64:
         while open and polled < 256:
             val e = gui.poll_event()
             polled = polled + 1
-            if e.kind == GUI_EVT_NONE: break
+            if e.kind == GUI_EVT_NONE and not closing.asked: break
             idle = 0
             val at = gui.scale_pointer_to_surface(e.x, e.y, WIDE, TALL)
             var close = false
@@ -80,6 +89,9 @@ fn main() -> i64:
             elif e.kind == GUI_EVT_KEYBOARD and e.pressed:
                 close = not v.key(e.keycode, (e.mods & 10) != 0, (e.mods & 1) != 0)
                 dirty = true
+            if closing.asked:
+                closing.asked = false
+                close = true
             if close:
                 # The first time only a warning, when there is something to lose.
                 if v.unsaved() and not leaving:
