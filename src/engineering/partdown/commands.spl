@@ -9,6 +9,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded, file_rename, file_delete}
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
 use std.nogc_sync_mut.rt_path_prims.{file_read_bytes}
+use std.common.text_bytes.{bytes_to_text}
 use engineering.core.slices.{part}
 use engineering.core.storage.{replace_unchanged}
 use engineering.core.units.{ExactLength, unit_name, length_mm, format_decimal, parse_length, LengthUnit}
@@ -18,7 +19,7 @@ use engineering.partdown.quantity.{quantity_text}
 use engineering.partdown.graph.{Design, Diagnostic, Step, Arg, is_error, has_errors, graph_digest, source_revision, arg_word, failure}
 use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, bind_part, finished_solid, solid_volume, solid_box, geometry_digest}
 use engineering.partdown.assembly.{AssemblyModel, bind_assembly, read_design, read_inside, exploded, folder_of, file_of}
-use engineering.partdown.geometry.{Finished, run_geometry}
+use engineering.partdown.geometry.{Fault, Finished, own_body, run_geometry, run_parts}
 use engineering.partdown.mesh.{Mesh, solid_mesh, triangle_count}
 use engineering.partdown.export_mesh.{MeshSet, Placed3, single_mesh, write_stl, write_3mf, write_glb, write_scene}
 use engineering.partdown.step_file.{part_step, assembly_step}
@@ -231,14 +232,22 @@ fn facts(l: Loaded, full: bool) -> [Fact]:
             out.push(Fact(key: "parts", value: "{m.occurrences.len()}", json: "{m.occurrences.len()}"))
             if has_errors(l.diagnostics): return out
             var total = 0.0
+            var missing = ""
             for i in 0..m.components.len():
                 var count = 0
                 for item in m.occurrences:
                     if item.component == i:
                         count = count + 1
-                total = total + solid_volume(m.components[i].solid) * (count as f64)
+                val c = m.components[i].model
+                if l.checked.len() > 0:
+                    total = total + l.checked[i].volume * (count as f64)
+                elif c.finish.len() == 0:
+                    total = total + solid_volume(c.solids[0]) * (count as f64)
+                elif missing == "":
+                    missing = "{m.components[i].file}: {c.finish[0].id}"
                 out.push(word_fact("bom {i + 1}", "{count} x {m.components[i].model.name} ({m.components[i].file}, revision {m.components[i].revision})"))
-            out.push(Fact(key: "volume_mm3", value: mm3(total), json: mm3(total)))
+            if missing == "": out.push(Fact(key: "volume_mm3", value: mm3(total), json: mm3(total)))
+            else: out.push(word_fact("body", "not built: {missing} is for the geometry program; check --geometry runs it"))
             if full:
                 for item in m.occurrences: out.push(word_fact("place {item.id}", "at {triple(item.pose.at)} x {triple(item.pose.x)} z {triple(item.pose.z)}"))
                 for j in m.joints:
@@ -262,21 +271,17 @@ fn finished_facts(f: Finished) -> [Fact]:
 # The bodies of the design in the geometry program.
 fn with_geometry(l: Loaded) -> Loaded:
     if has_errors(complete(l)): return l
-    # A loop: on Linux, rc.87 reads the first field of `c` in a lambda here (ormastes/simple#22423).
-    var models: [PartModel] = []
+    match run_bodies(l, 0.0, true):
+        case Ok(made): Loaded(path: l.path, source: l.source, design: l.design, bound: l.bound, diagnostics: l.diagnostics, checked: made)
+        case Err(e): Loaded(path: l.path, source: l.source, design: l.design, bound: l.bound, diagnostics: l.diagnostics + [geometry_failure(l, e)], checked: [])
+
+# One result for each distinct part; `by` is "" where nothing was run.
+fn run_bodies(l: Loaded, tolerance: f64, every: bool) -> Result<[Finished], Fault>:
     match l.bound:
-        case Bound.OnePart(m): models.push(m)
-        case Bound.Parts(m):
-            for c in m.components: models.push(c.model)
-    var checked: [Finished] = []
-    var all = l.diagnostics
-    for m in models:
-        match run_geometry(m, folder_of(l.path), 0.0):
-            case Ok(f): checked.push(f)
-            case Err(e): all.push(failure("PD-GEOMETRY", e.why, line_of_step(l.design, e.step), 1, e.step))
-    if has_errors(all):
-        checked = []
-    Loaded(path: l.path, source: l.source, design: l.design, bound: l.bound, diagnostics: all, checked: checked)
+        case Bound.OnePart(m): if every or m.finish.len() > 0: Ok([run_geometry(m, folder_of(l.path), tolerance)?]) else: Ok([own_body()])
+        case Bound.Parts(m): run_parts(m, folder_of(l.path), tolerance, every)
+
+fn geometry_failure(l: Loaded, e: Fault) -> Diagnostic: failure("PD-GEOMETRY", e.why, line_of_step(l.design, e.step), 1, e.step)
 
 fn line_of_step(d: Design, id: text) -> i64:
     for s in d.steps:
@@ -341,22 +346,24 @@ fn publish(list: [Artifact]) -> Result<Nil, text>:
 
 fn text_bytes(raw: text) -> [u8]: raw.bytes()
 
-fn mesh_set(l: Loaded, o: Options, made: Finished?) -> Result<MeshSet, text>:
+fn mesh_set(l: Loaded, o: Options, made: [Finished]) -> Result<MeshSet, text>:
     match l.bound:
         case Bound.OnePart(m):
             if o.explode > 0.0: return Err("--explode needs an assembly")
-            if val f = made: return Ok(single_mesh(m.name, f.mesh.unwrap()))
-            Ok(single_mesh(m.name, solid_mesh(finished_solid(m)?, o.tolerance)?))
+            Ok(single_mesh(m.name, body_mesh(m, made[0], o.tolerance)?))
         case Bound.Parts(m):
             var meshes: [Mesh] = []
             var names: [text] = []
-            for c in m.components:
-                meshes.push(solid_mesh(c.solid, o.tolerance)?)
-                names.push(c.model.name)
+            for i in 0..m.components.len():
+                meshes.push(body_mesh(m.components[i].model, made[i], o.tolerance)?)
+                names.push(m.components[i].model.name)
             val list = if o.explode > 0.0: exploded(m.occurrences, o.explode) else: m.occurrences
             var placed: [Placed3] = []
             for p in list: placed.push(Placed3(id: p.id, mesh: p.component, pose: p.pose))
             Ok(MeshSet(name: m.name, names: names, meshes: meshes, placed: placed))
+
+fn body_mesh(m: PartModel, made: Finished, tolerance: f64) -> Result<Mesh, text>:
+    if made.by == "": solid_mesh(finished_solid(m)?, tolerance) else: Ok(made.mesh.unwrap())
 
 fn build_command(l: Loaded, o: Options) -> Outcome:
     if o.outs.len() == 0: return Outcome(code: 2, output: "build needs --out <file>\n{usage()}")
@@ -365,15 +372,13 @@ fn build_command(l: Loaded, o: Options) -> Outcome:
     if has_errors(all): return Outcome(code: 1, output: (lines + ["refused: nothing was written"]).join("\n"))
     var made: [Artifact] = []
     var set: MeshSet? = None
-    var finished: Finished? = None
-    match l.bound:
-        case Bound.OnePart(m):
-            if m.finish.len() > 0:
-                match run_geometry(m, folder_of(l.path), if needs_mesh(o.outs): o.tolerance else: 0.0):
-                    case Ok(f):
-                        finished = Some(f)
-                    case Err(e): return Outcome(code: 1, output: (lines + [diagnostic_line(l.path, failure("PD-GEOMETRY", e.why, line_of_step(l.design, e.step), 1, e.step)), "refused: nothing was written"]).join("\n"))
-        case Bound.Parts(_): pass_do_nothing
+    val ran = run_bodies(l, if needs_mesh(o.outs): o.tolerance else: 0.0, false)
+    if ran.is_err(): return Outcome(code: 1, output: (lines + [diagnostic_line(l.path, geometry_failure(l, ran.unwrap_err())), "refused: nothing was written"]).join("\n"))
+    val finished = ran.unwrap()
+    var by = ""
+    for f in finished:
+        if f.by != "":
+            by = f.by
     for path in o.outs:
         val name = path.to_lower()
         if refuses_input(l, path): return refuse_outcome("{path} is an input of this design")
@@ -381,15 +386,10 @@ fn build_command(l: Loaded, o: Options) -> Outcome:
             if a.path == path: return refuse_outcome("{path} is named twice")
         if name.ends_with(".step") or name.ends_with(".stp"):
             if o.explode > 0.0: return refuse_outcome("--explode is for viewing; STEP holds the real positions")
-            if val f = finished:
-                made.push(Artifact(path: path, data: f.step))
-                lines.push("{path}: exact STEP AP242, mm, by {f.by}")
-                continue
-            val body = match l.bound:
-                case Bound.OnePart(m): part_step(m.name, m.solids[0])
-                case Bound.Parts(m): assembly_step(m.name, m.components, m.occurrences)
-            made.push(Artifact(path: path, data: text_bytes(body)))
-            lines.push("{path}: exact STEP AP242, mm")
+            val body = step_body(l, finished)
+            if body.is_err(): return refuse_outcome(body.unwrap_err())
+            made.push(Artifact(path: path, data: body.unwrap()))
+            lines.push(if by == "": "{path}: exact STEP AP242, mm" else: "{path}: exact STEP AP242, mm, by {by}")
             continue
         if not (name.ends_with(".stl") or name.ends_with(".3mf") or name.ends_with(".glb") or name.ends_with(".scene.sdn")): return refuse_outcome("no writer for {path}; use .step, .stl, .3mf, .glb or .scene.sdn")
         if set.is_none():
@@ -413,11 +413,19 @@ fn build_command(l: Loaded, o: Options) -> Outcome:
         for m in s.meshes:
             if m.deviation > deviation:
                 deviation = m.deviation
-        if val f = finished: lines.push("{path}: mesh, {triangles} triangles, made to {report_mm(deviation)} mm by {f.by}")
+        if by != "": lines.push("{path}: mesh, {triangles} triangles, made to {report_mm(deviation)} mm by {by}")
         else: lines.push("{path}: mesh, {triangles} triangles, at most {report_mm(deviation)} mm off the round faces")
     match publish(made):
         case Ok(_): Outcome(code: 0, output: lines.join("\n"))
         case Err(why): refuse_outcome(why)
+
+fn step_body(l: Loaded, made: [Finished]) -> Result<[u8], text>:
+    match l.bound:
+        case Bound.OnePart(m): Ok(if made[0].by == "": text_bytes(part_step(m.name, m.solids[0])) else: made[0].step)
+        case Bound.Parts(m):
+            var files: [text] = []
+            for f in made: files.push(bytes_to_text(f.step))
+            Ok(text_bytes(assembly_step(m.name, m.components, m.occurrences, files)?))
 
 fn needs_mesh(outs: [text]) -> bool:
     for path in outs:

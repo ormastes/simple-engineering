@@ -600,7 +600,7 @@ pub fn bind_part(design: Design, overrides: [Override], nearest: bool) -> PartMo
 # one, even when an earlier step produced a shape.
 pub fn finished_solid(m: PartModel) -> Result<Solid, text>:
     if has_errors(m.diagnostics): return Err("the part is incomplete")
-    if m.finish.len() > 0: return Err("{m.finish[0].id} needs the geometry program, which works on single parts so far")
+    if m.finish.len() > 0: return Err("{m.finish[0].id} needs the geometry program")
     if m.solids.len() == 0: return Err("the part has no solid")
     Ok(m.solids[0])
 

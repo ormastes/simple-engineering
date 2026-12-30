@@ -92,6 +92,28 @@ grep -q "^geometry_program: .*: 2 valid\$" "$dir/out" || { cat "$dir/out" >&2; b
 holds "$dir/links.stl" 13711.266 8
 checked=$((checked + 2))
 
+# Finished parts in an assembly: a rounded lever used twice, and an imported
+# plate from a folder of its own that finds its file there.
+mkdir "$dir/set" "$dir/set/sub"; cp "$dir/rim.step" "$dir/set/sub/"
+cp "$links/base.partdown.sdn" "$dir/set/"
+{ cat "$links/lever.partdown.sdn"; printf '    - id: soft\n      fillet: {face: "arm.side0", with: "arm.side1", size: 2}\n'; } > "$dir/set/lever.partdown.sdn"
+{ cat "$dir/taken.partdown.sdn"; printf '    - id: foot\n      frame: {origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0]}\n'; } > "$dir/set/sub/cover.partdown.sdn"
+{ cat "$links/plate_and_lever.partdown.sdn"
+  printf '    - id: spare\n      use: {part: "lever.partdown.sdn"}\n    - id: cover\n      use: {part: "sub/cover.partdown.sdn"}\n'
+  printf '    - id: hold\n      joint:\n        fixed: {parent: "lever.pivot", child: "spare.pivot"}\n    - id: lid\n      joint:\n        fixed: {parent: "world", child: "cover.foot", same_way: true}\n'; } > "$dir/set/all.partdown.sdn"
+"$bench" partdown check "$dir/set/all.partdown.sdn" > "$dir/out" || { cat "$dir/out" >&2; bad "an assembly of finished parts does not check"; }
+grep -q "^body: not built: lever.partdown.sdn: soft" "$dir/out" || { cat "$dir/out" >&2; bad "a volume is given without the finished parts"; }
+volume set/all 27316.997
+"$bench" partdown build "$dir/set/all.partdown.sdn" --out "$dir/all.step" --out "$dir/all.stl" --out "$dir/all.3mf" --out "$dir/all.glb" > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly was not built"; }
+holds "$dir/all.stl" 27316.997 12
+"$program" measure "$dir/all.step" > "$dir/out" || bad "the STEP file of the assembly cannot be read"
+grep -q "^solids	4\$" "$dir/out" || { cat "$dir/out" >&2; bad "the STEP file of the assembly does not hold four bodies"; }
+awk -F'\t' '$1 == "volume" { d = $2 - 27316.997; ok = d < 0.001 && d > -0.001 } END { exit !ok }' "$dir/out" || { cat "$dir/out" >&2; bad "the STEP file of the assembly holds another volume"; }
+"$bench" partdown view "$dir/set/all.partdown.sdn" --out "$dir/all.ppm" > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly is not shown"; }
+sed -i.bak 's/size: 2}/size: 50}/' "$dir/set/lever.partdown.sdn"
+refused set/all 'lever.partdown.sdn: soft'
+checked=$((checked + 4))
+
 part big '    - id: soft\n      fillet: {face: "blank.top", size: 40}\n'
 refused big 'step soft'
 part meets '    - id: edge\n      bevel: {face: "blank.top", size: 4.9}\n    - id: more\n      fillet: {face: "blank.top", with: "bore.wall", size: 4}\n'

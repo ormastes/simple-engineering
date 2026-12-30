@@ -72,7 +72,7 @@ export PARTDOWN_GEOMETRY=~/.local/partdown-geometry/bin/partdown-geometry   # or
 - Every step must give one valid solid. An edge that runs into another feature is refused: Open CASCADE can return a solid there that is valid and still wrong. In one such case it was 0.9 mm³ too large.
 - `check --geometry` also measures bodies that need no such step and refuses if the two programs disagree by more than one part in 10⁹.
 - The STEP file is read back and compared before it is taken. The same part gives the same file.
-- A part with these steps stands alone so far: it cannot be used in an assembly, and there is no three-view or section drawing of it.
+- Parts with these steps can be used in assemblies: their STEP files are taken over whole into the file of the assembly, and equal parts are made once. There is no three-view or section drawing of them.
 
 The libraries are unchanged Open CASCADE Technology 8.0.2 under the LGPL 2.1 with its exception, as separate shared libraries that you can replace. Their licence texts are installed beside the program. The published package does not contain them.
 

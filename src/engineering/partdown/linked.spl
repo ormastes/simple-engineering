@@ -58,8 +58,16 @@ struct Edge:
 # One body where it stands. `id` is "" for the body of a part file.
 struct Stand:
     id: text
-    solid: Solid
+    model: PartModel
+    # Where the files that the part imports lie.
+    folder: text
     pose: Pose
+
+# The mesh of one shape; `finished` tells that the geometry program made it.
+struct Shaped:
+    key: text
+    finished: bool
+    mesh: Mesh
 
 # All that is computed from one text. For an assembly `model` holds only the
 # name, the unit and the parameters.
@@ -73,6 +81,7 @@ struct Picture:
     stands: [Stand]
     joints: [JointState]
     parts: [Part3]
+    shaped: [Shaped]
     # What of the design the picture does not show, or "".
     note: text
 
@@ -172,31 +181,40 @@ fn make_picture(path: text, source: text, revision: text, sets: [Override], befo
     var model = PartModel(name: design.name, material: "", unit: design.unit, params: [], sketches: [], solids: [], finish: [], frames: [], diagnostics: [])
     if design.kind == "part":
         model = bind_part(design, sets, false)
-        if model.solids.len() > 0: stands.push(Stand(id: "", solid: model.solids[0], pose: identity_pose()))
+        if model.solids.len() + model.finish.len() > 0: stands.push(Stand(id: "", model: model, folder: folder_of(path), pose: identity_pose()))
     else:
         val m = bind_assembly(design, folder_of(path), file_of(path), sets, [], false)
         model = PartModel(name: m.name, material: "", unit: m.unit, params: m.params, sketches: [], solids: [], finish: [], frames: [], diagnostics: m.diagnostics)
         joints = m.joints
-        for o in m.occurrences: stands.push(Stand(id: o.id, solid: m.components[o.component].solid, pose: o.pose))
+        for o in m.occurrences:
+            val c = m.components[o.component]
+            stands.push(Stand(id: o.id, model: c.model, folder: folder_of("{folder_of(path)}/{c.file}"), pose: o.pose))
     val wrong = first_error(model.diagnostics)
     if wrong != "": return Err(wrong)
-    val shapes = stands.map(\s: shape_key(s.solid))
-    var digest = finish_text(model)
+    var shapes: [text] = []
+    for s in stands: shapes.push(body_key(s))
+    var digest = ""
     for i in 0..stands.len(): digest = digest + "{stands[i].id}:{shapes[i]}:{pose_key(stands[i].pose)};"
     var parts: [Part3] = []
     if val old = before:
         # An imported file may have changed.
-        if old.digest == digest and not digest.starts_with("import"):
+        if old.digest == digest and not digest.contains("import\t"):
             parts = old.parts
+    val able = geometry_program().is_some()
     var note = ""
-    if model.finish.len() > 0 and geometry_program().is_none():
-        note = "; {model.finish[0].id} is not shown: the geometry program is not installed"
-    elif model.finish.len() > 0 and parts.len() == 0:
-        match run_geometry(model, folder_of(path), 0.05):
-            case Err(e): return Err("line {line_of(design, e.step)}: {e.why}")
-            case Ok(f): parts = placed_mesh(f.mesh.unwrap(), "", identity_pose(), 0)
-    if parts.len() == 0: parts = placed_faces(stands, shapes)?
-    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, note: note))
+    for s in stands:
+        if s.model.finish.len() > 0 and not able and note == "":
+            note = "; {if s.id == "": "" else: "{s.id}/"}{s.model.finish[0].id} is not shown: the geometry program is not installed"
+    var known: [Shaped] = []
+    if val old = before:
+        known = old.shaped
+    if parts.len() == 0:
+        val made = shaped_bodies(design, stands, shapes, known, able)?
+        known = made
+        for i in 0..stands.len():
+            for k in made:
+                if k.key == shapes[i]: parts = parts + placed_mesh(k.mesh, stands[i].id, stands[i].pose, i)
+    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, shaped: known, note: note))
 
 fn shape_key(s: Solid) -> text:
     val holes = s.holes.map(\h: h.name).join(",")
@@ -204,18 +222,33 @@ fn shape_key(s: Solid) -> text:
 
 fn pose_key(p: Pose) -> text: (p.x + p.y + p.z + p.at).map(\v: "{v}").join(",")
 
-# Parts of the same shape share one mesh.
-fn placed_faces(stands: [Stand], shapes: [text]) -> Result<[Part3], text>:
-    var out: [Part3] = []
-    var keys: [text] = []
-    var meshes: [Mesh] = []
+# What the mesh of a body depends on, where it stands left out.
+fn body_key(s: Stand) -> text:
+    val body = if s.model.solids.len() > 0: shape_key(s.model.solids[0]) else: ""
+    if s.model.finish.len() == 0: body else: "{body}|{s.folder}|{finish_text(s.model)}"
+
+# One mesh for each distinct shape. A shape that `known` has is not made
+# again, unless it comes from an imported file, which may have changed.
+fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped], able: bool) -> Result<[Shaped], text>:
+    var out: [Shaped] = []
     for i in 0..stands.len():
-        var at = keys.index_of(shapes[i]) ?? -1
-        if at < 0:
-            at = keys.len()
-            keys.push(shapes[i])
-            meshes.push(solid_mesh(stands[i].solid, 0.05)?)
-        out = out + placed_mesh(meshes[at], stands[i].id, stands[i].pose, i)
+        var have = false
+        for k in out:
+            if k.key == shapes[i]:
+                have = true
+        if have: continue
+        val m = stands[i].model
+        val finishes = able and m.finish.len() > 0
+        for k in known:
+            if k.key == shapes[i] and k.finished == finishes and not shapes[i].contains("import\t") and not have:
+                out.push(k)
+                have = true
+        if have: continue
+        if finishes:
+            match run_geometry(m, stands[i].folder, 0.05):
+                case Err(e): return Err(if stands[i].id == "": "line {line_of(design, e.step)}: {e.why}" else: "line {line_of(design, stands[i].id)}: {e.step}: {e.why}")
+                case Ok(f): out.push(Shaped(key: shapes[i], finished: true, mesh: f.mesh.unwrap()))
+        elif m.solids.len() > 0: out.push(Shaped(key: shapes[i], finished: false, mesh: solid_mesh(m.solids[0], 0.05)?))
     Ok(out)
 
 fn placed_mesh(m: Mesh, id: text, pose: Pose, color: i64) -> [Part3]:
@@ -360,7 +393,7 @@ class LinkedView:
     fn surface(name: text) -> Surface?:
         val cut = name.split("/")
         for s in self.picture.stands:
-            if (s.id == "" and cut.len() == 1) or (cut.len() == 2 and s.id == cut[0]): return solid_surface(s.solid, cut[cut.len() - 1], s.pose)
+            if (s.id == "" and cut.len() == 1) or (cut.len() == 2 and s.id == cut[0]): return if s.model.solids.len() > 0: solid_surface(s.model.solids[0], cut[cut.len() - 1], s.pose) else: None
         None
 
     fn measured() -> text:

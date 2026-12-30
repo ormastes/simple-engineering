@@ -267,7 +267,7 @@ fn spot(v: LinkedView, x: i64, y: i64) -> text:
     val f = v.fit().unwrap()
     "{(f.x + (x * 1000000) as f64 * f.scale) as i64},{(f.y - (y * 1000000) as f64 * f.scale) as i64}"
 
-fn volume(v: LinkedView) -> i64: (solid_volume(v.picture.stands[0].solid) * 1000.0 + 0.5) as i64
+fn volume(v: LinkedView) -> i64: (solid_volume(v.picture.stands[0].model.solids[0]) * 1000.0 + 0.5) as i64
 
 describe "drawing in the sketch":
     it "makes a part from nothing":
@@ -427,7 +427,7 @@ describe "constraints on an outline":
         v.select("outline1.p0")
         told(v, "horizontal")
         expect(told(v, "vertical")).to_equal("origin and p0: vertical; fully constrained")
-        expect(solid_box(v.picture.stands[0].solid).high_x).to_equal(30000000)
+        expect(solid_box(v.picture.stands[0].model.solids[0]).high_x).to_equal(30000000)
         expect(told(v, "drag:" + spot(v, 0, 0) + "," + spot(v, 5, 5))).to_equal("the constraints hold outline1.p0")
         # A value that is there is changed, and the edge leads to its rules.
         v.select("body1.side0")

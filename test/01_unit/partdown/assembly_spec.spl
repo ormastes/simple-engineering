@@ -6,7 +6,7 @@ use engineering.core.geom.{six_places}
 use engineering.partdown.graph.{is_error}
 use engineering.partdown.model.{Override}
 use engineering.partdown.assembly.{AssemblyModel, bind_assembly, read_design, read_inside, move_point, exploded}
-use engineering.partdown.step_file.{assembly_step}
+use engineering.partdown.step_file.{assembly_step, part_step}
 
 val FOLDER = "test/fixtures/partdown/linkage"
 
@@ -65,9 +65,24 @@ describe "a plate with a lever":
         expect(m.diagnostics.len()).to_equal(0)
         expect(m.occurrences.len()).to_equal(3)
         expect(m.components.len()).to_equal(2)
-        val step = assembly_step("x", m.components, m.occurrences)
+        val step = assembly_step("x", m.components, m.occurrences, ["", ""]).unwrap()
         expect(step.split("=MANIFOLD_SOLID_BREP(").len()).to_equal(3)
         expect(step.split("=NEXT_ASSEMBLY_USAGE_OCCURRENCE(").len()).to_equal(4)
+
+    it "takes over a part from another STEP file":
+        val m = posed(source_text(), "")
+        val lever = m.components[1].model
+        val file = part_step("it's #1; \"x\"", lever.solids[0])
+        val step = assembly_step("x", m.components, m.occurrences, ["", file]).unwrap()
+        expect(step.split("=MANIFOLD_SOLID_BREP(").len()).to_equal(3)
+        # Numbers in a name are not references.
+        expect(step.contains("PRODUCT('it''s #1; \"x\"','it''s #1; \"x\"',")).to_equal(true)
+        # Taken over or written here, the entities are the same but for the file's own setup.
+        val own = assembly_step("x", m.components, m.occurrences, ["", ""]).unwrap()
+        expect(step.split("\n").len() - own.split("\n").len()).to_equal(file.split("=(").len() - 1 + 3)
+        expect(assembly_step("x", m.components, m.occurrences, ["", "nonsense"]).is_err()).to_equal(true)
+        expect(assembly_step("x", m.components, m.occurrences, ["", file.replace("#7=", "#8=")]).is_err()).to_equal(true)
+        expect(assembly_step("x", m.components, m.occurrences, ["", file.replace("SHAPE_DEFINITION_REPRESENTATION", "SOMETHING")]).is_err()).to_equal(true)
 
     it "moves apart only for viewing":
         val m = posed(source_text(), "0")

@@ -12,7 +12,7 @@ use std.nogc_sync_mut.sffi.io.{dir_remove, file_write_bytes}
 use engineering.core.units.{format_decimal}
 use engineering.cam.program_read.{read_number}
 use engineering.partdown.model.{Finish, PartModel, Solid, solid_volume}
-use engineering.partdown.assembly.{bytes_inside}
+use engineering.partdown.assembly.{AssemblyModel, bytes_inside, folder_of}
 use engineering.partdown.step_file.{part_step}
 use engineering.partdown.mesh.{Mesh, MeshFace}
 
@@ -125,6 +125,25 @@ fn run_in(folder: text, program: text, m: PartModel, body: [u8], tolerance: f64)
         val mesh = mesh_of(read.unwrap(), tolerance)
         if mesh.is_err(): return Err(fault(mesh.unwrap_err()))
         out.mesh = Some(mesh.unwrap())
+    Ok(out)
+
+# A body that this program makes itself: nothing was run.
+pub fn own_body() -> Finished: Finished(by: "", volume: 0.0, low: [], high: [], faces: [], step: [], mesh: None)
+
+# One result for each distinct part of an assembly. Parts without steps for
+# the program are only run with `every`.
+pub fn run_parts(m: AssemblyModel, root: text, tolerance: f64, every: bool) -> Result<[Finished], Fault>:
+    var out: [Finished] = []
+    for i in 0..m.components.len():
+        val c = m.components[i]
+        if not every and c.model.finish.len() == 0:
+            out.push(own_body())
+            continue
+        match run_geometry(c.model, folder_of("{root}/{c.file}"), tolerance):
+            case Ok(f): out.push(f)
+            case Err(e):
+                for o in m.occurrences:
+                    if o.component == i: return Err(Fault(step: o.id, why: "{c.file}: " + (if e.step == "" or e.why.starts_with(e.step): e.why else: "{e.step}: {e.why}")))
     Ok(out)
 
 fn all_nm(words: [text], start: i64, count: i64) -> [i64]?:

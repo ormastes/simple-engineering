@@ -17,7 +17,7 @@ use engineering.partdown.expression.{NATIVE_UNITS, read_expression, evaluate, em
 use engineering.partdown.graph.{Design, Step, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors, is_error, source_revision}
 use engineering.partdown.read_sdn.{read_sdn}
 use engineering.partdown.read_source.{read_source}
-use engineering.partdown.model.{Override, ParamValue, PartModel, Solid, Frame3, NamedFrame, Binder, begin, bind_value, bind_part, finished_solid, world_frame}
+use engineering.partdown.model.{Override, ParamValue, PartModel, Frame3, NamedFrame, Binder, begin, bind_value, bind_part, world_frame}
 
 # Columns are the images of the axes; `at` is in millimetres.
 struct Pose:
@@ -31,7 +31,6 @@ struct Component:
     key: text
     file: text
     model: PartModel
-    solid: Solid
     revision: text
 
 struct Occurrence:
@@ -171,13 +170,13 @@ fn load_component(b: Binder, step: Step, root: text, own_path: text, nearest: bo
         val message = "{path}:{d.line}: {d.message}"
         if is_error(d): b.report(d.id, message, step)
         else: b.diagnostics.push(notice(d.id, message, step.line, step.id))
-    val solid = finished_solid(model)
-    if solid.is_err():
-        if not has_errors(model.diagnostics): b.report("PD-GEOMETRY", "{path}: {solid.unwrap_err()}", step)
+    if has_errors(model.diagnostics): return None
+    if model.solids.len() == 0 and model.finish.len() == 0:
+        b.report("PD-GEOMETRY", "{path}: the part has no solid", step)
         return None
     var key = path
     for o in overrides: key = key + ";{o.name}={o.value}"
-    Some(Component(key: key, file: path, model: model, solid: solid.unwrap(), revision: source_revision(source.unwrap())))
+    Some(Component(key: key, file: path, model: model, revision: source_revision(source.unwrap())))
 
 # A pose for "world", a frame of the assembly, or "occurrence.frame".
 struct Endpoint:

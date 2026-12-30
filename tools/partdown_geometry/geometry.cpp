@@ -3,6 +3,7 @@
 //
 //   partdown-geometry version
 //   partdown-geometry run <job file>
+//   partdown-geometry measure <file.step>     solids, volume and box of any STEP file
 //
 // A job is lines of words separated by one tab; lengths are millimetres. The
 // first line is `job<tab>1`.
@@ -252,13 +253,30 @@ static void write_mesh(const Body& b, const std::string& path, double tolerance)
     if (!out) throw Refusal{"", "the mesh could not be written"};
 }
 
-static void report(const Body& b) {
-    GProp_GProps g; BRepGProp::VolumeProperties(b.shape, g);
-    Bnd_Box box; BRepBndLib::AddOptimal(b.shape, box, false, false);
+static void measured(const TopoDS_Shape& shape) {
+    GProp_GProps g; BRepGProp::VolumeProperties(shape, g);
+    Bnd_Box box; BRepBndLib::AddOptimal(shape, box, false, false);
     double v[6]; box.Get(v[0], v[1], v[2], v[3], v[4], v[5]);
     printf("by\tOpen CASCADE %s\nvolume\t%.9f\nbox", OCC_VERSION_COMPLETE, g.Mass());
     for (double x : v) printf("\t%.6f", x);
     printf("\n");
+}
+
+// Every body counts where it stands, so a part used twice counts twice.
+static void measure(const std::string& path) {
+    STEPControl_Reader r;
+    if (r.ReadFile(path.c_str()) != IFSelect_RetDone) throw Refusal{"", "the STEP file could not be read"};
+    r.TransferRoots();
+    if (r.NbShapes() == 0) throw Refusal{"", "the STEP file holds no shape"};
+    TopoDS_Shape all = r.OneShape();
+    if (!BRepCheck_Analyzer(all).IsValid()) throw Refusal{"", "the STEP file holds a shape that is not valid"};
+    int solids = 0; for (TopExp_Explorer e(all, TopAbs_SOLID); e.More(); e.Next()) solids++;
+    measured(all);
+    printf("solids\t%d\ndone\n", solids);
+}
+
+static void report(const Body& b) {
+    measured(b.shape);
     for (auto& n : b.names) printf("face\t%s\n", n.c_str());
     printf("done\n");
 }
@@ -266,11 +284,12 @@ static void report(const Body& b) {
 int main(int n, char** a) {
     std::string verb = n > 1 ? a[1] : "";
     if (verb == "version" && n == 2) { printf("partdown-geometry 1\nOpen CASCADE %s\n", OCC_VERSION_COMPLETE); return 0; }
-    if (verb != "run" || n != 3) { fprintf(stderr, "usage: partdown-geometry version | run <job file>\n"); return 2; }
+    if ((verb != "run" && verb != "measure") || n != 3) { fprintf(stderr, "usage: partdown-geometry version | run <job file> | measure <file.step>\n"); return 2; }
     // The library reports on stdout, which belongs to the answer.
     Message::DefaultMessenger()->ChangePrinters().Clear();
     std::set<std::string> made; std::string at;
     try {
+        if (verb == "measure") { measure(a[2]); return 0; }
         std::ifstream job(a[2]); if (!job) throw Refusal{"", "the job file could not be read"};
         Body b; std::vector<Words> outputs; std::string line, name = "part";
         if (!std::getline(job, line) || split(line) != Words{"job", "1"}) throw Refusal{"", "this program reads jobs of version 1"};
