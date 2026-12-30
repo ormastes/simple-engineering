@@ -5,7 +5,7 @@
 use engineering.core.units.{LengthUnit, unit_nm, format_decimal}
 use engineering.core.geom.{Point2, doubled_area, inside_outline}
 use engineering.drafting.hatch.{HatchLoop}
-use engineering.partdown.graph.{Design, SOURCE_FORMAT, find_step, graph_text}
+use engineering.partdown.graph.{Design, SOURCE_FORMAT, find_step, graph_text, is_constraint, arg_word}
 use engineering.partdown.model.{PartModel}
 use engineering.partdown.assembly.{read_design}
 use engineering.partdown.edit.{block_end, indent_of, without_step}
@@ -124,12 +124,13 @@ pub fn insert_shape(source: text, d: Design, m: PartModel, sketch: text, s: Draw
         var at = -1
         for i in first..end:
             if lines[i].trim() == "shapes:": at = i
+        # Constraints name the old corners, so they go with them.
+        val rules = find_step(d, sketch).unwrap().shapes.filter(\r: is_constraint(r.op)).len()
+        if rules > 0:
+            said = said + " without its {rules} constraints"
         if at < 0: return Err("the shapes of {sketch} do not stand on lines of their own; change them in the text")
-        var stop = at + 1
-        # The entries may stand as deep as the word `shapes` itself.
-        while stop < end and (lines[stop].trim() == "" or indent_of(lines[stop]) > indent_of(lines[at]) or lines[stop].trim().starts_with("- ")): stop = stop + 1
-        while stop > at + 1 and lines[stop - 1].trim() == "": stop = stop - 1
-        next = lines.slice(0, at + 1) + indented(body, indent_of(lines[at]) + 2) + lines.slice(stop, lines.len())
+        val stop = list_end(lines, at, end)
+        next = lines.slice(0, at + 1) + indented(body, indent_of(lines[at]) + 2) + without_list(lines, stop, end, "constraints:") + lines.slice(end, lines.len())
     val out = next.join("\n") + (if source.ends_with("\n") or source == "": "" else: "\n")
     val after = read_design(out)
     if after.is_err(): return Err("the shape would damage the file: {after.unwrap_err().message}")
@@ -138,3 +139,67 @@ pub fn insert_shape(source: text, d: Design, m: PartModel, sketch: text, s: Draw
     val kept = Design(format: now.format, kind: now.kind, name: now.name, material: now.material, unit: now.unit, steps: now.steps.slice(0, d.steps.len()), notes: [])
     if now.notes.len() > d.notes.len() or without_step(kept, changed) != without_step(d, changed): return Err("the shape would change another step; add it in the text")
     Ok(Inserted(source: out, name: name, told: said))
+
+# Behind the entries of the list that line `at` opens. They may stand as deep
+# as its name.
+fn list_end(lines: [text], at: i64, end: i64) -> i64:
+    var stop = at + 1
+    while stop < end and (lines[stop].trim() == "" or indent_of(lines[stop]) > indent_of(lines[at]) or lines[stop].trim().starts_with("- ")): stop = stop + 1
+    while stop > at + 1 and lines[stop - 1].trim() == "": stop = stop - 1
+    stop
+
+fn without_list(lines: [text], from_line: i64, end: i64, name: text) -> [text]:
+    for i in from_line..end:
+        if lines[i].trim() == name: return lines.slice(from_line, i) + lines.slice(list_end(lines, i, end), end)
+    lines.slice(from_line, end)
+
+# ---- constraints ----
+
+# The constraint of this kind between two corners, in either order, or "".
+pub fn constraint_between(d: Design, sketch: text, op: text, a: text, b: text) -> text:
+    for r in find_step(d, sketch).unwrap().shapes:
+        if r.op != op: continue
+        val p = arg_word(r.args, "a")
+        val q = arg_word(r.args, "b")
+        if (p == a and q == b) or (p == b and q == a): return r.id
+    ""
+
+pub fn insert_constraint(source: text, d: Design, sketch: text, op: text, a: text, b: text, value: text) -> Result<text, text>:
+    val step = find_step(d, sketch).unwrap()
+    val lines = source.split("\n")
+    val first = step.line - 1
+    val end = block_end(lines, first)
+    var n = 1
+    while step.shapes.filter(\r: r.id == "c{n}").len() > 0: n = n + 1
+    val size = if op == "distance": ", value: {value}" else: ""
+    val entry = ["- id: c{n}", "  {op}: \{a: \"{a}\", b: \"{b}\"{size}\}"]
+    for name in ["constraints:", "shapes:"]:
+        for i in first..end:
+            if lines[i].trim() != name: continue
+            val stop = list_end(lines, i, end)
+            val indent = indent_of(lines[i])
+            # Entries stand as deep as the ones before them.
+            val deep = if name == "constraints:" and stop > i + 1: indent_of(lines[i + 1]) else: indent + 2
+            val added = if name == "constraints:": indented(entry, deep) else: [pad(indent) + "constraints:"] + indented(entry, deep)
+            return kept_rest((lines.slice(0, stop) + added + lines.slice(stop, lines.len())).join("\n"), d, sketch)
+    Err("the shapes of {sketch} do not stand on lines of their own; add the constraint in the text")
+
+pub fn remove_constraint(source: text, d: Design, sketch: text, id: text) -> Result<text, text>:
+    val step = find_step(d, sketch).unwrap()
+    val lines = source.split("\n")
+    for r in step.shapes:
+        if r.id != id or not is_constraint(r.op): continue
+        var from_line = r.line - 1
+        var stop = block_end(lines, from_line)
+        while stop > from_line + 1 and lines[stop - 1].trim() == "": stop = stop - 1
+        if step.shapes.filter(\q: is_constraint(q.op)).len() == 1 and lines[from_line - 1].trim() == "constraints:": from_line = from_line - 1
+        return kept_rest((lines.slice(0, from_line) + lines.slice(stop, lines.len())).join("\n"), d, sketch)
+    Err("{sketch} has no constraint {id}")
+
+fn kept_rest(out: text, d: Design, sketch: text) -> Result<text, text>:
+    val after = read_design(out)
+    if after.is_err(): return Err("the change would damage the file: {after.unwrap_err().message}")
+    val now = after.unwrap()
+    if now.notes.len() > d.notes.len(): return Err(now.notes[now.notes.len() - 1].message)
+    if without_step(now, sketch) != without_step(d, sketch): return Err("the change would touch another step; make it in the text")
+    Ok(out)

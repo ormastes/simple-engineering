@@ -73,6 +73,8 @@ pub fn rules_for(op: text) -> [ArgRule]:
     if op == "let": return [need_arg("value", "expr")]
     if op == "sketch": return [need_arg("on", "word"), may_arg("offset", "expr")]
     if op == "rect": return [need_arg("width", "expr"), need_arg("height", "expr"), may_arg("center", "pair")]
+    if op == "horizontal" or op == "vertical": return [need_arg("a", "word"), need_arg("b", "word")]
+    if op == "distance": return [need_arg("a", "word"), need_arg("b", "word"), need_arg("value", "expr")]
     if op == "corner": return [need_arg("at", "pair")]
     if op == "circle": return [may_arg("d", "expr"), may_arg("r", "expr"), may_arg("center", "pair")]
     if op == "extrude": return [need_arg("profile", "word"), need_arg("height", "expr")]
@@ -83,6 +85,9 @@ pub fn rules_for(op: text) -> [ArgRule]:
     if op == "fixed": return [need_arg("parent", "word"), need_arg("child", "word"), may_arg("same_way", "word")]
     if op == "revolute": return [need_arg("parent", "word"), need_arg("child", "word"), may_arg("same_way", "word"), may_arg("at", "expr"), may_arg("low", "expr"), may_arg("high", "expr")]
     []
+
+# These stand under `constraints` of a sketch and hold its corners.
+pub fn is_constraint(op: text) -> bool: op == "horizontal" or op == "vertical" or op == "distance"
 
 pub fn step_allowed(kind: text, op: text) -> bool:
     if op == "param" or op == "let" or op == "frame": return true

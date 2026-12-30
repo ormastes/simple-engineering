@@ -213,6 +213,27 @@ fn try_add(points: [SketchPoint], state: [f64], active: [Constraint], c: Constra
 fn known_point(points: [SketchPoint], name: text) -> bool:
     name == ORIGIN or point_index(points, name) >= 0
 
+# All constraints in one go. None when they are not all independent or do not
+# converge from here: then only `solve_sketch` can say which one is to blame.
+pub fn solve_together(points: [SketchPoint], constraints: [Constraint]) -> SketchResult?:
+    for c in constraints:
+        if not known_point(points, c.a) or not known_point(points, c.b) or c.a == c.b: return None
+        match c.kind:
+            case ConstraintKind.Distance:
+                if c.value <= 0.0: return None
+            case _: pass_do_nothing
+    var start: [f64] = []
+    for p in points:
+        start.push(p.x)
+        start.push(p.y)
+    val state = solve_active(points, start, constraints)
+    if state.len() == 0: return None
+    val rows = all_equations(points, state, constraints)
+    if basis_of(rows).len() < rows.len(): return None
+    var out: [SketchPoint] = []
+    for i in 0..points.len(): out.push(SketchPoint(name: points[i].name, x: state[i * 2], y: state[i * 2 + 1]))
+    Some(SketchResult(points: out, freedom: points.len() * 2 - rows.len(), redundant: [], conflicts: []))
+
 pub fn solve_sketch(points: [SketchPoint], constraints: [Constraint]) -> Result<SketchResult, text>:
     var state: [f64] = []
     for p in points:

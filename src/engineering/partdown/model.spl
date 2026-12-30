@@ -14,7 +14,8 @@ use engineering.drafting.hatch.{HatchLoop}
 use engineering.mech.part.{Plate, Hole, Box3, PI, plate_error}
 use engineering.partdown.quantity.{Quantity, Grid, as_length, as_declared, compare, quantity_text}
 use engineering.partdown.expression.{Expr, Scope, empty_scope, NATIVE_UNITS, read_expression, evaluate, expression_names, is_constant}
-use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors}
+use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, arg_word, arg_exprs, failure, notice, has_errors, is_constraint}
+use engineering.partdown.constrain.{Rule, hold}
 
 # One `--set name=value` for a single run.
 struct Override:
@@ -43,6 +44,8 @@ struct SketchModel:
     id: text
     basis: Basis
     outlines: [Outline]
+    # What the constraints leave open, -1 when there are no corners.
+    freedom: i64
 
 struct Solid:
     feature: text
@@ -315,6 +318,11 @@ fn all_in_corners(points: [Point2], box: [i64]) -> bool:
         if p.y.nm != box[1] and p.y.nm != box[3]: return false
     true
 
+fn rule_line(step: Step, id: text) -> i64:
+    for s in step.shapes:
+        if s.id == id: return s.line
+    step.line
+
 val CORNER_LIMIT = 1000
 
 fn ring_error(ring: [Point2]) -> text:
@@ -337,7 +345,8 @@ fn bind_sketch(b: Binder, step: Step) -> SketchModel?:
     var names: [text] = []
     # All corners of a sketch are one outline, named after the first.
     var ring: [Point2] = []
-    var first = ""
+    var corners: [text] = []
+    var rules: [Rule] = []
     for shape in step.shapes:
         if names.contains(shape.id):
             b.report("PD-DUPLICATE", "the shape name {shape.id} is already used in this sketch", step)
@@ -346,23 +355,40 @@ fn bind_sketch(b: Binder, step: Step) -> SketchModel?:
         if shape.op == "corner":
             val at = b.point(shape.args, "at", step)
             if at.is_none(): return None
-            if first == "":
-                first = shape.id
+            corners.push(shape.id)
             ring.push(at.unwrap())
+            continue
+        if is_constraint(shape.op):
+            var nm = 0
+            if shape.op == "distance":
+                val size = b.size(shape.args, "value", step)
+                if size.is_none(): return None
+                nm = size.unwrap().nm
+            rules.push(Rule(id: shape.id, op: shape.op, a: arg_word(shape.args, "a"), b: arg_word(shape.args, "b"), value_nm: nm))
             continue
         val made = bind_shape(b, step, shape)
         if made.is_none(): return None
         outlines.push(made.unwrap())
+    var freedom = if ring.len() > 0: ring.len() * 2 else: -1
+    if rules.len() > 0:
+        match hold(corners, ring, rules):
+            case Err(broken):
+                b.diagnostics.push(failure("PD-CONSTRAINT", "{broken.rule}: {broken.why}", rule_line(step, broken.rule), 1, step.id))
+                return None
+            case Ok(held):
+                ring = held.ring
+                freedom = held.freedom
+                for r in held.redundant: b.diagnostics.push(notice("PD-REDUNDANT", "{r} already follows from the constraints before it", rule_line(step, r), step.id))
     if ring.len() > 0:
         val why = ring_error(ring)
         if why != "":
             b.report("PD-GEOMETRY", why, step)
             return None
-        outlines.push(Outline(id: first, edge: HatchLoop.Ring(ring)))
+        outlines.push(Outline(id: corners[0], edge: HatchLoop.Ring(ring)))
     if outlines.len() == 0:
         b.report("PD-SHAPE", "the sketch has no shape", step)
         return None
-    Some(SketchModel(id: step.id, basis: Basis(name: plane, offset: offset), outlines: outlines))
+    Some(SketchModel(id: step.id, basis: Basis(name: plane, offset: offset), outlines: outlines, freedom: freedom))
 
 # Why a name cannot be used here: it stands later, or it does not exist.
 fn missing(b: Binder, name: text, wanted: text, step: Step):

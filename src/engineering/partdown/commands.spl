@@ -212,6 +212,8 @@ fn facts(l: Loaded, full: bool) -> [Fact]:
         case Bound.OnePart(m):
             if full:
                 out = out + param_facts(m.params, m.unit)
+            for s in m.sketches:
+                if s.freedom >= 0: out.push(Fact(key: "freedom {s.id}", value: "{s.freedom}", json: "{s.freedom}"))
             if val s = finished_solid(m).ok():
                 out = out + solid_facts("", s)
         case Bound.Parts(m):

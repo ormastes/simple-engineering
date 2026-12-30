@@ -187,8 +187,8 @@ fn source_region(source: text, s: Step, line: i64, key: text) -> Result<Region?,
 
 # ---- rename ----
 
-# Values under these keys are plain text, never names of steps.
-val TEXT_KEYS = ["label", "name", "material", "part", "type", "format", "on"]
+# Values under these keys are plain text or corners, never names of steps.
+val TEXT_KEYS = ["label", "name", "material", "part", "type", "format", "on", "a", "b"]
 
 fn renamed_selector(word: text, old: text, new_name: text) -> text:
     val pieces = word.split(".")
