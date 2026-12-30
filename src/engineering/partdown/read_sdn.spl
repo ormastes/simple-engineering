@@ -16,7 +16,7 @@ use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, NATIVE
 val NATIVE_VERSION = 1
 
 # Line of the list item with one ID, searched from the previous item on.
-class LineIndex:
+pub class LineIndex:
     lines: [text]
     at: i64
 
@@ -30,11 +30,11 @@ class LineIndex:
                 return i + 1
         self.at + 1
 
-fn keys_of(v: SdnValue) -> [text]:
+pub fn keys_of(v: SdnValue) -> [text]:
     if val Some(d) = v.as_dict(): return d.keys()
     []
 
-fn text_of(v: SdnValue, key: text) -> text:
+pub fn text_of(v: SdnValue, key: text) -> text:
     if val Some(found) = v.get(key): return found.as_str() ?? ""
     ""
 

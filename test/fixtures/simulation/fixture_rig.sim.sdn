@@ -1,0 +1,65 @@
+format: "simple-sim"
+version: 1
+name: "Dry translation and torsion component rig"
+units: "SI"
+up_axis: "z"
+gravity: [0, 0, 0]
+run: {duration: 2.0}
+profiles:
+  preview:
+    dt: 0.1
+    integrator: "symplectic_euler"
+    physics: {rigid: true, torsion: true, motion: true, liquid: false}
+  reference:
+    dt: 0.01
+    integrator: "velocity_verlet"
+    physics: {rigid: true, torsion: true, motion: true, liquid: false}
+  motion_only:
+    dt: 0.1
+    integrator: "symplectic_euler"
+    physics: {rigid: false, torsion: false, motion: true}
+  liquid_check:
+    dt: 0.1
+    integrator: "symplectic_euler"
+    physics: {rigid: true, torsion: false, motion: true, liquid: true}
+steps:
+  - id: carriage
+    body:
+      mode: "dynamic"
+      shape: {box: {size: [0.20, 0.15, 0.10]}}
+      pose: {position: [0.0, 0.0, 0.0]}
+      axis: "x"
+      mass: 2.0
+  - id: shaft
+    body:
+      mode: "dynamic"
+      shape: {sphere: {radius: 0.04}}
+      pose: {position: [0.0, 0.4, 0.0]}
+      axis: "x"
+      mass: 1.0
+  - id: platen
+    body:
+      mode: "kinematic"
+      shape: {box: {size: [0.02, 0.10, 0.10]}}
+      pose: {position: [0.0, 0.0, 0.2]}
+  - id: shaft_axis
+    joint:
+      torsion: {parent: "world", child: "shaft", axis: "x", inertia: 0.5, stiffness: 8.0}
+  - id: carriage_load
+    force: {target: "carriage", frame: "world", vector: [4.0, 0.0, 0.0], time: [0.35, 1.25]}
+  - id: shaft_load
+    torque: {target: "shaft_axis", frame: "world", value: 2.0, time: [0.0, 2.0]}
+  - id: advance_platen
+    move:
+      target: "platen"
+      frame: "world"
+      interpolation: "linear"
+      offsets:
+        - {time: 0.0, translation: [0.0, 0.0, 0.0]}
+        - {time: 0.8, translation: [0.2, 0.0, 0.0]}
+  - id: carriage_position
+    measure: {target: "carriage", quantity: "position", frame: "world"}
+  - id: shaft_angle
+    measure: {target: "shaft_axis", quantity: "angle", frame: "world"}
+  - id: platen_position
+    measure: {target: "platen", quantity: "position", frame: "world"}

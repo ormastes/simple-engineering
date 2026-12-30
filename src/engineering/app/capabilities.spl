@@ -26,6 +26,8 @@ pub fn capabilities() -> [Capability]:
         Capability(name: "surface-evaluation", available: true, note: "non-rational B-spline curves and surfaces; sampled position, normal and curvature gap at a seam"),
         Capability(name: "surface-modelling", available: false, note: "no trimming, blending or editing"),
         Capability(name: "cam-simulation", available: true, note: "facing, pocket, profile and drilling on one virtual three-axis mill, height-map replay"),
+        Capability(name: "simulation", available: true, note: "timed forces on bodies with one axis, torsion springs, prescribed motion; position and angle over time from a .sim.sdn scene"),
+        Capability(name: "simulation-coupled", available: false, note: "no contact, liquid, heat, structure, sound or light solver; a scene that enables one is refused"),
         Capability(name: "release-review", available: true, note: "dependency graph, hashed manifest, local unauthenticated review record, offline bundle"),
         Capability(name: "machine-program", available: false, note: "no output can run a machine; simulation text only"),
         Capability(name: "solid-brep", available: false, note: "needs a geometry provider"),

@@ -18,6 +18,7 @@ CAD/CAE, electronic design, factory and simulation applications for the [Simple]
 | Assembly | Planar and concentric mates between plates, BOM | |
 | Part drawings | Top, front and right view, and full sections at an X or Y position with the cut material hatched; both follow the part | Views need a rectangular outline; a `partdown` part with another one, with fillets or bevels, or an assembly is drawn with the optional [geometry program](docs/partdown.md#the-geometry-program). A section shows only what the plane cuts: no edges behind it and no cutting line in the other views |
 | Partdown | A text format for parts and assemblies: parameters with ranges, one extruded rectangle, disc or outline through corners on XY, XZ or YZ with through holes, frames, fixed and revolute joints. Two spellings, native SDN and a subset of Partdown 2, are read, written and edited as one graph. Writes exact STEP AP242, STL, 3MF, GLB, SVG and DXF | Every other feature is refused by name and line, never skipped. See [docs/partdown.md](docs/partdown.md) |
+| Simulation | `sim` runs a text scene: timed forces on bodies that move along one axis, torsion springs, prescribed motion; position and angle over time as JSON | No contact and no coupling; a scene that turns on other physics is refused. See [docs/simulation.md](docs/simulation.md) |
 | CAM | Facing, pocket, profile and drilling on one virtual three-axis mill; height-map replay; refuses tool or holder collision, travel violation, moves below the stock without `through=`, stale geometry and unsupported commands | Simulation only; see below |
 | Release | Dependency graph, manifest with SHA-256 hashes, review bound to those hashes, offline bundle; a part change makes only its own artifacts stale and blocks the release | The review names a person but does not authenticate them |
 | Surfaces | Non-rational B-spline curve and surface evaluation; position, normal and curvature gap at a seam | Sampled maxima, no trimming or editing |
@@ -107,6 +108,7 @@ The format, its limits and the evidence behind each construct are in [docs/partd
 | `src/engineering/app` | Command parsing, replay, workflow, capability list |
 | `src/engineering/drafting`, `mech`, `surface`, `cam` | The workspaces |
 | `src/engineering/partdown` | Text format for parts and assemblies, exact bodies and exports |
+| `src/engineering/simulation` | Scene reader, integrator and the `sim` command |
 | `src/engineering/release` | Derived artifacts, review and bundle |
 | `test/fixtures` | Original scripts and one DXF file written for this repository |
 
