@@ -3,6 +3,7 @@
 use std.spec
 use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_delete}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use engineering.core.units.{LengthUnit, unit_nm, format_decimal, parse_length}
 use engineering.partdown.linked.{LinkedView, linked_step}
 use engineering.partdown.commands.{run_partdown}
 use engineering.partdown.model.{solid_volume}
@@ -332,6 +333,31 @@ describe "drawing in the sketch":
         expect(v.key(27, false, false)).to_equal(true)
         expect(v.key(27, false, false)).to_equal(false)
         expect(told(linkage(), "draw:box")).to_contain("not in an assembly")
+
+    it "uses exact terminating grid steps for foot and inch parts":
+        dir_create_all(OUT)
+        val ft_path = "{OUT}/foot.partdown.sdn"
+        file_write(ft_path, "format: \"partdown\"\nversion: 1\nunits: \{length: \"ft\", angle: \"deg\"\}\npart:\n  name: \"foot\"\n  steps: []\n")
+        val v_ft = LinkedView.open(ft_path, 1440, 860).unwrap()
+        val g_ft = v_ft.grid()
+        expect(g_ft).to_equal(1524000)
+        val ft_shown = format_decimal(g_ft, unit_nm(LengthUnit.Foot), 12)
+        val ft_mid = format_decimal(g_ft, unit_nm(LengthUnit.Foot) * 2, 12)
+        expect(ft_shown).to_equal("0.005")
+        expect(ft_mid).to_equal("0.0025")
+        expect(parse_length(ft_shown, LengthUnit.Foot).unwrap().nm).to_equal(1524000)
+        expect(parse_length(ft_mid, LengthUnit.Foot).unwrap().nm).to_equal(762000)
+        val in_path = "{OUT}/inch.partdown.sdn"
+        file_write(in_path, "format: \"partdown\"\nversion: 1\nunits: \{length: \"in\", angle: \"deg\"\}\npart:\n  name: \"inch\"\n  steps: []\n")
+        val v_in = LinkedView.open(in_path, 1440, 860).unwrap()
+        val g_in = v_in.grid()
+        expect(g_in).to_equal(1587500)
+        val in_shown = format_decimal(g_in, unit_nm(LengthUnit.Inch), 12)
+        val in_mid = format_decimal(g_in, unit_nm(LengthUnit.Inch) * 2, 12)
+        expect(in_shown).to_equal("0.0625")
+        expect(in_mid).to_equal("0.03125")
+        expect(parse_length(in_shown, LengthUnit.Inch).unwrap().nm).to_equal(1587500)
+        expect(parse_length(in_mid, LengthUnit.Inch).unwrap().nm).to_equal(793750)
 
 fn cut_corners(name: text) -> LinkedView:
     file_write("{OUT}/{name}", file_read_text("test/fixtures/partdown/cut_corners.partdown.sdn"))

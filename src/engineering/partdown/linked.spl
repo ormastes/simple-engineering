@@ -428,11 +428,12 @@ class LinkedView:
             case "circle": "circle: click the centre, then a point on it; on the body it is a hole. Esc stops"
             case _: "outline: click its corners, then the first again or Enter. Backspace takes one back, Esc stops")
 
-    # Half a millimetre or a sixteenth of an inch.
+    # Half a millimetre, a sixteenth of an inch, or 0.005 ft (1524000 nm, exact
+    # terminating decimal so shown/middle round-trip cleanly).
     fn grid() -> i64:
         match self.picture.model.unit:
             case LengthUnit.Inch: 1587500
-            case LengthUnit.Foot: 1587500
+            case LengthUnit.Foot: 1524000
             case _: 500000
 
     fn point_at(x: i64, y: i64) -> Point2:
@@ -696,7 +697,11 @@ class LinkedView:
             if self.points.len() == 1 and self.tool != "corners" and dx * dx + dy * dy >= 25 and inside(self.sketch(), x, y): self.set_point(x, y)
             return
         if h.area == "corner":
-            if h.moved and h.param != "": self.told(self.change("{h.edge}.at", h.param))
+            if h.moved and h.param != "":
+                var unchanged = false
+                for e in self.picture.edges:
+                    if e.corner == h.edge and "[{self.length(e.a.x.nm)}, {self.length(e.a.y.nm)}]" == h.param: unchanged = true
+                if not unchanged: self.told(self.change("{h.edge}.at", h.param))
             return
         if h.moved:
             if h.param != "" and h.wanted != h.from_nm: self.told(self.change(h.param, self.length(h.wanted)))
