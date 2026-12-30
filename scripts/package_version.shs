@@ -6,7 +6,8 @@
 set -eu
 version=$(sed -n 's/^  version: *//p' package.sdn | tr -d '\r')
 case "${GITHUB_REF:-}" in refs/tags/*)
-  case "$GITHUB_REF_NAME" in "v$version-pre."*) version=${GITHUB_REF_NAME#v} ;;
-    *) echo "ERROR: tag $GITHUB_REF_NAME is not a pre-release of version $version" >&2; exit 1 ;; esac ;;
+  tag=${GITHUB_REF#refs/tags/}
+  case "$tag" in "v$version-pre."*) version=${tag#v} ;;
+    *) echo "ERROR: tag $tag is not a pre-release of version $version" >&2; exit 1 ;; esac ;;
 esac
 echo "$version"

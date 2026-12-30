@@ -10,7 +10,7 @@ mkdir "$out" "$out/$name" "$out/$name/examples"
 cp -R -P "$built/bin" "$built/lib" "$built/licenses" "$out/$name/"
 cp LICENSE "$out/$name/"
 cp test/fixtures/partdown/rounded.partdown.sdn "$out/$name/examples/"
-newest() { cat "$out/$name"/bin/* "$out/$name"/lib/* | grep -aoE "$1_[0-9]+(\.[0-9]+)+" | sort -t_ -k2 -Vu | tail -n 1; }
+newest() { find "$out/$name/bin" "$out/$name/lib" -type f -exec cat {} + | grep -aoE "$1_[0-9]+(\.[0-9]+)+" | sort -t_ -k2 -Vu | tail -n 1; }
 glibc=$(newest GLIBC); cxx=$(newest GLIBCXX)
 [ -n "$glibc" ] && [ -n "$cxx" ] || { echo "ERROR: cannot tell the system libraries that the program needs" >&2; exit 1; }
 occt=open-cascade-$(git -C "$source" describe --tags --exact-match)-source.tar.gz

@@ -355,8 +355,8 @@ jobs:
           cd release/files
           sha256sum -c ./*.sha256
           linux=simple-engineering-$version-linux-x86_64; windows=simple-engineering-$version-windows-x86_64; geometry=partdown-geometry-$version-linux-x86_64
-          for f in "$linux.tar.gz" "$windows.zip" "$geometry.tar.gz"; do [ -s "$f" ] || { echo "::error::$f is missing"; exit 1; }; done
-          [ "$(ls | wc -l)" = 8 ] || { echo "::error::not the 8 files expected"; ls; exit 1; }
+          for f in "$linux.tar.gz" "$windows.zip" "$geometry.tar.gz" open-cascade-*-source.tar.gz; do [ -s "$f" ] || { echo "::error::$f is missing"; exit 1; }; done
+          set -- *; [ "$#" = 8 ] || { echo "::error::not the 8 files expected"; ls; exit 1; }
           # Without a tag, the notes at the top stand in.
           case "$GITHUB_REF" in refs/tags/*) of=$version ;; *) of=$(sed -n 's/^## //p' ../../docs/release_notes.md | head -n 1) ;; esac
           awk -v h="## $of" '$0 == h {on = 1; next} /^## / {on = 0} on' ../../docs/release_notes.md > ../notes.md
