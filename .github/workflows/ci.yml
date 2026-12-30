@@ -53,7 +53,7 @@ jobs:
             [ ! -e "src/$dir" ] || { echo "ERROR: src/$dir is the SDK's and must not be committed" >&2; exit 1; }
           done
 
-      - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
+      - name: Download and SHA-256 verify the linux-x86_64 RC compiler
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,21 +62,10 @@ jobs:
           sdk_dir="$RUNNER_TEMP/simple-sdk"
           cache_dir="$RUNNER_TEMP/rc-cache"
           mkdir -p "$sdk_dir" "$cache_dir"
-          # The compiler must come from the line of the stdlib above. An RC cut
-          # from main can have a higher number and an older compiler (rc.89).
-          tags=$(gh api 'repos/ormastes/simple/releases?per_page=40' --jq '
-            [ .[] | select(.tag_name | startswith("rc-1.0.0-rc."))
-                  | ([.assets[].name]) as $n
-                  | select(any($n[]; test("^simple-bootstrap-.*-linux-x86_64\\.spk$")))
-                  | select(any($n[]; test("^simple-bootstrap-.*-linux-x86_64\\.spk\\.sha256$")))
-                  | .tag_name ][]')
-          tag=
-          for t in $tags; do
-            line=$(gh api "repos/ormastes/simple/compare/$t...release/1.0.0" --jq .status)
-            case "$line" in ahead|identical) tag=$t; break ;; esac
-            echo "Skipping $t: not on release/1.0.0 ($line)"
-          done
-          [ -n "$tag" ] || { echo "ERROR: no linux-x86_64 RC release found" >&2; exit 1; }
+          # Pinned: neither the number nor the history tells which RC has the
+          # newer compiler. rc.89 was cut from main with an older one, and is
+          # an ancestor of release/1.0.0 since main was merged there.
+          tag=rc-1.0.0-rc.87
           echo "Using $tag"
           gh release download "$tag" --repo ormastes/simple --dir "$cache_dir" \
             --pattern 'simple-bootstrap-*-linux-x86_64.spk' \
