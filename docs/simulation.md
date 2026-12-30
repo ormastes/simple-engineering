@@ -28,8 +28,8 @@ its largest error for the test rig is 0.00013 rad with `velocity_verlet` at
 
 A step may be at most `1 / omega` long, `omega = sqrt(k / I)`. Cuts make steps
 unequal, and that can feed energy into a spring. A run in which a spring swings
-to more than twice what its start and torques allow is refused. Smaller errors
-are not: compare two values of `dt`.
+more than twice as far about its rest angle as its start and torques allow is
+refused. Smaller errors are not: compare two values of `dt`.
 
 ## Limits
 

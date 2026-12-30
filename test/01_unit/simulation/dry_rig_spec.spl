@@ -127,6 +127,12 @@ describe "scenes that are refused":
         match run_scene(scene(head + parts + moved, "reference")):
             case Ok(_): expect("accepted").to_equal("refused")
             case Err(e): expect(e).to_contain("spring swings wider")
+        # A torque that never ends moves the rest angle once and hides no growth.
+        val pushed = head.replace("symplectic_euler", "velocity_verlet") + parts + "  - id: push\n    torque: \{target: \"spring\", frame: \"world\", value: 2.0, time: [0.0, 37.5]\}\n"
+        assert_true(run_scene(scene(pushed, "reference")).is_ok())
+        match run_scene(scene(pushed + moved, "reference")):
+            case Ok(_): expect("accepted").to_equal("refused")
+            case Err(e): expect(e).to_contain("spring swings wider")
 
     it "checks the profiles that were not chosen":
         expect(why(rig().replace("dt: 0.1", "dt: -0.1"), "reference")).to_contain("SIM-PROFILE")
