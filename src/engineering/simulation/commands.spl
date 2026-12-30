@@ -6,7 +6,7 @@ use std.common.json.serializer.{json_escape_string}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists, file_read_regular_no_follow_bounded}
 use engineering.partdown.graph.{Diagnostic}
 use engineering.simulation.scene.{FAMILIES, SUPPORTED, Scene, read_scene}
-use engineering.simulation.solve.{SimRun, run_scene, sample_times}
+use engineering.simulation.solve.{SimRun, run_scene}
 
 pub struct SimOutcome:
     code: i64
@@ -76,11 +76,11 @@ pub fn run_sim(args: [text]) -> SimOutcome:
     if bound.is_err(): return refused(path, bound.unwrap_err())
     val s = bound.unwrap()
     val families = s.enabled.join(", ")
-    if args[0] == "check": return SimOutcome(code: 0, output: "{path}: profile {profile}, physics {families}, {sample_times(s).len()} samples\nok")
     if out != "" and file_exists(out): return SimOutcome(code: 1, output: "error: {out} exists; results are never overwritten")
     match run_scene(s):
         case Err(why): SimOutcome(code: 1, output: "error: {why}")
         case Ok(r):
+            if args[0] == "check": return SimOutcome(code: 0, output: "{path}: profile {profile}, physics {families}, {r.times.len()} samples\nok")
             val body = result_json(source, s, r)
             if out == "": return SimOutcome(code: 0, output: body.trim())
             # Creates the file or fails; it cannot replace one made meanwhile.

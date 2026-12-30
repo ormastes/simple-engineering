@@ -114,6 +114,20 @@ describe "scenes that are refused":
         expect(why(rig().replace("dt: 0.01", "dt: 0.26"), "reference")).to_contain("SIM-STEP")
         assert_true(read_scene(rig().replace("dt: 0.01", "dt: 0.25"), "reference").is_ok())
 
+    it "refuses a spring that uneven steps drive up":
+        # No torque and 0.01 rad to start with. A motion key halfway through every
+        # third step makes the steps uneven; without the keys the spring stays small.
+        var keys = "        - \{time: 0.0, translation: [0.0, 0.0, 0.0]\}\n"
+        for i in 0..50: keys = keys + "        - \{time: {(i as f64) * 0.75 + 0.125}, translation: [0.0, 0.0, 0.0]\}\n"
+        val head = "format: \"simple-sim\"\nversion: 1\nunits: \"SI\"\nup_axis: \"z\"\ngravity: [0, 0, 0]\nrun: \{duration: 37.5\}\nprofiles:\n  reference:\n    dt: 0.25\n    integrator: \"symplectic_euler\"\n    physics: \{torsion: true, motion: true\}\nsteps:\n"
+        val shape = "shape: \{sphere: \{radius: 0.1\}\}, pose: \{position: [0, 0, 0]\}"
+        val parts = "  - id: rotor\n    body: \{mode: \"dynamic\", {shape}, mass: 1.0, axis: \"x\"\}\n  - id: table\n    body: \{mode: \"kinematic\", {shape}\}\n  - id: spring\n    joint: \{torsion: \{parent: \"world\", child: \"rotor\", axis: \"z\", inertia: 0.5, stiffness: 8.0, initial_angle: 0.01\}\}\n  - id: angle\n    measure: \{target: \"spring\", quantity: \"angle\", frame: \"world\"\}\n"
+        val moved = "  - id: slide\n    move:\n      target: \"table\"\n      frame: \"world\"\n      interpolation: \"linear\"\n      offsets:\n{keys}"
+        assert_true(run_scene(scene(head + parts, "reference")).is_ok())
+        match run_scene(scene(head + parts + moved, "reference")):
+            case Ok(_): expect("accepted").to_equal("refused")
+            case Err(e): expect(e).to_contain("spring swings wider")
+
     it "checks the profiles that were not chosen":
         expect(why(rig().replace("dt: 0.1", "dt: -0.1"), "reference")).to_contain("SIM-PROFILE")
         expect(why(rig().replace("liquid: true", "plasma: true"), "reference")).to_contain("does not support plasma")

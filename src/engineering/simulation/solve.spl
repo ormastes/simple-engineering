@@ -4,10 +4,10 @@
 # contact and no coupling. Times are cut at the start and end of every load and at
 # every motion key, so a load is constant within a step.
 
-use std.common.math.{math_abs}
+use std.common.math.{math_abs, math_sqrt}
 use engineering.simulation.scene.{Scene, Measure, Motion, find_body, find_torsion, find_motion}
 
-val VALUE_LIMIT = 12000
+val RESULT_LIMIT = 12000
 
 pub struct Trace:
     measure: Measure
@@ -60,10 +60,14 @@ fn load_at(s: Scene, target: text, t: f64) -> f64:
             sum = sum + l.value
     sum
 
-# m * a + k * q = steady + load. Without a spring the step is exact.
-fn channel(s: Scene, times: [f64], target: text, mass: f64, stiffness: f64, q0: f64, v0: f64, steady: f64) -> [f64]:
+# m * a + k * q = steady + load. Without a spring the step is exact. With one,
+# steps of changing length can add energy. The true amplitude never passes the
+# first one plus the impulse over m * omega, so twice that is refused.
+fn channel(s: Scene, times: [f64], target: text, mass: f64, stiffness: f64, q0: f64, v0: f64, steady: f64) -> Result<[f64], text>:
     var q = q0
     var v = v0
+    val omega: f64 = math_sqrt(stiffness / mass)
+    var bound: f64 = if stiffness > 0.0: math_sqrt(q0 * q0 + v0 * v0 / (omega * omega)) else: 0.0
     var out = [q]
     for i in 1..times.len():
         val dt = times[i] - times[i - 1]
@@ -75,8 +79,12 @@ fn channel(s: Scene, times: [f64], target: text, mass: f64, stiffness: f64, q0: 
         else:
             q = q + v * dt + 0.5 * a * dt * dt
             v = v + 0.5 * (a + (load - stiffness * q) / mass) * dt
+        if stiffness > 0.0:
+            bound = bound + math_abs(load) * dt / (mass * omega)
+            val size: f64 = math_sqrt(q * q + v * v / (omega * omega))
+            if not (size <= 2.0 * bound): return Err("{target} swings wider than its loads allow, at t = {times[i]}; use a shorter dt")
         out.push(q)
-    out
+    Ok(out)
 
 fn offset_at(m: Motion, t: f64) -> [f64]:
     val last = m.times.len() - 1
@@ -88,29 +96,33 @@ fn offset_at(m: Motion, t: f64) -> [f64]:
     for k in 0..3: out.push(m.offsets[i][k] + part * (m.offsets[i + 1][k] - m.offsets[i][k]))
     out
 
-fn trace_values(s: Scene, m: Measure, times: [f64]) -> [[f64]]:
+fn trace_values(s: Scene, m: Measure, times: [f64]) -> Result<[[f64]], text>:
     var out: [[f64]] = []
     if m.family == "torsion":
         val t = find_torsion(s.torsions, m.target).unwrap()
-        for q in channel(s, times, t.id, t.inertia, t.stiffness, t.angle, t.rate, 0.0): out.push([q])
-        return out
+        for q in channel(s, times, t.id, t.inertia, t.stiffness, t.angle, t.rate, 0.0)?: out.push([q])
+        return Ok(out)
     val b = find_body(s.bodies, m.target).unwrap()
     if m.family == "motion":
         val path = find_motion(s.motions, b.id).unwrap()
         for t in times:
             val moved = offset_at(path, t)
             out.push([b.at[0] + moved[0], b.at[1] + moved[1], b.at[2] + moved[2]])
-        return out
-    for q in channel(s, times, b.id, b.mass, 0.0, b.at[b.axis], b.speed, b.mass * s.gravity[b.axis]):
+        return Ok(out)
+    for q in channel(s, times, b.id, b.mass, 0.0, b.at[b.axis], b.speed, b.mass * s.gravity[b.axis])?:
         out.push([if b.axis == 0: q else: b.at[0], if b.axis == 1: q else: b.at[1], if b.axis == 2: q else: b.at[2]])
-    out
+    Ok(out)
 
 pub fn run_scene(s: Scene) -> Result<SimRun, text>:
     val times = sample_times(s)
-    if times.len() * s.measures.len() > VALUE_LIMIT: return Err("{times.len()} samples of {s.measures.len()} measurements are more than {VALUE_LIMIT}")
+    var on = 0
+    for m in s.measures:
+        if s.enabled.contains(m.family):
+            on = on + 1
+    if times.len() * on > RESULT_LIMIT: return Err("{times.len()} samples of {on} measurements are more than {RESULT_LIMIT}")
     var traces: [Trace] = []
     for m in s.measures:
-        val values = if s.enabled.contains(m.family): trace_values(s, m, times) else: []
+        val values = if s.enabled.contains(m.family): trace_values(s, m, times)? else: []
         for row in values:
             for n in row:
                 if n - n != 0.0: return Err("{m.id} left the range of numbers")

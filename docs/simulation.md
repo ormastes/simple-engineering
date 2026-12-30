@@ -26,13 +26,15 @@ constant force is then exact up to rounding. A spring depends on the profile:
 its largest error for the test rig is 0.00013 rad with `velocity_verlet` at
 0.01 s and 0.069 rad with `symplectic_euler` at 0.1 s.
 
-A step may be at most `1 / omega` long, `omega = sqrt(k / I)`. A spring that is
-followed for a long time needs a much shorter one: compare two values of `dt`.
+A step may be at most `1 / omega` long, `omega = sqrt(k / I)`. Cuts make steps
+unequal, and that can feed energy into a spring. A run in which a spring swings
+to more than twice what its start and torques allow is refused. Smaller errors
+are not: compare two values of `dt`.
 
 ## Limits
 
-- At most 200 scene steps, 2000 time steps before the cuts and 12000 values in
-  one result.
+- At most 200 scene steps, 2000 time steps before the cuts and 12000 samples
+  in one result, all measurements together.
 - No body touches or moves another. The shapes are checked and not used.
 - A profile that turns on physics this build does not have is refused
   (`SIM-CAPABILITY`), also when nothing would be measured with it. A measurement

@@ -330,8 +330,8 @@ pub fn read_scene(source: text, profile: text) -> Result<Scene, Diagnostic>:
     if on.contains("torsion"):
         for t in torsions:
             val omega: f64 = math_sqrt(t.stiffness / t.inertia)
-            # Equal steps are stable up to 2. Cuts make them unequal, and then a
-            # longer step can add energy at every turn.
+            # Equal steps are stable up to 2. Cuts make them unequal, which the
+            # solver watches; see `channel`.
             if dt * omega > 1.0: return Err(refuse("SIM-STEP", "dt {dt} is too long for {t.id}: its spring needs {1.0 / omega} or less"))
     val name = text_of(root, "name")
     Ok(Scene(name: name, profile: profile, dt: dt, integrator: text_of(chosen, "integrator"), enabled: on, duration: duration, gravity: gravity, bodies: bodies, torsions: torsions, loads: loads, motions: motions, measures: measures))
