@@ -215,9 +215,10 @@ jobs:
           sha256sum -c ./*.sha256
           mkdir sdk
           tar -xzf ./*.spk -C sdk --strip-components=1 --exclude='*/compiler_rust/vendor/*' --exclude='*/examples/*'
-          gh release download 20261215 --repo mstorsjo/llvm-mingw --pattern 'llvm-mingw-*-ucrt-x86_64.zip'
+          gh release download 20261215 --repo mstorsjo/llvm-mingw --pattern llvm-mingw-20261215-ucrt-x86_64.zip
+          echo "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797  llvm-mingw-20261215-ucrt-x86_64.zip" | sha256sum -c -
           mkdir -p "$USERPROFILE/.simple/toolchains"
-          /c/Windows/System32/tar.exe -xf llvm-mingw-*.zip -C "$USERPROFILE/.simple/toolchains"
+          /c/Windows/System32/tar.exe -xf llvm-mingw-20261215-ucrt-x86_64.zip -C "$USERPROFILE/.simple/toolchains"
 
       - name: Build natively and run every spec
         run: |
