@@ -113,6 +113,12 @@ jobs:
           ./build/workbench partdown view $pd/gauge.partdown.sdn --do "click:1350,500 set:width=72 undo" --out build/ci-view.ppm | tee build/view.txt
           grep -qx "lines: 22,20" build/view.txt
 
+          rig=test/fixtures/simulation/fixture_rig.sim.sdn
+          ./build/workbench sim run $rig --out build/ci-rig.json
+          grep -q '"status":"computed"' build/ci-rig.json
+          code=0; ./build/workbench sim check $rig --profile liquid_check > build/refused.txt || code=$?
+          [ "$code" = 1 ] && grep -q SIM-CAPABILITY build/refused.txt || { echo "::error::physics this program lacks was not refused (exit $code)"; exit 1; }
+
           # No display here: the window program has to build, start and say so.
           build src/window/main.spl build/partdown-window
           code=0; ./build/partdown-window $pd/gauge.partdown.sdn > build/window.txt 2>&1 || code=$?

@@ -1,0 +1,118 @@
+# Integrates the channels of a bound scene.
+#
+# Every channel has one degree of freedom and none acts on another: there is no
+# contact and no coupling. Times are cut at the start and end of every load and at
+# every motion key, so a load is constant within a step.
+
+use std.common.math.{math_abs}
+use engineering.simulation.scene.{Scene, Measure, Motion, find_body, find_torsion, find_motion}
+
+val VALUE_LIMIT = 12000
+
+pub struct Trace:
+    measure: Measure
+    # Empty when the profile leaves the family of this measurement out
+    values: [[f64]]
+
+pub struct SimRun:
+    times: [f64]
+    traces: [Trace]
+
+fn with_event(events: [f64], t: f64) -> [f64]:
+    var out: [f64] = []
+    var placed = false
+    for e in events:
+        if not placed and t <= e:
+            if t < e: out.push(t)
+            placed = true
+        out.push(e)
+    if not placed: out.push(t)
+    out
+
+pub fn sample_times(s: Scene) -> [f64]:
+    var events = [0.0, s.duration]
+    for l in s.loads:
+        if s.enabled.contains(if find_torsion(s.torsions, l.target).is_some(): "torsion" else: "rigid"):
+            events = with_event(with_event(events, l.start), l.finish)
+    if s.enabled.contains("motion"):
+        for m in s.motions:
+            for t in m.times: events = with_event(events, t)
+    var out: [f64] = []
+    var next = 0
+    var tick = 0
+    while next < events.len():
+        val t = (tick as f64) * s.dt
+        # A tick within rounding of an event is that event.
+        if math_abs(t - events[next]) <= t * 0.0000000000000009:
+            tick = tick + 1
+        elif t < events[next]:
+            out.push(t)
+            tick = tick + 1
+        else:
+            out.push(events[next])
+            next = next + 1
+    out
+
+fn load_at(s: Scene, target: text, t: f64) -> f64:
+    var sum = 0.0
+    for l in s.loads:
+        if l.target == target and l.start <= t and t < l.finish:
+            sum = sum + l.value
+    sum
+
+# m * a + k * q = steady + load. Without a spring the step is exact.
+fn channel(s: Scene, times: [f64], target: text, mass: f64, stiffness: f64, q0: f64, v0: f64, steady: f64) -> [f64]:
+    var q = q0
+    var v = v0
+    var out = [q]
+    for i in 1..times.len():
+        val dt = times[i] - times[i - 1]
+        val load = steady + load_at(s, target, (times[i] + times[i - 1]) / 2.0)
+        val a = (load - stiffness * q) / mass
+        if stiffness > 0.0 and s.integrator == "symplectic_euler":
+            v = v + a * dt
+            q = q + v * dt
+        else:
+            q = q + v * dt + 0.5 * a * dt * dt
+            v = v + 0.5 * (a + (load - stiffness * q) / mass) * dt
+        out.push(q)
+    out
+
+fn offset_at(m: Motion, t: f64) -> [f64]:
+    val last = m.times.len() - 1
+    if t >= m.times[last]: return m.offsets[last]
+    var i = 0
+    while m.times[i + 1] <= t: i = i + 1
+    val part = (t - m.times[i]) / (m.times[i + 1] - m.times[i])
+    var out: [f64] = []
+    for k in 0..3: out.push(m.offsets[i][k] + part * (m.offsets[i + 1][k] - m.offsets[i][k]))
+    out
+
+fn trace_values(s: Scene, m: Measure, times: [f64]) -> [[f64]]:
+    var out: [[f64]] = []
+    if m.family == "torsion":
+        val t = find_torsion(s.torsions, m.target).unwrap()
+        for q in channel(s, times, t.id, t.inertia, t.stiffness, t.angle, t.rate, 0.0): out.push([q])
+        return out
+    val b = find_body(s.bodies, m.target).unwrap()
+    if m.family == "motion":
+        val path = find_motion(s.motions, b.id).unwrap()
+        for t in times:
+            val moved = offset_at(path, t)
+            out.push([b.at[0] + moved[0], b.at[1] + moved[1], b.at[2] + moved[2]])
+        return out
+    for q in channel(s, times, b.id, b.mass, 0.0, b.at[b.axis], b.speed, b.mass * s.gravity[b.axis]):
+        out.push([if b.axis == 0: q else: b.at[0], if b.axis == 1: q else: b.at[1], if b.axis == 2: q else: b.at[2]])
+    out
+
+pub fn run_scene(s: Scene) -> Result<SimRun, text>:
+    val times = sample_times(s)
+    if times.len() * s.measures.len() > VALUE_LIMIT: return Err("{times.len()} samples of {s.measures.len()} measurements are more than {VALUE_LIMIT}")
+    var traces: [Trace] = []
+    for m in s.measures:
+        val values = if s.enabled.contains(m.family): trace_values(s, m, times) else: []
+        for row in values:
+            for n in row:
+                if n - n != 0.0: return Err("{m.id} left the range of numbers")
+        traces.push(Trace(measure: m, values: values))
+    Ok(SimRun(times: times, traces: traces))

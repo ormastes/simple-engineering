@@ -1,0 +1,88 @@
+# `sim` on the command line. Exit codes as in `partdown`: 0 done, 1 refused with a
+# reason, 2 the command line was not understood.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.serializer.{json_escape_string}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists, file_read_regular_no_follow_bounded}
+use engineering.partdown.graph.{Diagnostic}
+use engineering.simulation.scene.{FAMILIES, SUPPORTED, Scene, read_scene}
+use engineering.simulation.solve.{SimRun, run_scene, sample_times}
+
+pub struct SimOutcome:
+    code: i64
+    output: text
+
+val SOURCE_LIMIT = 65536
+
+val USAGE_LINES = [
+    "usage: sim capabilities",
+    "       sim check <file.sim.sdn> [--profile <name>]",
+    "       sim run <file.sim.sdn> [--profile <name>] [--out <new file.json>]"
+]
+
+fn usage(why: text) -> SimOutcome:
+    val lines = USAGE_LINES.join("\n")
+    SimOutcome(code: 2, output: "{why}\n{lines}")
+
+fn js(raw: text) -> text: "\"" + json_escape_string(raw) + "\""
+
+fn capability_lines() -> text:
+    var out: [text] = []
+    for f in FAMILIES: out.push(if SUPPORTED.contains(f): "{f}: available" else: "{f}: unavailable")
+    out.push("coupled physics and contact: unavailable")
+    out.join("\n")
+
+fn row_json(row: [f64]) -> text:
+    if row.len() == 1: return "{row[0]}"
+    val inside = row.map(\n: "{n}").join(",")
+    "[{inside}]"
+
+pub fn result_json(source: text, s: Scene, r: SimRun) -> text:
+    val physics = FAMILIES.map(\f: "{js(f)}:{s.enabled.contains(f)}").join(",")
+    val times = r.times.map(\t: "{t}").join(",")
+    var measured: [text] = []
+    for t in r.traces:
+        val m = t.measure
+        val unit = if m.quantity == "angle": "rad" else: "m"
+        val state = if t.values.len() == 0: "\"status\":\"disabled\",\"reason\":\"family disabled by selected profile\"" else: "\"status\":\"computed\",\"values\":[" + t.values.map(\row: row_json(row)).join(",") + "]"
+        measured.push("{js(m.id)}:\{\"target\":{js(m.target)},\"quantity\":\"{m.quantity}\",\"units\":\"{unit}\",\"frame\":\"world\",\"family\":\"{m.family}\",{state}\}")
+    val channels = measured.join(",")
+    "\{\"format\":\"simple-sim-result\",\"version\":1,\"name\":{js(s.name)},\"source_sha256\":\"{sha256_text(source)}\",\"profile\":{js(s.profile)},\"physics\":\{{physics}\},\"dt_s\":{s.dt},\"torsion_integrator\":\"{s.integrator}\",\"time_s\":[{times}],\"measurements\":\{{channels}\}\}\n"
+
+fn refused(path: text, d: Diagnostic) -> SimOutcome:
+    val step = if d.step == "": "" else: " (step {d.step})"
+    SimOutcome(code: 1, output: "{path}:{d.line}:{d.column}: error {d.id}: {d.message}{step}")
+
+pub fn run_sim(args: [text]) -> SimOutcome:
+    if args == ["capabilities"]: return SimOutcome(code: 0, output: capability_lines())
+    if args.len() < 2 or (args[0] != "check" and args[0] != "run"): return usage("sim needs a command and a file")
+    val path = args[1]
+    var profile = "reference"
+    var out = ""
+    var i = 2
+    while i < args.len():
+        if i + 1 >= args.len(): return usage("{args[i]} needs a value")
+        if args[i] == "--profile":
+            profile = args[i + 1]
+        elif args[i] == "--out" and args[0] == "run":
+            out = args[i + 1]
+            if out == "": return usage("--out needs a file name")
+        else: return usage("unknown option {args[i]}")
+        i = i + 2
+    val got = file_read_regular_no_follow_bounded(path, SOURCE_LIMIT)
+    if got.is_err(): return SimOutcome(code: 1, output: "error: cannot read {path}, or it is larger than 64 KiB")
+    val source = got.unwrap()
+    val bound = read_scene(source, profile)
+    if bound.is_err(): return refused(path, bound.unwrap_err())
+    val s = bound.unwrap()
+    val families = s.enabled.join(", ")
+    if args[0] == "check": return SimOutcome(code: 0, output: "{path}: profile {profile}, physics {families}, {sample_times(s).len()} samples\nok")
+    if out != "" and file_exists(out): return SimOutcome(code: 1, output: "error: {out} exists; results are never overwritten")
+    match run_scene(s):
+        case Err(why): SimOutcome(code: 1, output: "error: {why}")
+        case Ok(r):
+            val body = result_json(source, s, r)
+            if out == "": return SimOutcome(code: 0, output: body.trim())
+            # Creates the file or fails; it cannot replace one made meanwhile.
+            if not file_create_exclusive(out, body): return SimOutcome(code: 1, output: "error: cannot create {out}")
+            SimOutcome(code: 0, output: "{out}: {r.times.len()} samples, {r.traces.len()} measurements")

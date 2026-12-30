@@ -1,0 +1,140 @@
+# The dry rig: a carriage pushed along x, a shaft on a torsion spring and a platen
+# with a prescribed motion. Expected values are closed-form solutions, not output
+# of this program.
+#
+#   carriage  2 kg, 4 N over [0.35, 1.25)   x = max(t - 0.35, 0)^2 - max(t - 1.25, 0)^2
+#   shaft     0.5 kg m2, 8 N m/rad, 2 N m   angle = 0.25 (1 - cos 4t)
+use std.spec
+use std.common.math.special.{cos_f64}
+use std.common.math.{math_abs}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_delete}
+use engineering.simulation.scene.{Scene, read_scene}
+use engineering.simulation.solve.{SimRun, run_scene, sample_times}
+use engineering.simulation.commands.{run_sim, result_json}
+
+val RIG = "test/fixtures/simulation/fixture_rig.sim.sdn"
+
+fn rig() -> text: file_read_text(RIG)
+
+fn scene(source: text, profile: text) -> Scene: read_scene(source, profile).unwrap()
+
+fn solved(profile: text) -> SimRun: run_scene(scene(rig(), profile)).unwrap()
+
+# The diagnostic of a scene that must be refused.
+fn why(source: text, profile: text) -> text:
+    match read_scene(source, profile):
+        case Ok(_): "accepted"
+        case Err(d): "{d.id} {d.line} {d.message}"
+
+fn after(t: f64, start: f64) -> f64:
+    if t > start: (t - start) * (t - start) else: 0.0
+
+fn carriage_error(r: SimRun) -> f64:
+    var worst = 0.0
+    for i in 0..r.times.len():
+        val gap = math_abs(r.traces[0].values[i][0] - (after(r.times[i], 0.35) - after(r.times[i], 1.25)))
+        if gap > worst:
+            worst = gap
+    worst
+
+fn shaft_error(r: SimRun) -> f64:
+    var worst = 0.0
+    for i in 0..r.times.len():
+        val gap = math_abs(r.traces[1].values[i][0] - 0.25 * (1.0 - cos_f64(4.0 * r.times[i])))
+        if gap > worst:
+            worst = gap
+    worst
+
+describe "simulation of the dry rig":
+    it "follows the exact pulse solution in both profiles":
+        assert_true(carriage_error(solved("reference")) < 0.0000000001)
+        assert_true(carriage_error(solved("preview")) < 0.0000000001)
+
+    it "approaches the exact spring solution with the shorter step":
+        val fine = shaft_error(solved("reference"))
+        val coarse = shaft_error(solved("preview"))
+        assert_true(fine < 0.001)
+        assert_true(coarse < 0.07)
+        assert_true(fine < coarse)
+
+    it "cuts the steps at every load edge and motion key":
+        val times = sample_times(scene(rig(), "preview"))
+        expect(times.len()).to_equal(23)
+        expect(sample_times(scene(rig(), "reference")).len()).to_equal(201)
+        assert_true(times.contains(0.35))
+        assert_true(times.contains(1.25))
+        expect(times[22]).to_equal(2.0)
+        var rising = true
+        for i in 1..times.len():
+            if times[i] <= times[i - 1]:
+                rising = false
+        assert_true(rising)
+
+    it "moves the platen as prescribed and holds the last offset":
+        val rows = solved("reference").traces[2].values
+        assert_true(math_abs(rows[40][0] - 0.1) < 0.000000001)
+        expect(rows[200][0]).to_equal(0.2)
+        expect(rows[200][2]).to_equal(0.2)
+
+    it "marks the measurements of a family that is off":
+        val r = solved("motion_only")
+        expect(r.traces[0].values.len()).to_equal(0)
+        expect(r.traces[1].values.len()).to_equal(0)
+        assert_true(r.traces[2].values.len() > 0)
+        val json = result_json(rig(), scene(rig(), "motion_only"), r)
+        expect(json).to_contain("\"carriage_position\":\{\"target\":\"carriage\",\"quantity\":\"position\",\"units\":\"m\",\"frame\":\"world\",\"family\":\"rigid\",\"status\":\"disabled\"")
+        expect(json).to_contain("\"liquid\":false")
+
+    it "adds gravity, a start speed and loads that overlap, on another axis":
+        val falling = "format: \"simple-sim\"\nversion: 1\nunits: \"SI\"\nup_axis: \"z\"\ngravity: [0.0, 0.0, -10.0]\nrun:\n  duration: 1.0\nprofiles:\n  reference:\n    dt: 0.3\n    integrator: \"velocity_verlet\"\n    physics:\n      rigid: true\nsteps:\n  - id: ball\n    body:\n      mode: \"dynamic\"\n      shape:\n        sphere:\n          radius: 0.1\n      pose:\n        position: [0.0, 0.0, 0.2]\n      mass: 2.0\n      axis: \"z\"\n      initial_velocity: 3.0\n  - id: lift\n    force:\n      target: \"ball\"\n      frame: \"world\"\n      vector: [0.0, 0.0, 4.0]\n      time: [0.0, 1.0]\n  - id: more\n    force:\n      target: \"ball\"\n      frame: \"world\"\n      vector: [0.0, 0.0, 6.0]\n      time: [0.5, 1.0]\n  - id: height\n    measure:\n      target: \"ball\"\n      quantity: \"position\"\n      frame: \"world\"\n"
+        val r = run_scene(scene(falling, "reference")).unwrap()
+        val last = r.traces[0].values[r.times.len() - 1]
+        # a = -8 for 0.5 s, then -5 with both forces
+        # after 0.5 s: v = -1, z = 0.2 + 1.5 - 1 = 0.7; after 1 s: z = 0.7 - 0.5 - 0.625
+        assert_true(math_abs(last[2] + 0.425) < 0.0000000001)
+        expect(last[0]).to_equal(0.0)
+
+describe "scenes that are refused":
+    it "refuses a profile with physics it cannot compute":
+        expect(why(rig(), "liquid_check")).to_equal("SIM-CAPABILITY 1 profile liquid_check enables physics this build cannot compute: liquid")
+
+    it "names the line of a step with a bad value":
+        expect(why(rig().replace("mass: 2.0", "mass: -2.0"), "reference")).to_equal("SIM-ARGUMENT 26 carriage.mass must be greater than zero")
+
+    it "refuses targets, axes, windows and operations it does not know":
+        expect(why(rig().replace("target: \"carriage\", frame: \"world\", vector", "target: \"cart\", frame: \"world\", vector"), "reference")).to_contain("no body named \"cart\"")
+        expect(why(rig().replace("[4.0, 0.0, 0.0]", "[4.0, 1.0, 0.0]"), "reference")).to_contain("leaves the axis x")
+        expect(why(rig().replace("[0.35, 1.25]", "[1.25, 0.35]"), "reference")).to_contain("start before an end")
+        expect(why(rig().replace("[0.35, 1.25]", "[0.35, 2.25]"), "reference")).to_contain("inside the run")
+        expect(why(rig().replace("    torque:", "    couple:"), "reference")).to_contain("couple is not supported")
+        expect(why(rig().replace("- id: shaft_load", "- id: shaft"), "reference")).to_contain("used twice")
+
+    it "refuses a spring step that would grow without bound":
+        # The spring has omega = 4 rad/s, so the limit is dt = 0.25.
+        expect(why(rig().replace("dt: 0.01", "dt: 0.26"), "reference")).to_contain("SIM-STEP")
+        assert_true(read_scene(rig().replace("dt: 0.01", "dt: 0.25"), "reference").is_ok())
+
+    it "checks the profiles that were not chosen":
+        expect(why(rig().replace("dt: 0.1", "dt: -0.1"), "reference")).to_contain("SIM-PROFILE")
+        expect(why(rig().replace("liquid: true", "plasma: true"), "reference")).to_contain("does not support plasma")
+        expect(why(rig().replace("velocity_verlet", "magic"), "preview")).to_contain("integrator must be one of")
+
+describe "the sim command":
+    it "tells refusal from a command line it does not understand":
+        expect(run_sim(["check", RIG]).code).to_equal(0)
+        expect(run_sim(["check", RIG, "--profile", "liquid_check"]).code).to_equal(1)
+        expect(run_sim(["check", "no/such.sim.sdn"]).code).to_equal(1)
+        expect(run_sim(["check", RIG, "--out", "x.json"]).code).to_equal(2)
+        expect(run_sim([]).code).to_equal(2)
+
+    it "never overwrites a file":
+        val out = "build/dry_rig_spec.json"
+        file_delete(out)
+        expect(run_sim(["run", RIG, "--out", out]).code).to_equal(0)
+        expect(file_read_text(out)).to_contain("\"status\":\"computed\"")
+        assert_true(file_write(out, "mine"))
+        val done = run_sim(["run", RIG, "--out", out])
+        expect(file_read_text(out)).to_equal("mine")
+        file_delete(out)
+        expect(done.code).to_equal(1)
+        expect(done.output).to_contain("never overwritten")
