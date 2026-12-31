@@ -60,7 +60,7 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 
 ## The geometry program
 
-`fillet`, `bevel`, `import`, `check --geometry` and drawings of assemblies need `partdown-geometry`, a separate optional program built on Open CASCADE. Everything else works without it and never starts it. For Linux x86-64 it is a file of its own in the [pre-releases](https://github.com/ormastes/simple-engineering/releases) from 0.1.0-pre.2 on, with a README that tells how to use it. There is none for Windows yet. Or build it once (git, cmake, clang and, on Linux, lld; a few minutes and about 60 MB):
+`fillet`, `bevel`, `import`, `check --geometry` and drawings of assemblies need `partdown-geometry`, a separate optional program built on Open CASCADE. Everything else works without it and never starts it. For Linux x86-64 it is a file of its own in the [pre-releases](https://github.com/ormastes/simple-engineering/releases) from 0.1.0-pre.2 on, and for Windows x86-64 from 0.1.0-pre.3 on, with a README that tells how to use it. Or build it once (git, cmake, clang and, on Linux, lld; on Windows in Git Bash with ninja and llvm-mingw; a few minutes and about 60 MB):
 
 ```sh
 sh scripts/build_geometry.shs build/geometry-work ~/.local/partdown-geometry
@@ -129,7 +129,7 @@ On macOS arm64, 2026-12-30, Open CASCADE 8.0.2 read a drawn L-shaped part with a
 
 The window opened on the plate on macOS arm64, 2026-12-30, and followed a change that another program saved. With the drawing by Engine2D and Engine3D it was opened again on 2026-12-31 and ran without an error, but the screen was off or locked, so only its pictures written to files have been looked at. Its clicks, drags and keys are tested without a window; nobody has used it by hand yet, and it was not opened on Linux.
 
-Each build also unpacks the Linux package in a clean Ubuntu 24.04 without network and runs `check`, `build`, `preview` and `new` there. The Windows package is unpacked on the machine that built it and does the same with only the folders of Windows on the path. Not checked: other CAD programs, printers and slicers, other versions of Windows, and the window and the geometry program on Windows.
+Each build also unpacks the Linux package in a clean Ubuntu 24.04 without network and runs `check`, `build`, `preview` and `new` there. The Windows package is unpacked on the machine that built it and does the same with only the folders of Windows on the path. Not checked: other CAD programs, printers and slicers, other versions of Windows, and the window on Windows.
 
 ## Speed
 

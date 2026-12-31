@@ -73,6 +73,10 @@
 #include <XSControl_WorkSession.hxx>
 #include <gp_Circ.hxx>
 #include <gp_Pln.hxx>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -256,7 +260,7 @@ static void write_step(const Body& b, const std::string& path, const std::string
 static void write_mesh(const Body& b, const std::string& path, double tolerance) {
     BRepMesh_IncrementalMesh mesher(b.shape, tolerance, false, 0.35);
     if (!mesher.IsDone()) throw Refusal{"", "the solid could not be meshed"};
-    std::ofstream out(path); out.precision(6); out << std::fixed;
+    std::ofstream out(path, std::ios::binary); out.precision(6); out << std::fixed;
     for (int i = 1; i <= b.faces.Extent(); i++) {
         TopLoc_Location place; auto t = BRep_Tool::Triangulation(TopoDS::Face(b.faces(i)), place);
         if (t.IsNull()) throw Refusal{"", "the face " + b.names[i - 1] + " could not be meshed"};
@@ -446,6 +450,10 @@ static void report(const Body& b) {
 }
 
 int main(int n, char** a) {
+#ifdef _WIN32
+    // The same bytes on every system. geometry.rc makes the words and paths UTF-8.
+    _setmode(_fileno(stdout), _O_BINARY); _setmode(_fileno(stderr), _O_BINARY);
+#endif
     std::string verb = n > 1 ? a[1] : "";
     if (verb == "version" && n == 2) { printf("partdown-geometry 1\nOpen CASCADE %s\n", OCC_VERSION_COMPLETE); return 0; }
     if (!((verb == "run" || verb == "measure") && n == 3) && !(verb == "draw" && n >= 4)) { fprintf(stderr, "usage: partdown-geometry version | run <job file> | measure <file.step> | draw <file.step> views|x <mm>|y <mm>\n"); return 2; }

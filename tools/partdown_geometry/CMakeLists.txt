@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 project(partdown_geometry CXX)
+if(WIN32)
+  enable_language(RC)
+  set(windows_files geometry.rc)
+endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Its version file accepts only the exact version.
@@ -7,11 +11,12 @@ find_package(OpenCASCADE REQUIRED)
 if(OpenCASCADE_VERSION VERSION_LESS 8.0)
   message(FATAL_ERROR "Open CASCADE 8.0 or newer is needed, found ${OpenCASCADE_VERSION}")
 endif()
-add_executable(partdown-geometry geometry.cpp)
+add_executable(partdown-geometry geometry.cpp ${windows_files})
 target_include_directories(partdown-geometry PRIVATE ${OpenCASCADE_INCLUDE_DIR})
 target_link_directories(partdown-geometry PRIVATE ${OpenCASCADE_LIBRARY_DIR})
 target_link_libraries(partdown-geometry PRIVATE TKDESTEP TKDE TKXSBase TKFillet TKMesh TKHLR TKTopAlgo TKShHealing TKPrim TKBool TKBO TKGeomAlgo TKGeomBase TKBRep TKG3d TKG2d TKMath TKernel)
 # The libraries stand in ../lib, where anyone can put their own build of them.
+# Windows looks for them beside the program instead.
 if(APPLE)
   set(own_libraries "@loader_path/../lib")
 else()

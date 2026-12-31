@@ -1,38 +1,60 @@
 #!/bin/sh
-# Packs the geometry program for Linux and the source of its libraries.
+# Packs the geometry program for the system it runs on and, on Linux, the source
+# of its libraries, which is the same for both.
 #
 # usage: sh scripts/package_geometry.shs <install folder> <Open CASCADE source> <version> <new out folder>
 set -eu
 [ $# -eq 4 ] || { echo "usage: $0 <install folder> <Open CASCADE source> <version> <new out folder>" >&2; exit 2; }
 built=$1; source=$2; version=$3; out=$4
-name=partdown-geometry-$version-linux-x86_64
+case "$(uname -s)" in
+Linux) system=linux title="Linux x86-64" ;;
+MINGW*|MSYS*) system=windows title="Windows x86-64" ;;
+*) echo "ERROR: packed on Linux and Windows only" >&2; exit 2 ;;
+esac
+name=partdown-geometry-$version-$system-x86_64
 mkdir "$out" "$out/$name" "$out/$name/examples"
-cp -R -P "$built/bin" "$built/lib" "$built/licenses" "$out/$name/"
+cp -R -P "$built/bin" "$built/licenses" "$out/$name/"
+[ "$system" = windows ] || cp -R -P "$built/lib" "$out/$name/"
 cp LICENSE "$out/$name/"
 cp test/fixtures/partdown/rounded.partdown.sdn "$out/$name/examples/"
 newest() { find "$out/$name/bin" "$out/$name/lib" -type f -exec cat {} + | grep -aoE "$1_[0-9]+(\.[0-9]+)+" | sort -t_ -k2 -Vu | tail -n 1; }
-glibc=$(newest GLIBC); cxx=$(newest GLIBCXX)
-[ -n "$glibc" ] && [ -n "$cxx" ] || { echo "ERROR: cannot tell the system libraries that the program needs" >&2; exit 1; }
+if [ "$system" = windows ]; then
+  libraries=bin
+  use='  set PARTDOWN_GEOMETRY=%CD%\bin\partdown-geometry.exe
+  simple-engineering partdown build examples\rounded.partdown.sdn --out rounded.step'
+  needs="Those are the lines for cmd. Use the workbench of the same version. Tried on
+Windows Server 2025 only. The program is not signed, so Windows may warn."
+else
+  libraries=lib
+  use='  export PARTDOWN_GEOMETRY=$PWD/bin/partdown-geometry
+  simple-engineering partdown build examples/rounded.partdown.sdn --out rounded.step'
+  glibc=$(newest GLIBC); cxx=$(newest GLIBCXX)
+  [ -n "$glibc" ] && [ -n "$cxx" ] || { echo "ERROR: cannot tell the system libraries that the program needs" >&2; exit 1; }
+  needs="Use the workbench of the same version. Needs glibc ${glibc#GLIBC_} and libstdc++ with
+$cxx or newer (built on Ubuntu 24.04)."
+fi
 occt=open-cascade-$(git -C "$source" describe --tags --exact-match)-source.tar.gz
 cat > "$out/$name/README.txt" <<EOF
-The geometry program of Simple Engineering $version for Linux x86-64: a pre-release
+The geometry program of Simple Engineering $version for $title: a pre-release
 
 Optional. With it the workbench builds fillets and bevels, imports STEP files,
 measures bodies a second time (check --geometry) and draws whole assemblies.
 Unpack it anywhere and name the program:
 
-  export PARTDOWN_GEOMETRY=\$PWD/bin/partdown-geometry
-  simple-engineering partdown build examples/rounded.partdown.sdn --out rounded.step
+$use
 
-Use the workbench of the same version. Needs glibc ${glibc#GLIBC_} and libstdc++ with
-$cxx or newer (built on Ubuntu 24.04).
+$needs
 
 The program is part of simple-engineering (Apache-2.0, LICENSE), built from
 $(git rev-parse HEAD).
-The libraries in lib/ are Open CASCADE Technology under the LGPL 2.1 with its
+The TK libraries in $libraries/ are Open CASCADE Technology under the LGPL 2.1 with its
 exception; see licenses/. Their source is $occt,
 published beside this file. You can replace them with your own build.
 EOF
+if [ "$system" = windows ]; then
+  (cd "$out" && /c/Windows/System32/tar.exe -a -cf "$name.zip" "$name" && sha256sum "$name.zip" > "$name.zip.sha256")
+  echo "$out/$name.zip"; exit 0
+fi
 tar -C "$out" --owner=0 --group=0 --numeric-owner -czf "$out/$name.tar.gz" "$name"
 git -C "$source" archive --format=tar.gz --prefix="${occt%.tar.gz}/" -o "$(cd "$out" && pwd -P)/$occt" HEAD
 (cd "$out" && for f in "$name.tar.gz" "$occt"; do sha256sum "$f" > "$f.sha256"; done)

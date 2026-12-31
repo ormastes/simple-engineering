@@ -14,6 +14,15 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT; mkdir "$dir/tmp"
 TMPDIR=$dir/tmp; export TMPDIR
 checked=0
+# stand_in <file> <commands for sh> <commands for cmd>: a program that is only
+# pretended. Prints its name; Windows starts no shell script.
+stand_in() {
+  case "$(uname -s)" in
+  MINGW*|MSYS*) printf '@echo off\r\n%b\r\n' "$3" > "$1.cmd"; echo "$1.cmd" ;;
+  *) printf '#!/bin/sh\n%b\n' "$2" > "$1"; chmod 755 "$1"; echo "$1" ;;
+  esac
+}
+native() { if command -v cygpath > /dev/null; then cygpath -w "$1" | sed 's/\\/\\\\/g'; else echo "$1"; fi; }
 bad() { echo "FAIL - $1" >&2; exit 1; }
 part() { # part <file> <steps in SDN>: the plate with more steps
   { cat <<'EOF'
@@ -85,8 +94,8 @@ checked=$((checked + 1))
 
 # What was exported and read again is the same solid, twice the same file.
 export PARTDOWN_GEOMETRY="$program"
-"$bench" partdown build "$dir/rim.partdown.sdn" --out "$dir/rim.step" --out "$dir/rim.stl" --out "$dir/rim.3mf" --out "$dir/rim.glb" > /dev/null
-"$bench" partdown build "$dir/rim.partdown.sdn" --out "$dir/rim2.step" > /dev/null
+"$bench" partdown build "$dir/rim.partdown.sdn" --out "$dir/rim.step" --out "$dir/rim.stl" --out "$dir/rim.3mf" --out "$dir/rim.glb" > "$dir/out" || { cat "$dir/out" >&2; bad "the four files are not built"; }
+"$bench" partdown build "$dir/rim.partdown.sdn" --out "$dir/rim2.step" > "$dir/out" || { cat "$dir/out" >&2; bad "the STEP file is not built twice"; }
 cmp "$dir/rim.step" "$dir/rim2.step" || bad "the STEP file changes from run to run"
 holds "$dir/rim.stl" 11279.962 4
 checked=$((checked + 2))
@@ -163,8 +172,8 @@ said 'is not installed'
 if "$bench" partdown preview "$dir/set/all.partdown.sdn" --view sketch --out "$dir/none.svg" > "$dir/out"; then bad "an assembly has a sketch"; fi
 # The view makes each shape once: opening asks for the lever and the cover,
 # reading again asks for nothing.
-printf '#!/bin/sh\necho x >> "%s/count"\nexec "%s" "$@"\n' "$dir" "$program" > "$dir/counts"; chmod 755 "$dir/counts"
-PARTDOWN_GEOMETRY=$dir/counts "$bench" partdown view "$dir/set/all.partdown.sdn" --do "reload reload" --out "$dir/all.ppm" > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly is not read again"; }
+counts=$(stand_in "$dir/counts" "echo x >> \"$dir/count\"\nexec \"$program\" \"\$@\"" "echo x>> \"$(native "$dir/count")\"\r\n\"$(native "$program")\" %*")
+PARTDOWN_GEOMETRY=$counts "$bench" partdown view "$dir/set/all.partdown.sdn" --do "reload reload" --out "$dir/all.ppm" > "$dir/out" || { cat "$dir/out" >&2; bad "the assembly is not read again"; }
 [ "$(grep -c x "$dir/count")" = 2 ] || bad "the program was started $(grep -c x "$dir/count") times for two shapes"
 checked=$((checked + 1))
 sed -i.bak 's/size: 2}/size: 50}/' "$dir/set/lever.partdown.sdn"
@@ -186,13 +195,13 @@ sed 's/rim.step/junk.step/' "$dir/taken.partdown.sdn" > "$dir/junky.partdown.sdn
 refused junky 'STEP file'
 
 # A program that dies or is not there is a refusal; plain parts never ask it.
-printf '#!/bin/sh\nkill -SEGV $$\n' > "$dir/dies"; chmod 755 "$dir/dies"
+dies=$(stand_in "$dir/dies" 'kill -SEGV $$' 'exit /b 139')
 cp "$dir/rim.partdown.sdn" "$dir/lone.partdown.sdn"
-good=$program; program=$dir/dies; refused lone 'stopped without an answer'
+good=$program; program=$dies; refused lone 'stopped without an answer'
 program=$dir/not-there; refused lone 'is not installed'
-printf '#!/bin/sh\ntouch "%s/asked"\n' "$dir" > "$dir/spy"; chmod 755 "$dir/spy"
-PARTDOWN_GEOMETRY=$dir/spy "$bench" partdown check "$dir/rim.partdown.sdn" > /dev/null
-PARTDOWN_GEOMETRY=$dir/spy "$bench" partdown build "$dir/plain.partdown.sdn" --out "$dir/plain.step" > /dev/null
+spy=$(stand_in "$dir/spy" "touch \"$dir/asked\"" "echo x> \"$(native "$dir/asked")\"")
+PARTDOWN_GEOMETRY=$spy "$bench" partdown check "$dir/rim.partdown.sdn" > /dev/null
+PARTDOWN_GEOMETRY=$spy "$bench" partdown build "$dir/plain.partdown.sdn" --out "$dir/plain.step" > /dev/null
 [ ! -e "$dir/asked" ] || bad "the program was started without need"
 program=$good; checked=$((checked + 1))
 
