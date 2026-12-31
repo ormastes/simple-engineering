@@ -89,7 +89,7 @@ The text is the only editable copy. `edit` replaces the characters of one value 
 
 `src/window/main.spl` is a program of its own for one file. For a part it shows the text, the sketch with its dimensions and the body, all of the same revision. For an assembly it shows the text, the joints that turn and the placed parts.
 
-The picture is a list of DrawIR commands that carry the names of the edges and values. Engine2D paints them, and Engine3D draws the shaded body as one image among them. Both are used through their software renderers, so no graphics driver is needed. The full DrawIR executor of the library is not used: compiling it was stopped at 24 GB of memory. The part of it that is needed here is in `src/engineering/partdown/canvas.spl`. A test compares the drawn body with what a click finds.
+The picture is a list of DrawIR commands that carry the names of the edges and values. Engine2D paints them, and Engine3D draws the shaded body as one image among them. Both are used through their software renderers, so no graphics driver is needed. The full DrawIR executor of the library is not used: compiling it was stopped at 24 GB of memory. The part of it that is needed here is in `src/engineering/partdown/canvas.spl`. After checking corner handles, a sketch click replays the edge strokes into one pixel in Engine2D. The last painted edge wins. A miss still selects the nearest curve within seven pixels. A test compares the drawn body with what a click finds.
 
 | Do | What happens |
 |---|---|

@@ -734,6 +734,15 @@ class LinkedView:
     fn edge_at(x: i64, y: i64) -> Edge?:
         val f = self.fit()
         if f.is_none(): return None
+        # Rebuild just the edge layer. A headless edit can precede the
+        # first frame, and a retained frame may belong to an older revision.
+        val strokes = Canvas.blank(1, 1, PAPER)
+        strokes.clip_to(self.sketch())
+        self.draw_edges(strokes, f.unwrap(), self.picture)
+        val hit = strokes.path_at(x, y)
+        if hit != "":
+            for e in self.picture.edges:
+                if e.name == hit: return Some(e)
         var best: Edge? = None
         var nearest = 7.0
         for e in self.picture.edges:
@@ -1035,6 +1044,14 @@ class LinkedView:
         val lines = self.value_lines()
         for i in 0..lines.len(): c.write(ids[i], 4 + 6 * self.dots(), a.y + 4 + (i + 1) * self.row(), lines[i], if self.selected == ids[i]: MARK else: INK, self.dots())
 
+    fn draw_edges(c: Canvas, f: Fit, now: Picture):
+        for e in now.edges:
+            val on = self.selected != "" and part_matches(e.name, self.selected)
+            val color = if on: MARK else: INK
+            if e.radius == 0:
+                c.path(e.name, ([e.a] + e.bend + [e.b]).map(\p: spot(f, p)), color, if on: 3 else: 2)
+            else: put_circle(c, f, e, color, if on: 3 else: 2)
+
     me draw_sketch(c: Canvas):
         val a = self.sketch()
         if a.w <= 0: return
@@ -1051,12 +1068,7 @@ class LinkedView:
                         case Shape.Label(at, _, value): c.write("sizes", across(f, at), down(f, at) - 7 * self.dots(), value, FAINT, self.dots())
                         case _: pass_do_nothing
         else: c.write("sketch", a.x + 8, a.y + 8, "no sketch yet: B rectangle, O circle, P outline", FAINT, self.dots())
-        for e in now.edges:
-            val on = self.selected != "" and part_matches(e.name, self.selected)
-            val color = if on: MARK else: INK
-            if e.radius == 0:
-                c.path(e.name, ([e.a] + e.bend + [e.b]).map(\p: spot(f, p)), color, if on: 3 else: 2)
-            else: put_circle(c, f, e, color, if on: 3 else: 2)
+        self.draw_edges(c, f, now)
         for e in now.edges:
             if e.corner != "": c.fill(e.corner, Area(x: across(f, e.a) - 3, y: down(f, e.a) - 3, w: 7, h: 7), if e.corner == self.selected: MARK else: INK)
         self.draw_rules(c, f, now)
