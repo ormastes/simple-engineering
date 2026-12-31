@@ -5,6 +5,7 @@
 use std.spec
 use engineering.core.units.{LengthUnit}
 use engineering.partdown.quantity.{Grid, as_length, quantity_text}
+use engineering.partdown.tokens.{QUOTED_WORD, tokenize, is_name}
 use engineering.partdown.expression.{Scope, empty_scope, NATIVE_UNITS, read_expression, evaluate}
 
 fn worked(source: text) -> text:
@@ -22,7 +23,43 @@ fn length_of(source: text, unit: LengthUnit, nearest: bool) -> text:
     if got.is_err(): return got.unwrap_err()
     "{got.unwrap().nm}"
 
+fn words_of(source: text) -> text:
+    val got = tokenize(source, 1)
+    if got.is_err():
+        val e = got.unwrap_err()
+        return "{e.line}:{e.column} {e.message}"
+    var out: [text] = []
+    for t in got.unwrap(): out.push("{t.line}:{t.column}{if t.kind == QUOTED_WORD: "q" else: " "}{t.value}")
+    out.join("|")
+
+describe "partdown words":
+    it "count characters, not bytes":
+        expect(words_of("1.5e-3 + é")).to_equal("1:10 unexpected character é")
+        expect(words_of("name \"Plätte é\" x2")).to_equal("1:1 name|1:6qPlätte é|1:17 x2|1:19 ")
+        expect(words_of("a // é\nb..c")).to_equal("1:1 a|2:1 b|2:2 ..|2:4 c|2:5 ")
+    it "are the same in long text":
+        val short = "w2 = 1.5e+3 / 4.x \"a\\\"b\" 2..3 // end"
+        val long = short + " ".repeat(300)
+        expect(words_of(short)).to_start_with("1:1 w2|1:4 =|1:6 1.5e+3|1:13 /|1:15 4|1:16 .|1:17 x|1:19qa\"b|1:26 2|1:27 ..|1:29 3|")
+        expect(words_of(long).replace("1:337 ", "")).to_equal(words_of(short).replace("1:37 ", ""))
+    it "that are wrong name their place":
+        expect(words_of("a \"b")).to_equal("1:3 text is not closed")
+        expect(words_of("a \"b\nc\"")).to_equal("1:3 text is not closed on its line")
+        expect(words_of("a \"\\n\"")).to_equal("1:3 unknown escape in text")
+
+    it "are names only of plain letters, digits and _":
+        for good in ["a", "_x9", "Z", "n".repeat(64)]: expect(is_name(good)).to_equal(true)
+        for bad in ["", "9a", "a-b", "é", "aé", "a b", "n".repeat(65)]: expect(is_name(bad)).to_equal(false)
+
 describe "partdown expressions":
+    it "gives whole and other values the same rules":
+        expect(worked("7 / 2 + 1 / 2")).to_start_with("4")
+        expect(worked("-7 / 7")).to_start_with("-1")
+        expect(worked("7 / -2")).to_start_with("-3.5")
+        expect(worked("0 / 5")).to_start_with("0")
+        expect(worked("width / 2 + 1")).to_start_with("33")
+        expect(worked("5000000000000000000 + 1")).to_equal("syntax: too many digits: 5000000000000000000")
+        expect(worked("900000000000000000 * 9 + 900000000000000000 * 9")).to_equal("value: the value is out of range")
     it "keeps values exact":
         expect(worked("width / 4")).to_start_with("16")
         expect(worked("2 + 3 * 4")).to_start_with("14")

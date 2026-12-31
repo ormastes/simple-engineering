@@ -1,5 +1,6 @@
 # Words of Partdown source and of expression text, with their positions.
 
+use engineering.core.slices.{part}
 
 # Kinds of words. Numbers and no enum: they are compared for every word of a
 # file, and a value of an enum is an object of its own.
@@ -22,8 +23,6 @@ struct SourceError:
 
 val TOKEN_LIMIT = 200000
 
-fn code_of(c: text) -> i64: c.char_code_at(0)
-
 fn is_digit(n: i64) -> bool: n >= 48 and n <= 57
 
 fn is_name_start(n: i64) -> bool:
@@ -31,10 +30,11 @@ fn is_name_start(n: i64) -> bool:
 
 pub fn is_name(raw: text) -> bool:
     if raw == "" or raw.len() > 64: return false
-    val codes = characters(raw).map(\c: code_of(c))
-    if not is_name_start(codes[0]): return false
-    for c in codes:
-        if not is_name_start(c) and not is_digit(c): return false
+    var first = true
+    for c in raw.chars():
+        val code = c.char_code_at(0)
+        if not is_name_start(code) and (first or not is_digit(code)): return false
+        first = false
     true
 
 pub fn characters(source: text) -> [text]:
@@ -46,18 +46,29 @@ pub fn characters(source: text) -> [text]:
 fn is_symbol(n: i64) -> bool:
     (n >= 40 and n <= 47) or (n >= 58 and n <= 62) or n == 64 or n == 91 or n == 93 or n == 123 or n == 125 or n == 34 or n == 35 or n == 38
 
+# A cut may read the text from its start, so only short text is cut directly.
+val SHORT_TEXT = 256
+
+# The text of the characters from i up to j. Plain text is short and all ASCII.
+fn word_of(source: text, chars: [text], plain: bool, i: i64, j: i64) -> text:
+    if plain: part(source, i, j) else: chars.slice(i, j).join("")
+
 # `first_line` places errors of text that stands inside a larger file.
 pub fn tokenize(source: text, first_line: i64) -> Result<[Token], SourceError>:
-    val chars = characters(source)
-    val n = chars.len()
     var codes: [i64] = []
-    for c in chars: codes.push(code_of(c))
+    var plain = true
+    for c in source.chars():
+        val code = c.char_code_at(0)
+        if code > 127: plain = false
+        codes.push(code)
+    val n = codes.len()
+    if n > SHORT_TEXT: plain = false
+    val chars: [text] = if plain: [] else: characters(source)
     var out: [Token] = []
     var i = 0
     var line = first_line
     var start = 0
     while i < n:
-        val c = chars[i]
         val column = i - start + 1
         val code = codes[i]
         if code == 10:
@@ -69,49 +80,53 @@ pub fn tokenize(source: text, first_line: i64) -> Result<[Token], SourceError>:
             i = i + 1
             continue
         if out.len() >= TOKEN_LIMIT: return Err(SourceError(message: "more than {TOKEN_LIMIT} words", line: line, column: column))
-        if code == 47 and i + 1 < n and chars[i + 1] == "/":
-            while i < n and chars[i] != "\n": i = i + 1
+        val next = if i + 1 < n: codes[i + 1] else: 0
+        if code == 47 and next == 47:
+            while i < n and codes[i] != 10: i = i + 1
             continue
         var j = i
         if is_name_start(code):
             while j < n and (is_name_start(codes[j]) or is_digit(codes[j])): j = j + 1
-            out.push(Token(kind: NAME_WORD, value: chars.slice(i, j).join(""), line: line, column: column))
+            out.push(Token(kind: NAME_WORD, value: word_of(source, chars, plain, i, j), line: line, column: column))
             i = j
             continue
         if is_digit(code):
             while j < n and is_digit(codes[j]): j = j + 1
             # Two points are a range, so a fraction needs a digit after its point.
-            if j + 1 < n and chars[j] == "." and is_digit(codes[j + 1]):
+            if j + 1 < n and codes[j] == 46 and is_digit(codes[j + 1]):
                 j = j + 1
                 while j < n and is_digit(codes[j]): j = j + 1
-            if j < n and (chars[j] == "e" or chars[j] == "E"):
+            # e or E, a sign, digits
+            if j < n and (codes[j] == 101 or codes[j] == 69):
                 var k = j + 1
-                if k < n and (chars[k] == "+" or chars[k] == "-"):
+                if k < n and (codes[k] == 43 or codes[k] == 45):
                     k = k + 1
                 if k < n and is_digit(codes[k]):
                     while k < n and is_digit(codes[k]): k = k + 1
                     j = k
-            out.push(Token(kind: NUMBER_WORD, value: chars.slice(i, j).join(""), line: line, column: column))
+            out.push(Token(kind: NUMBER_WORD, value: word_of(source, chars, plain, i, j), line: line, column: column))
             i = j
             continue
         if code == 34:
             var value: [text] = []
             j = i + 1
-            while j < n and chars[j] != "\"":
-                if chars[j] == "\n": return Err(SourceError(message: "text is not closed on its line", line: line, column: column))
-                if chars[j] == "\\" and j + 1 < n:
+            # 34 is a quote, 92 a backslash.
+            while j < n and codes[j] != 34:
+                if codes[j] == 10: return Err(SourceError(message: "text is not closed on its line", line: line, column: column))
+                if codes[j] == 92 and j + 1 < n:
                     j = j + 1
-                    if chars[j] != "\"" and chars[j] != "\\": return Err(SourceError(message: "unknown escape in text", line: line, column: column))
-                value.push(chars[j])
+                    if codes[j] != 34 and codes[j] != 92: return Err(SourceError(message: "unknown escape in text", line: line, column: column))
+                value.push(word_of(source, chars, plain, j, j + 1))
                 j = j + 1
             if j >= n: return Err(SourceError(message: "text is not closed", line: line, column: column))
             out.push(Token(kind: QUOTED_WORD, value: value.join(""), line: line, column: column))
             i = j + 1
             continue
-        if code == 46 and i + 1 < n and chars[i + 1] == ".":
+        if code == 46 and next == 46:
             out.push(Token(kind: SYMBOL_WORD, value: "..", line: line, column: column))
             i = i + 2
             continue
+        val c = word_of(source, chars, plain, i, i + 1)
         if not is_symbol(code): return Err(SourceError(message: "unexpected character {c}", line: line, column: column))
         out.push(Token(kind: SYMBOL_WORD, value: c, line: line, column: column))
         i = i + 1

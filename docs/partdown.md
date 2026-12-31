@@ -153,6 +153,8 @@ Labels and comments in other scripts take the same time. The table is older than
 | `check --geometry` of the plate | 138 ms | 42 ms | 43 ms | 36 MiB |
 | The geometry program alone, `version` | 75 ms | 17 ms | 18 ms | 25 MiB |
 
+The word scanner, whole numbers and the lookup of step lines were made faster after these measurements. On one shared Linux build machine on 2026-12-31, old and new programs in turn, three times 40 runs each, `check` at 1,000 steps takes 96 ms instead of 114 ms (middle of the three medians) and 17 % fewer instructions. The 50 ms are still not met.
+
 Such a machine is not a fixed reference. Most of the time of `check` goes to the bookkeeping of the Simple runtime for arrays and allocations, not to one function of this program.
 
 ## Limits

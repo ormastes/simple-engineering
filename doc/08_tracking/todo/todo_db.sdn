@@ -1,1 +1,2 @@
 todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+    1, TODO, release, P3, "Sign the released programs: Authenticode for Windows, and Developer ID signing with notarization for macOS. Until then both systems warn about an unknown publisher", scripts/package.shs, 1, , "owner: a code signing certificate and an Apple Developer account", blocked, true

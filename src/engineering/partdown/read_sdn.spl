@@ -10,7 +10,7 @@ use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
 use engineering.core.slices.{part}
 use engineering.core.units.{unit_from_name}
 use engineering.partdown.tokens.{END_WORD, tokenize, is_name, is_kind}
-use engineering.partdown.expression.{Expr, Cursor, NATIVE_UNITS, read_expression}
+use engineering.partdown.expression.{Expr, Cursor, NATIVE_UNITS, read_expression, whole_expression}
 use engineering.partdown.graph.{Design, Step, ShapeStep, Arg, Diagnostic, NATIVE_FORMAT, STEP_LIMIT, rules_for, step_allowed, is_constraint, checked_args, word_arg, expr_arg, failure, notice}
 
 val NATIVE_VERSION = 1
@@ -21,8 +21,12 @@ pub class LineIndex:
     at: i64
 
     me line_of(id: text) -> i64:
+        val usual = "- id: {id}"
         for i in self.at..self.lines.len():
             val body = self.lines[i].trim()
+            if body == usual:
+                self.at = i + 1
+                return i + 1
             if not body.starts_with("- "): continue
             val head = part(body, 2, body.len()).replace("\"", "").replace("\{", "").replace(" ", "")
             if head == "id:{id}" or head.starts_with("id:{id},") or head.starts_with("id:{id}#"):
@@ -43,7 +47,9 @@ fn is_annotation(key: text) -> bool: key.starts_with("x_")
 fn expression_of(v: SdnValue, line: i64) -> Result<Expr, text>:
     var source = ""
     match v:
-        case SdnValue.Int(i): source = "{i}"
+        case SdnValue.Int(i):
+            if i >= 0 and i < 1000000000000000000: return Ok(whole_expression(i))
+            source = "{i}"
         case SdnValue.Float(f): source = "{f}"
         case SdnValue.String(s): source = s
         case _: return Err("expected a number or an expression, got {v.type_name()}")

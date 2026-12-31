@@ -46,7 +46,8 @@ class Cursor:
         if i < self.tokens.len(): self.tokens[i] else: self.tokens[self.tokens.len() - 1]
 
     fn sees(symbol: text) -> bool:
-        is_kind(self.now(), SYMBOL_WORD) and self.now().value == symbol
+        val t = self.now()
+        t.kind == SYMBOL_WORD and t.value == symbol
 
     fn sees_word(word: text) -> bool:
         is_kind(self.now(), NAME_WORD) and self.now().value == word
@@ -64,6 +65,13 @@ class Cursor:
         if not self.sees(symbol): return false
         self.step()
         true
+
+    # The one of two symbols that stood here, or nothing.
+    me take_either(a: text, b: text) -> text:
+        val t = self.now()
+        if t.kind != SYMBOL_WORD or (t.value != a and t.value != b): return ""
+        self.step()
+        t.value
 
     me expect_symbol(symbol: text) -> Result<Nil, SourceError>:
         if not self.take(symbol): return Err(self.failure("expected {symbol}, found {token_text(self.now())}"))
@@ -91,18 +99,20 @@ class Cursor:
 
     me sum_level() -> Result<Nil, SourceError>:
         self.product_level()?
-        while self.sees("+") or self.sees("-"):
-            val op = self.step().value
+        var op = self.take_either("+", "-")
+        while op != "":
             self.product_level()?
             self.emit(plain_op(op, ""))?
+            op = self.take_either("+", "-")
         Ok(nil)
 
     me product_level() -> Result<Nil, SourceError>:
         self.unary()?
-        while self.sees("*") or self.sees("/"):
-            val op = self.step().value
+        var op = self.take_either("*", "/")
+        while op != "":
             self.unary()?
             self.emit(plain_op(op, ""))?
+            op = self.take_either("*", "/")
         Ok(nil)
 
     me unary() -> Result<Nil, SourceError>:
