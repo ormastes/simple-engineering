@@ -335,10 +335,71 @@ jobs:
             build/geometry-package/*.sha256
           if-no-files-found: error
 
+  geometry-windows:
+    name: Geometry program for Windows
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-package
+          path: build/package
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/geometry-work/occt
+            build/geometry-work/source
+          key: occt-${{ runner.os }}-${{ hashFiles('scripts/build_geometry.shs') }}
+      - name: Build it with llvm-mingw and pack it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          repo=$PWD; cd "$RUNNER_TEMP"
+          gh release download 20261215 --repo mstorsjo/llvm-mingw --pattern llvm-mingw-20261215-ucrt-x86_64.zip
+          echo "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797  llvm-mingw-20261215-ucrt-x86_64.zip" | sha256sum -c -
+          /c/Windows/System32/tar.exe -xf llvm-mingw-20261215-ucrt-x86_64.zip
+          PATH="$PWD/llvm-mingw-20261215-ucrt-x86_64/bin:$PATH"; export PATH; cd "$repo"
+          sh scripts/build_geometry.shs build/geometry-work build/geometry
+          version=$(sh scripts/package_version.shs)
+          pack=$(sh scripts/package_geometry.shs build/geometry build/geometry-work/source "$version" build/geometry-package)
+          cat "${pack%.zip}/README.txt"; ls -l "$pack" "${pack%.zip}/bin"
+      # llvm-mingw is not on the path here, so its libraries must be in the package.
+      - name: Try both packages
+        run: |
+          set -eu
+          (cd build/geometry-package && sha256sum -c ./*.sha256)
+          mkdir "$RUNNER_TEMP/try"
+          for f in build/package/*.zip build/geometry-package/*.zip; do /c/Windows/System32/tar.exe -xf "$f" -C "$(cygpath -w "$RUNNER_TEMP/try")"; done
+          cd "$RUNNER_TEMP/try"; bench=$(echo "$PWD"/simple-engineering-*); geometry=$(echo "$PWD"/partdown-geometry-*)
+          sh "$GITHUB_WORKSPACE/scripts/check_geometry.shs" "$bench/bin/simple-engineering.exe" "$geometry/bin/partdown-geometry.exe"
+          # Found on the path, with the temporary folder of Windows.
+          printf '%s\r\n' '@echo off' 'set "TMPDIR="' 'set "PARTDOWN_GEOMETRY="' \
+            "set \"PATH=C:\\Windows\\System32;C:\\Windows;$(cygpath -w "$bench/bin");$(cygpath -w "$geometry/bin")\"" \
+            "cd /d \"$(cygpath -w "$geometry")\" || exit /b 1" \
+            'simple-engineering.exe partdown build examples\rounded.partdown.sdn --out rounded.step || exit /b 1' > "$RUNNER_TEMP/try.cmd"
+          cat "$RUNNER_TEMP/try.cmd"
+          MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "$(cygpath -w "$RUNNER_TEMP/try.cmd")"
+          [ -s "$geometry/rounded.step" ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: geometry-windows-package
+          path: |
+            build/geometry-package/*.zip
+            build/geometry-package/*.sha256
+          if-no-files-found: error
+
   # Everything of a release but publishing it, so that a pull request tries it.
   release-files:
     name: Files and notes of a release
-    needs: [build-and-test, windows, geometry]
+    needs: [build-and-test, windows, geometry, geometry-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -354,9 +415,9 @@ jobs:
           version=$(sh scripts/package_version.shs)
           cd release/files
           sha256sum -c ./*.sha256
-          linux=simple-engineering-$version-linux-x86_64; windows=simple-engineering-$version-windows-x86_64; geometry=partdown-geometry-$version-linux-x86_64
-          for f in "$linux.tar.gz" "$windows.zip" "$geometry.tar.gz" open-cascade-*-source.tar.gz; do [ -s "$f" ] || { echo "::error::$f is missing"; exit 1; }; done
-          set -- *; [ "$#" = 8 ] || { echo "::error::not the 8 files expected"; ls; exit 1; }
+          linux=simple-engineering-$version-linux-x86_64; windows=simple-engineering-$version-windows-x86_64; geometry=partdown-geometry-$version-linux-x86_64; geometry_windows=partdown-geometry-$version-windows-x86_64
+          for f in "$linux.tar.gz" "$windows.zip" "$geometry.tar.gz" "$geometry_windows.zip" open-cascade-*-source.tar.gz; do [ -s "$f" ] || { echo "::error::$f is missing"; exit 1; }; done
+          set -- *; [ "$#" = 10 ] || { echo "::error::not the 10 files expected"; ls; exit 1; }
           # Without a tag, the notes at the top stand in.
           case "$GITHUB_REF" in refs/tags/*) of=$version ;; *) of=$(sed -n 's/^## //p' ../../docs/release_notes.md | head -n 1) ;; esac
           awk -v h="## $of" '$0 == h {on = 1; next} /^## / {on = 0} on' ../../docs/release_notes.md > ../notes.md
@@ -364,7 +425,8 @@ jobs:
           {
             printf '\n```text\n'; tar -xzOf "$linux.tar.gz" "$linux/README.txt"
             printf '```\n\n```text\n'; unzip -p "$windows.zip" "$windows/README.txt" | tr -d '\r'
-            printf '```\n\n```text\n'; tar -xzOf "$geometry.tar.gz" "$geometry/README.txt"; echo '```'
+            printf '```\n\n```text\n'; tar -xzOf "$geometry.tar.gz" "$geometry/README.txt"
+            printf '```\n\n```text\n'; unzip -p "$geometry_windows.zip" "$geometry_windows/README.txt" | tr -d '\r'; echo '```'
           } >> ../notes.md
           cat ../notes.md; ls -l
       - uses: actions/upload-artifact@v4

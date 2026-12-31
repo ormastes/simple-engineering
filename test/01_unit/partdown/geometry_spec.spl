@@ -4,8 +4,8 @@
 # The geometry program itself is tried by scripts/check_geometry.shs. These
 # examples need no such program.
 use std.spec
-use std.nogc_sync_mut.io.file_ops.{file_read_text, file_exists, file_write_text}
-use std.nogc_sync_mut.io_runtime.{env_get_or, env_set, process_run_bounded}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_exists, file_write_text, file_delete, dir_create_all, secure_temp_dir_raw}
+use std.nogc_sync_mut.io_runtime.{env_get_or, env_set, platform_name, process_run_bounded}
 use engineering.partdown.commands.{run_partdown}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use engineering.core.geom.{six_places}
@@ -16,7 +16,7 @@ use engineering.partdown.write.{write_sdn, conversion_losses}
 use engineering.partdown.edit.{renamed_step}
 use engineering.partdown.drawing.{View, make_drawing, fit_drawing, needs_projection, drawing_svg, drawing_dxf}
 use engineering.partdown.mesh.{mesh_volume, triangle_count}
-use engineering.partdown.geometry.{finish_text, mesh_of, projection_of, watched, STOPPED}
+use engineering.partdown.geometry.{finish_text, mesh_of, projection_of, program_on, watched, STOPPED}
 use engineering.mech.section.{SectionPlane}
 use engineering.core.units.{ExactLength}
 
@@ -88,6 +88,19 @@ class Asked:
         self.times < 3
 
 describe "a watched program":
+    it "is looked for on PATH, but never in the current folder":
+        val windows = platform_name() == "windows"
+        val file = if windows: "partdown-geometry.exe" else: "partdown-geometry"
+        val between = if windows: ";" else: ":"
+        val whole = secure_temp_dir_raw(env_get_or("TMPDIR", if windows: env_get_or("TEMP", "") else: "/tmp"), "partdown-")
+        val near = "build/on_path"
+        dir_create_all(near)
+        for folder in [whole, near]: file_write_text("{folder}/{file}", "x")
+        expect(file_exists("{near}/{file}")).to_equal(true)
+        expect(program_on("{near}{between}.{between}{between}", windows) ?? "none").to_equal("none")
+        expect(program_on("{near}{between}{whole}", windows) ?? "none").to_equal("{whole}/{file}")
+        for folder in [whole, near]: file_delete("{folder}/{file}")
+
     it "gives both outputs and the exit code":
         val a = Asked(times: 0)
         val got = watched("/bin/sh", ["-c", "echo one; echo two >&2; exit 3"], 20000, 10000, \: a.more()).unwrap()
