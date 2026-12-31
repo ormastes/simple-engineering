@@ -13,6 +13,7 @@ The graph, not the text, is bound, built and compared. Nothing in a file can run
 partdown check <file>                 read, bind and check; --geometry also checks the body in the geometry program
 partdown inspect <file>               parameters, bodies, parts, joints, digests
 partdown preview <file> --out x.svg   --view sketch[:name] | views | section-x | section-y, --at <mm>
+partdown scene <file>                 scene SDN on stdout for viewers, only consume on exit 0
 partdown build <file> --out x.step    .step .stl .3mf .glb .scene.sdn, several --out at once
 partdown convert <file> --out x.part  .partdown.sdn, .part or .asm
 partdown edit <file> set <name> <value> | rename <old> <new>   [--expect <revision>]
