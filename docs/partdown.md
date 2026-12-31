@@ -89,6 +89,8 @@ The text is the only editable copy. `edit` replaces the characters of one value 
 
 `src/window/main.spl` is a program of its own for one file. For a part it shows the text, the sketch with its dimensions and the body, all of the same revision. For an assembly it shows the text, the joints that turn and the placed parts.
 
+The picture is a list of DrawIR commands that carry the names of the edges and values. Engine2D paints them, and Engine3D draws the shaded body as one image among them. Both are used through their software renderers, so no graphics driver is needed. The full DrawIR executor of the library is not used: compiling it was stopped at 24 GB of memory. The part of it that is needed here is in `src/engineering/partdown/canvas.spl`. A test compares the drawn body with what a click finds.
+
 | Do | What happens |
 |---|---|
 | click a face, an edge, a hole, a line or a value | the face, the edge that makes it and the lines behind both are marked |
@@ -125,7 +127,7 @@ By hand on macOS arm64, 2026-12-29, not part of CI: Open CASCADE 8.0.1 read the 
 
 On macOS arm64, 2026-12-30, Open CASCADE 8.0.2 read a drawn L-shaped part with a hole and the plate with cut corners as valid solids, with the same volumes and boxes.
 
-The window opened on the plate on macOS arm64, 2026-12-30, and followed a change that another program saved. Its clicks, drags and keys are tested without a window; nobody has used it by hand yet, and it was not opened on Linux.
+The window opened on the plate on macOS arm64, 2026-12-30, and followed a change that another program saved. With the drawing by Engine2D and Engine3D it was opened again on 2026-12-31 and ran without an error, but the screen was off or locked, so only its pictures written to files have been looked at. Its clicks, drags and keys are tested without a window; nobody has used it by hand yet, and it was not opened on Linux.
 
 Each build also unpacks the Linux package in a clean Ubuntu 24.04 without network and runs `check`, `build`, `preview` and `new` there. The Windows package is unpacked on the machine that built it and does the same with only the folders of Windows on the path. Not checked: other CAD programs, printers and slicers, other versions of Windows, and the window and the geometry program on Windows.
 
@@ -140,7 +142,7 @@ A new process for each command, on an Apple M5 Max with macOS, 2026-12-30, from 
 | `check`, 10,000 steps | 0.73 s | - | 163 MiB | 3 |
 | `build` of the plate with a new width, STEP and scene | 6 ms | 6 ms | 4 MiB | 40 |
 
-In the linked view, one step of a drag recomputes sketch and body in about 1 ms, and drawing 1440x860 points takes about 90 ms (mean of ten, on the same machine under load). That is inside the 120 ms for an edit, but not within one frame of a 60 Hz screen. CI prints the times of `check` on its shared Linux x86-64 machine for comparison.
+In the linked view, one step of a drag recomputes sketch and body in about 1 ms, and drawing 1440x860 points takes 51 ms for the plate and 98 ms for the plate with the lever (mean of ten, 2026-12-31, on the same machine). That is inside the 120 ms for an edit, but not within one frame of a 60 Hz screen. CI prints the times of `check` on its shared Linux x86-64 machine for comparison.
 
 Labels and comments in other scripts take the same time. The table is older than the present word scanner. With it, `check` at 1,000 steps takes 80 ms instead of 94 ms (medians, both measured side by side on 2026-12-30 with other work running). The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on a named Linux x86-64 machine. Each build measures its package on a shared build machine with `scripts/measure_package.shs`. This is 2026-12-30, Intel Xeon Platinum 8370C, 4 processors, Linux 7.0, 40 runs each. "First" is one run after the file cache was dropped.
 

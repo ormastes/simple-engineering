@@ -1,0 +1,95 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/canvas.spl 0%
+use std.spec
+use std.common.ui.draw_ir.{DRAW_IR_COMMAND_PATH, DRAW_IR_COMMAND_IMAGE}
+use std.gpu.scene_view.view3d.{Part3, Camera3, vec3, pick_part}
+use engineering.partdown.canvas.{Canvas, Area, Spot, canvas_ppm, draw_body}
+use engineering.partdown.linked.{LinkedView, linked_step}
+
+val PLATE = "test/fixtures/partdown/gauge.partdown.sdn"
+val PAPER_HERE: u32 = 0xFF102030
+val INK_HERE: u32 = 0xFFF0E0D0
+
+fn shown(parts: [Part3], cam: Camera3) -> Canvas:
+    val c = Canvas.blank(300, 200, PAPER_HERE)
+    draw_body(c, Area(x: 0, y: 0, w: 300, h: 200), parts, cam, PAPER_HERE, "", INK_HERE)
+    c
+
+# Of all points on a grid, how many are drawn but not picked, or the reverse.
+# Engine3D rounds corners to whole points, so a neighbour may agree instead.
+fn disagreements(parts: [Part3], cam: Camera3) -> i64:
+    val px = shown(parts, cam).pixels()
+    var wrong = 0
+    for row in 0..40:
+        for column in 0..60:
+            val x = column * 5 + 2
+            val y = row * 5 + 2
+            val hit = pick_part(parts, cam, 300, 200, x, y)
+            var agrees = false
+            for down in -1..2:
+                for over in -1..2:
+                    if hit.is_some() == (px[(y + down) * 300 + x + over] != PAPER_HERE): agrees = true
+            if not agrees: wrong = wrong + 1
+    wrong
+
+describe "the picture":
+    it "keeps every command inside its area":
+        val c = Canvas.blank(40, 30, PAPER_HERE)
+        c.clip_to(Area(x: 10, y: 10, w: 5, h: 5))
+        c.fill("a", Area(x: 0, y: 0, w: 40, h: 30), INK_HERE)
+        c.path("b", [Spot(x: 0.0, y: 2.0), Spot(x: 39.0, y: 2.0)], INK_HERE, 2)
+        c.write("c", 0, 20, "\{WWWWWW}", INK_HERE, 1)
+        var inked = 0
+        for p in c.pixels():
+            if p == INK_HERE: inked = inked + 1
+        expect(inked).to_equal(25)
+
+    it "starts again on clean paper":
+        val c = Canvas.blank(20, 20, PAPER_HERE)
+        c.fill("a", Area(x: 0, y: 0, w: 20, h: 20), INK_HERE)
+        expect(c.pixels()[0]).to_equal(INK_HERE)
+        c.wipe()
+        expect(c.pixels()[0]).to_equal(PAPER_HERE)
+
+    it "leaves out a line that is nowhere near":
+        val c = Canvas.blank(20, 20, PAPER_HERE)
+        c.path("a", [Spot(x: 0.0, y: 0.0), Spot(x: 1.0e30, y: 0.0)], INK_HERE, 1)
+        expect(c.commands.len()).to_equal(0)
+
+    it "writes braces, which the font does not have":
+        val c = Canvas.blank(20, 10, PAPER_HERE)
+        c.write("a", 0, 0, "\{}", INK_HERE, 1)
+        val px = c.pixels()
+        expect(px[2]).to_equal(INK_HERE)
+        expect(px[3 * 20 + 1]).to_equal(INK_HERE)
+        expect(px[7]).to_equal(INK_HERE)
+        expect(px[0]).to_equal(PAPER_HERE)
+
+    it "is written as a PPM file":
+        val data = canvas_ppm(Canvas.blank(2, 1, PAPER_HERE))
+        expect(data.len()).to_equal(17)
+        expect(data[11].to_i64()).to_equal(16)
+        expect(data[16].to_i64()).to_equal(48)
+
+    it "names the edges and the body in its commands":
+        val v = LinkedView.open(PLATE, 1440, 860).unwrap()
+        var edges: [text] = []
+        var images: [text] = []
+        for c in v.draw().commands:
+            if c.kind == DRAW_IR_COMMAND_PATH and not edges.contains(c.component_id): edges.push(c.component_id)
+            if c.kind == DRAW_IR_COMMAND_IMAGE: images.push(c.component_id)
+        for e in v.picture.edges: expect(edges).to_contain(e.name)
+        expect(images).to_equal(["body"])
+
+describe "the shaded body":
+    it "stands where a click finds it":
+        val v = LinkedView.open(PLATE, 1440, 860).unwrap()
+        for step in ["iso", "in", "top", "in"]:
+            linked_step(v, step).unwrap()
+            expect(disagreements(v.seen().parts, v.camera().unwrap())).to_equal(0)
+
+    it "keeps a face that reaches behind the eye":
+        val floor = Part3(name: "floor", color: INK_HERE, corners: [vec3(-90.0, -90.0, 0.0), vec3(90.0, -90.0, 0.0), vec3(0.0, 90.0, 0.0)])
+        val eye = Camera3(eye: vec3(0.0, 0.0, 5.0), target: vec3(0.0, 20.0, 0.0), up: vec3(0.0, 0.0, 1.0), fov_deg: 40.0)
+        expect(shown([floor], eye).pixels()[190 * 300 + 150] == PAPER_HERE).to_equal(false)
+        expect(disagreements([floor], eye)).to_equal(0)
