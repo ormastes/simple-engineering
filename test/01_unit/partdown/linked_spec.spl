@@ -178,13 +178,13 @@ describe "source, sketch and part of one text":
     it "draws the marked edge and the marked face":
         val v = opened("draw.partdown.sdn")
         told(v, "select:blank.side1")
-        val c = v.draw()
-        expect(c.px.len()).to_equal(1440 * 860)
-        expect(c.px[350 * 1440 + 931]).to_equal(0xFFFFA030)
-        val face = c.px[500 * 1440 + 1350].to_i64()
+        val px = v.draw().pixels()
+        expect(px.len()).to_equal(1440 * 860)
+        expect(px[350 * 1440 + 931]).to_equal(0xFFFFA030)
+        val face = px[500 * 1440 + 1350].to_i64()
         # Orange, darker with the light: far more red than blue.
         expect(face / 65536 % 256 - face % 256).to_be_greater_than(80)
-        val top = c.px[400 * 1440 + 1150].to_i64()
+        val top = px[400 * 1440 + 1150].to_i64()
         expect(top % 256 - top / 65536 % 256).to_be_greater_than(20)
 
     it "is one command without a window":

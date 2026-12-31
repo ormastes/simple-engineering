@@ -1,13 +1,17 @@
-# A picture in memory: lines, text and shaded triangles.
+# The picture of the linked view: a list of DrawIR commands, painted by
+# Engine2D, with the shaded body drawn by Engine3D as one image in it.
 #
-# The drawing engines of the SDK take a native build past the time limit of
-# the checks (hundreds of modules), so this file holds the little that the
-# linked view needs. ponytail: one thread, no smoothing; use Engine2D and
-# Engine3D here once they build natively in minutes.
+# Both engines are used through their software renderers. The executor of DrawIR
+# that comes with Engine2D takes a native build past 24 GB of memory, so
+# `pixels` carries out the four kinds of commands used here. ponytail: give the
+# commands to engine2d_draw_ir_adv_composition once that builds in the checks.
 
-use std.common.math.special.{sqrt_f64, tan_f64}
-use std.common.ui.glyph_bitmap_5x7.{glyph_index_for_char_code, glyph_row_bits}
-use std.gpu.scene_view.view3d.{Vec3, Part3, Camera3, vec3, shaded_color, part_matches}
+use std.common.math.special.{sqrt_f64}
+use std.common.ui.draw_ir.{DrawIrCommand, DrawIrPoint, draw_ir_point, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_text_styled_clipped, draw_ir_path_command, draw_ir_image_command, draw_ir_style_prop, DRAW_IR_COMMAND_RECT, DRAW_IR_COMMAND_TEXT, DRAW_IR_COMMAND_PATH, DRAW_IR_COMMAND_IMAGE}
+use std.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gpu.engine3d.backend_software.{SoftwareBackend3D}
+use std.gpu.engine3d.types3d.{Vertex3D, vertex3d_pos_normal, material_unlit, mat4_identity, mat4_perspective, CULL_NONE}
+use std.gpu.scene_view.view3d.{Vec3, Part3, Camera3, Cut3, vec3, bounds_of, cut_corners, depth_range, shaded_color, part_matches}
 
 struct Area:
     x: i64
@@ -17,86 +21,88 @@ struct Area:
 
 pub fn inside(a: Area, x: i64, y: i64) -> bool: x >= a.x and y >= a.y and x < a.x + a.w and y < a.y + a.h
 
+# A place in the window, not rounded yet.
+struct Spot:
+    x: f64
+    y: f64
+
 # The font of the SDK has no braces.
 val OPENING = [6, 4, 4, 8, 4, 4, 6]
 val CLOSING = [12, 4, 4, 2, 4, 4, 12]
 
+# Farther out nothing is seen, and i32 would overflow.
+val FAR_OUT = 100000.0
+
 class Canvas:
     w: i64
     h: i64
-    px: [u32]
+    paper: u32
     clip: Area
-    # One over the distance of what is drawn, for one body.
-    depth: [f64]
+    # In the order of painting. `component_id` names the edge or the area.
+    commands: [DrawIrCommand]
+    # Kept from picture to picture, as rc.87 gives no large array back. The
+    # image command "body" shows what `solid` has drawn.
+    # ponytail: reads w, h and buf of `solid`, as read_pixels() copies 400,000
+    # points one by one; use it once the library lends that buffer as well.
+    paint: SoftwareBackend
+    solid: SoftwareBackend3D
 
     static fn blank(w: i64, h: i64, color: u32) -> Canvas:
-        var px: [u32] = []
-        for _i in 0..(w * h): px.push(color)
-        Canvas(w: w, h: h, px: px, clip: Area(x: 0, y: 0, w: w, h: h), depth: [])
+        var paint = SoftwareBackend.create()
+        paint.init(w as i32, h as i32)
+        Canvas(w: w, h: h, paper: color, clip: Area(x: 0, y: 0, w: w, h: h), commands: [], paint: paint, solid: SoftwareBackend3D.create())
+
+    me wipe(): self.commands = []
 
     # Nothing is drawn outside `a` until the next call.
-    me clip_to(a: Area):
-        val x = if a.x < 0: 0 else: a.x
-        val y = if a.y < 0: 0 else: a.y
-        val right = if a.x + a.w > self.w: self.w else: a.x + a.w
-        val low = if a.y + a.h > self.h: self.h else: a.y + a.h
-        self.clip = Area(x: x, y: y, w: right - x, h: low - y)
+    me clip_to(a: Area): self.clip = Area(x: a.x, y: a.y, w: if a.w < 0: 0 else: a.w, h: if a.h < 0: 0 else: a.h)
 
-    me dot(x: i64, y: i64, color: u32):
-        if inside(self.clip, x, y):
-            self.px[y * self.w + x] = color
+    me add(command: DrawIrCommand):
+        var placed = command
+        placed.clip_rect = draw_ir_rect_bounds(self.clip.x as i32, self.clip.y as i32, self.clip.w as i32, self.clip.h as i32)
+        self.commands.push(placed)
 
-    me fill(a: Area, color: u32):
-        for y in a.y..(a.y + a.h):
-            for x in a.x..(a.x + a.w): self.dot(x, y, color)
+    me fill(name: text, a: Area, color: u32):
+        self.add(draw_ir_rect_clipped(name, a.x as i32, a.y as i32, a.w as i32, a.h as i32, color, draw_ir_rect_bounds(0, 0, 0, 0)))
 
-    me line(x0: f64, y0: f64, x1: f64, y1: f64, color: u32, thick: i64):
-        val dx = x1 - x0
-        val dy = y1 - y0
-        val wide = if dx < 0.0: 0.0 - dx else: dx
-        val tall = if dy < 0.0: 0.0 - dy else: dy
-        val most = if wide > tall: wide else: tall
-        if not (most < 100000.0): return
-        val steps = most as i64 + 1
-        for i in 0..(steps + 1):
-            val t = (i as f64) / (steps as f64)
-            val x = (x0 + dx * t) as i64
-            val y = (y0 + dy * t) as i64
-            for a in 0..thick:
-                for b in 0..thick: self.dot(x + a, y + b, color)
+    # DrawIR strokes are one point wide, so a thicker line is several of them.
+    me path(name: text, along: [Spot], color: u32, thick: i64):
+        for s in along:
+            if not (s.x > 0.0 - FAR_OUT and s.x < FAR_OUT and s.y > 0.0 - FAR_OUT and s.y < FAR_OUT): return
+        for a in 0..thick:
+            for b in 0..thick:
+                var points: [DrawIrPoint] = []
+                for s in along: points.push(draw_ir_point((s.x as i64 + a) as i32, (s.y as i64 + b) as i32))
+                var stroke = draw_ir_path_command(name, points, [draw_ir_style_prop("stroke-color", "{color.to_i64()}")])
+                stroke.color = color
+                self.add(stroke)
 
     # Letters are 5 by 7 dots, 6 apart; `size` is the width of a dot.
-    me write(x: i64, y: i64, content: text, color: u32, size: i64):
+    me write(name: text, x: i64, y: i64, content: text, color: u32, size: i64):
+        val plain = content.replace("\{", " ").replace("}", " ")
+        self.add(draw_ir_text_styled_clipped(name, x as i32, y as i32, plain, color, [draw_ir_style_prop("font-size", "{7 * size}")], draw_ir_rect_bounds(0, 0, 0, 0)))
+        if plain == content: return
         var left = x
-        for code in content.bytes():
-            val glyph = glyph_index_for_char_code(code as i32)
-            for row in 0..7:
-                val bits = if code as i64 == 123: OPENING[row] elif code as i64 == 125: CLOSING[row] else: glyph_row_bits(glyph, row as i32) as i64
-                for column in 0..5:
-                    if (bits >> (4 - column)) % 2 == 1:
-                        for a in 0..size:
-                            for b in 0..size: self.dot(left + column * size + a, y + row * size + b, color)
+        for letter in content.chars():
+            if letter == "\{" or letter == "}":
+                val rows = if letter == "}": CLOSING else: OPENING
+                for row in 0..7:
+                    for column in 0..5:
+                        if (rows[row] >> (4 - column)) % 2 == 1: self.fill(name, Area(x: left + column * size, y: y + row * size, w: size, h: size), color)
             left = left + 6 * size
 
-    # Corners in points of `a`, z one over the distance.
-    me triangle(a: Area, p: Vec3, q: Vec3, r: Vec3, color: u32):
-        val whole = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
-        if not (whole < 0.0 or whole > 0.0): return
-        val x0 = within(least3(p.x, q.x, r.x), a.w)
-        val x1 = within(0.0 - least3(0.0 - p.x, 0.0 - q.x, 0.0 - r.x) + 1.0, a.w)
-        val y0 = within(least3(p.y, q.y, r.y), a.h)
-        val y1 = within(0.0 - least3(0.0 - p.y, 0.0 - q.y, 0.0 - r.y) + 1.0, a.h)
-        for y in y0..y1:
-            for x in x0..x1:
-                val u = (x as f64) + 0.5
-                val v = (y as f64) + 0.5
-                val at_q = ((u - p.x) * (r.y - p.y) - (v - p.y) * (r.x - p.x)) / whole
-                val at_r = ((q.x - p.x) * (v - p.y) - (q.y - p.y) * (u - p.x)) / whole
-                if at_q < 0.0 or at_r < 0.0 or at_q + at_r > 1.0: continue
-                val z = p.z + (q.z - p.z) * at_q + (r.z - p.z) * at_r
-                if z > self.depth[y * a.w + x]:
-                    self.depth[y * a.w + x] = z
-                    self.dot(a.x + x, a.y + y, color)
+    # Good until the next call.
+    me pixels() -> [u32]:
+        self.paint.clear_clip()
+        self.paint.clear(self.paper)
+        for c in self.commands:
+            self.paint.set_clip(c.clip_rect.x, c.clip_rect.y, c.clip_rect.width, c.clip_rect.height)
+            if c.kind == DRAW_IR_COMMAND_RECT: self.paint.draw_rect_filled(c.x, c.y, c.width, c.height, c.color)
+            elif c.kind == DRAW_IR_COMMAND_TEXT: self.paint.draw_text_spaced(c.x, c.y, c.text_value, c.color, c.computed_style[0].value.to_i64() as i32)
+            elif c.kind == DRAW_IR_COMMAND_IMAGE: self.paint.draw_image(c.x, c.y, c.width, c.height, self.solid.buf)
+            elif c.kind == DRAW_IR_COMMAND_PATH:
+                for i in 1..c.points.len(): self.paint.draw_line(c.points[i - 1].x, c.points[i - 1].y, c.points[i].x, c.points[i].y, c.color, 1)
+        self.paint.lend_framebuffer()
 
 # ---- the shaded body ----
 
@@ -107,32 +113,27 @@ fn unit3(a: Vec3) -> Vec3:
     val size = sqrt_f64(dot3(a, a))
     if size == 0.0: a else: vec3(a.x / size, a.y / size, a.z / size)
 
-val NEAR = 0.001
+# The materials are unlit, so the normal is not read.
+fn corner(p: Vec3) -> Vertex3D: vertex3d_pos_normal(p.x as f32, p.y as f32, p.z as f32, 0.0, 0.0, 1.0)
 
-# The part of a triangle in front of the eye, as 0, 3 or 4 points.
-fn in_front(p: [Vec3]) -> [Vec3]:
-    var out: [Vec3] = []
-    for i in 0..3:
-        val a = p[i]
-        val b = p[(i + 1) % 3]
-        if a.z >= NEAR: out.push(a)
-        if (a.z >= NEAR) != (b.z >= NEAR):
-            val t = (NEAR - a.z) / (b.z - a.z)
-            out.push(vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, NEAR))
-    out
-
-# Uses the camera the way pick_part does, so a click finds what is drawn.
-pub fn draw_body(c: Canvas, a: Area, parts: [Part3], cam: Camera3, selected: text, mark: u32):
-    if a.w <= 0 or a.h <= 0: return
-    c.clip_to(a)
+# Uses the camera the way pick_part does, so a click finds what is drawn. The
+# corners are placed relative to the eye before they lose digits to f32, and
+# are cut at the near plane, behind which Engine3D drops a triangle whole.
+pub fn draw_body(c: Canvas, a: Area, parts: [Part3], cam: Camera3, paper: u32, selected: text, mark: u32):
+    val whole = bounds_of(parts)
+    if a.w <= 0 or a.h <= 0 or whole.is_none(): return
+    val depth = depth_range(cam, whole.unwrap())
     val ahead = unit3(less(cam.target, cam.eye))
     val side = unit3(cross3(ahead, cam.up))
     val above = cross3(side, ahead)
-    val scale = (a.h as f64) / 2.0 / tan_f64(cam.fov_deg * 0.008726646259971648)
-    val middle_x = (a.w as f64) / 2.0
-    val middle_y = (a.h as f64) / 2.0
-    c.depth = []
-    for _i in 0..(a.w * a.h): c.depth.push(0.0)
+    val near = Cut3(axis: "z", at: 0.0 - depth[0], keep_high: false)
+    if c.solid.w.to_i64() != a.w or c.solid.h.to_i64() != a.h: c.solid.init(a.w as i32, a.h as i32)
+    val engine = c.solid
+    engine.set_cull_mode(CULL_NONE)
+    engine.set_camera(mat4_identity(), mat4_perspective((cam.fov_deg * 0.017453292519943295) as f32, (a.w as f64 / a.h as f64) as f32, depth[0] as f32, depth[1] as f32))
+    engine.clear(paper)
+    engine.clear_depth()
+    val still = mat4_identity()
     for p in parts:
         val own = if selected != "" and part_matches(p.name, selected): mark else: p.color
         var i = 0
@@ -140,24 +141,21 @@ pub fn draw_body(c: Canvas, a: Area, parts: [Part3], cam: Camera3, selected: tex
             var seen: [Vec3] = []
             for k in 0..3:
                 val v = less(p.corners[i + k], cam.eye)
-                seen.push(vec3(dot3(v, side), dot3(v, above), dot3(v, ahead)))
-            val color = shaded_color(own, p.corners[i], p.corners[i + 1], p.corners[i + 2], cam)
-            # x and y on the picture; z is one over the distance.
-            var flat: [Vec3] = []
-            for v in in_front(seen): flat.push(vec3(middle_x + v.x * scale / v.z, middle_y - v.y * scale / v.z, 1.0 / v.z))
-            for k in 2..flat.len(): c.triangle(a, flat[0], flat[k - 1], flat[k], color)
+                seen.push(vec3(dot3(v, side), dot3(v, above), 0.0 - dot3(v, ahead)))
+            val coat = material_unlit(shaded_color(own, p.corners[i], p.corners[i + 1], p.corners[i + 2], cam))
+            val front = cut_corners(seen, near)
+            var k = 0
+            while k + 2 < front.len():
+                engine.submit_triangle(corner(front[k]), corner(front[k + 1]), corner(front[k + 2]), coat, still)
+                k = k + 3
             i = i + 3
-
-fn least3(a: f64, b: f64, c: f64) -> f64:
-    val d = if a < b: a else: b
-    if c < d: c else: d
-
-fn within(v: f64, top: i64) -> i64: if v < 0.0: 0 elif v > (top as f64): top else: v as i64
+    c.clip_to(a)
+    c.add(draw_ir_image_command("body", a.x as i32, a.y as i32, a.w as i32, a.h as i32, "body", []))
 
 # Binary PPM: a header and three bytes for each point.
 pub fn canvas_ppm(c: Canvas) -> [u8]:
     var out = "P6\n{c.w} {c.h}\n255\n".bytes()
-    for p in c.px:
+    for p in c.pixels():
         val v = p.to_i64()
         out.push((v / 65536 % 256) as u8)
         out.push((v / 256 % 256) as u8)

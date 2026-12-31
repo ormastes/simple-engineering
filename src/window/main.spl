@@ -30,7 +30,7 @@ fn still_wanted(gui: GuiRenderer, v: LinkedView, closing: Closing) -> bool:
     val working = "the geometry program works; Esc stops it"
     if v.status != working:
         v.status = working
-        gui.present_argb_u32(WIDE, TALL, v.draw().px)
+        gui.present_argb_u32(WIDE, TALL, v.draw().pixels())
     while true:
         val e = gui.poll_event()
         if e.kind == GUI_EVT_NONE: return true
@@ -106,7 +106,7 @@ fn main() -> i64:
             elif (e.kind == GUI_EVT_KEYBOARD or e.kind == GUI_EVT_MOUSE_BUTTON) and e.pressed:
                 leaving = false
         if open and dirty:
-            if not gui.present_argb_u32(WIDE, TALL, v.draw().px):
+            if not gui.present_argb_u32(WIDE, TALL, v.draw().pixels()):
                 print "error: the window took no picture"
                 code = 1
                 open = false

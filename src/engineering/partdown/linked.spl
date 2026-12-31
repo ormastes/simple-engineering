@@ -32,7 +32,7 @@ use engineering.partdown.measure.{Surface, solid_surface, between, alone}
 use engineering.partdown.export_mesh.{scene_point}
 use engineering.partdown.drawing.{View, Drawing, make_drawing, pick_sketch, plain_shapes}
 use engineering.partdown.edit.{EditSession, edited_value}
-use engineering.partdown.canvas.{Canvas, Area, inside, draw_body}
+use engineering.partdown.canvas.{Canvas, Area, Spot, inside, draw_body}
 
 val PAPER: u32 = 0xFF182028
 val PANEL: u32 = 0xFF203040
@@ -309,6 +309,8 @@ class LinkedView:
     over: Point2?
     w: i64
     h: i64
+    # Made with the first picture and used again for every later one.
+    sheet: Canvas?
 
     static fn open(path: text, w: i64, h: i64) -> Result<LinkedView, text>:
         if w < 320 or h < 240 or w > 8192 or h > 8192: return Err("the picture must be from 320x240 to 8192x8192")
@@ -318,7 +320,7 @@ class LinkedView:
         val made = make_picture(path, session.source, session.revision(), [], None)
         if made.is_err(): return Err("{path}: {made.unwrap_err()}")
         val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
-        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: "", problem: "", status: "click a face, an edge, a line or a value" + made.unwrap().note, typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h))
+        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: "", problem: "", status: "click a face, an edge, a line or a value" + made.unwrap().note, typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h, sheet: None))
 
     # `ask` is called while the geometry program works, see Picture.going.
     me watch_with(ask: fn() -> bool): self.picture.going = Some(ask)
@@ -990,23 +992,26 @@ class LinkedView:
     # ---- the picture ----
 
     me draw() -> Canvas:
-        val c = Canvas.blank(self.w, self.h, PAPER)
+        if self.sheet.is_none():
+            self.sheet = Some(Canvas.blank(self.w, self.h, PAPER))
+        val c = self.sheet.unwrap()
+        c.wipe()
         self.draw_source(c)
         self.draw_values(c)
         self.draw_sketch(c)
         val a = self.body()
         c.clip_to(a)
-        c.fill(a, PANEL)
+        c.fill("body", a, PANEL)
         val cam = self.camera()
-        if val eye = cam: draw_body(c, a, shown_parts(self.view, self.seen().parts), eye, self.selected, MARK)
-        else: c.write(a.x + 8, a.y + 8, "no body to show", FAINT, self.dots())
+        if val eye = cam: draw_body(c, a, shown_parts(self.view, self.seen().parts), eye, PANEL, self.selected, MARK)
+        else: c.write("body", a.x + 8, a.y + 8, "no body to show", FAINT, self.dots())
         c.clip_to(self.bar())
         val top = self.bar().y + 5
         if self.problem == "":
-            c.write(6, top, "revision {self.picture.revision}" + (if self.unsaved(): ", not saved" else: ", saved") + "   {self.path}", FAINT, self.dots())
-        else: c.write(6, top, "EARLIER PICTURE {self.picture.revision}: {self.problem}", ALARM, self.dots())
+            c.write("bar", 6, top, "revision {self.picture.revision}" + (if self.unsaved(): ", not saved" else: ", saved") + "   {self.path}", FAINT, self.dots())
+        else: c.write("bar", 6, top, "EARLIER PICTURE {self.picture.revision}: {self.problem}", ALARM, self.dots())
         val target = self.typed_target()
-        c.write(6, top + self.row(), if self.typing: "{target.0} = {target.1}_   Enter: take, Esc: leave" else: self.status, INK, self.dots())
+        c.write("bar", 6, top + self.row(), if self.typing: "{target.0} = {target.1}_   Enter: take, Esc: leave" else: self.status, INK, self.dots())
         c
 
     me draw_source(c: Canvas):
@@ -1016,25 +1021,25 @@ class LinkedView:
         var y = 4
         for r in self.rows_shown():
             val on = marked.contains(r.line)
-            if on: c.fill(Area(x: 0, y: y - 2, w: a.w, h: self.row()), FIELD)
-            if r.first: c.write(4, y, "{r.line}", FAINT, self.dots())
-            c.write(4 + 24 * self.dots(), y, r.content, if on: MARK else: INK, self.dots())
+            if on: c.fill("source", Area(x: 0, y: y - 2, w: a.w, h: self.row()), FIELD)
+            if r.first: c.write("source", 4, y, "{r.line}", FAINT, self.dots())
+            c.write("source", 4 + 24 * self.dots(), y, r.content, if on: MARK else: INK, self.dots())
             y = y + self.row()
 
     me draw_values(c: Canvas):
         val a = self.values()
         c.clip_to(a)
-        c.fill(Area(x: a.x, y: a.y, w: a.w, h: 1), FAINT)
-        c.write(4, a.y + 4, "values", FAINT, self.dots())
+        c.fill("values", Area(x: a.x, y: a.y, w: a.w, h: 1), FAINT)
+        c.write("values", 4, a.y + 4, "values", FAINT, self.dots())
         val ids = self.value_ids()
         val lines = self.value_lines()
-        for i in 0..lines.len(): c.write(4 + 6 * self.dots(), a.y + 4 + (i + 1) * self.row(), lines[i], if self.selected == ids[i]: MARK else: INK, self.dots())
+        for i in 0..lines.len(): c.write(ids[i], 4 + 6 * self.dots(), a.y + 4 + (i + 1) * self.row(), lines[i], if self.selected == ids[i]: MARK else: INK, self.dots())
 
     me draw_sketch(c: Canvas):
         val a = self.sketch()
         if a.w <= 0: return
         c.clip_to(a)
-        c.fill(a, PANEL)
+        c.fill("sketch", a, PANEL)
         val f = self.fit().unwrap()
         val now = self.seen()
         if val d = now.drawing:
@@ -1042,19 +1047,18 @@ class LinkedView:
                 if e.layer == VISIBLE: continue
                 for s in plain_shapes(e, d.height, now.model.unit):
                     match s:
-                        case Shape.Line(p, q): put_line(c, f, p, q, FAINT, 1)
-                        case Shape.Label(at, _, value): c.write(across(f, at), down(f, at) - 7 * self.dots(), value, FAINT, self.dots())
+                        case Shape.Line(p, q): put_line(c, f, "sizes", p, q, FAINT, 1)
+                        case Shape.Label(at, _, value): c.write("sizes", across(f, at), down(f, at) - 7 * self.dots(), value, FAINT, self.dots())
                         case _: pass_do_nothing
-        else: c.write(a.x + 8, a.y + 8, "no sketch yet: B rectangle, O circle, P outline", FAINT, self.dots())
+        else: c.write("sketch", a.x + 8, a.y + 8, "no sketch yet: B rectangle, O circle, P outline", FAINT, self.dots())
         for e in now.edges:
             val on = self.selected != "" and part_matches(e.name, self.selected)
             val color = if on: MARK else: INK
             if e.radius == 0:
-                val along = [e.a] + e.bend + [e.b]
-                for i in 1..along.len(): put_line(c, f, along[i - 1], along[i], color, if on: 3 else: 2)
+                c.path(e.name, ([e.a] + e.bend + [e.b]).map(\p: spot(f, p)), color, if on: 3 else: 2)
             else: put_circle(c, f, e, color, if on: 3 else: 2)
         for e in now.edges:
-            if e.corner != "": c.fill(Area(x: across(f, e.a) - 3, y: down(f, e.a) - 3, w: 7, h: 7), if e.corner == self.selected: MARK else: INK)
+            if e.corner != "": c.fill(e.corner, Area(x: across(f, e.a) - 3, y: down(f, e.a) - 3, w: 7, h: 7), if e.corner == self.selected: MARK else: INK)
         self.draw_rules(c, f, now)
         self.draw_points(c, f)
 
@@ -1063,7 +1067,7 @@ class LinkedView:
         val ring = now.edges.filter(\e: e.corner != "")
         if ring.len() == 0: return
         val a = self.sketch()
-        c.write(a.x + 8, a.y + a.h - self.row() - 4, freedom_text(now), FAINT, self.dots())
+        c.write("sketch", a.x + 8, a.y + a.h - self.row() - 4, freedom_text(now), FAINT, self.dots())
         var used: [text] = []
         for rule in find_step(now.design, self.sketch_name()).unwrap().shapes:
             if not is_constraint(rule.op): continue
@@ -1080,25 +1084,25 @@ class LinkedView:
             val level = used.filter(\u: u == spot).len()
             used.push(spot)
             val inner = if x / 2 > a.x + a.w / 2: 0 - 5 - sign.len() * 6 * self.dots() else: 5
-            c.write(x / 2 + inner, y / 2 - 4 - self.row() * (level + 1), sign, RULE, self.dots())
+            c.write(rule.id, x / 2 + inner, y / 2 - 4 - self.row() * (level + 1), sign, RULE, self.dots())
 
     # The shape being drawn, up to the pointer.
     me draw_points(c: Canvas, f: Fit):
         var all = self.points
         if all.len() > 0:
             if val p = self.over: all = all + [p]
-        for p in all: c.fill(Area(x: across(f, p) - 2, y: down(f, p) - 2, w: 5, h: 5), MARK)
+        for p in all: c.fill("drawing", Area(x: across(f, p) - 2, y: down(f, p) - 2, w: 5, h: 5), MARK)
         if all.len() < 2: return
         val a = all[0]
         val b = all[1]
         if self.tool == "box":
             val ring = [a, Point2(x: b.x, y: a.y), b, Point2(x: a.x, y: b.y)]
-            for i in 0..4: put_line(c, f, ring[i], ring[(i + 1) % 4], MARK, 1)
+            for i in 0..4: put_line(c, f, "drawing", ring[i], ring[(i + 1) % 4], MARK, 1)
         elif self.tool == "circle":
             val r = round_nm(sqrt_f64(square((b.x.nm - a.x.nm) as f64) + square((b.y.nm - a.y.nm) as f64)))
-            if r > 0: put_circle(c, f, Edge(name: "", line: 0, a: a, b: a, radius: r, corner: "", bend: []), MARK, 1)
+            if r > 0: put_circle(c, f, Edge(name: "drawing", line: 0, a: a, b: a, radius: r, corner: "", bend: []), MARK, 1)
         else:
-            for i in 0..(all.len() - 1): put_line(c, f, all[i], all[i + 1], MARK, 1)
+            for i in 0..(all.len() - 1): put_line(c, f, "drawing", all[i], all[i + 1], MARK, 1)
 
 fn bare(corner: text) -> text: part(corner, (corner.index_of(".") ?? -1) + 1, corner.len())
 
@@ -1130,17 +1134,18 @@ fn square(v: f64) -> f64: v * v
 fn across(f: Fit, p: Point2) -> i64: (f.x + (p.x.nm as f64) * f.scale) as i64
 fn down(f: Fit, p: Point2) -> i64: (f.y - (p.y.nm as f64) * f.scale) as i64
 
-fn put_line(c: Canvas, f: Fit, a: Point2, b: Point2, color: u32, thick: i64):
-    c.line(f.x + (a.x.nm as f64) * f.scale, f.y - (a.y.nm as f64) * f.scale, f.x + (b.x.nm as f64) * f.scale, f.y - (b.y.nm as f64) * f.scale, color, thick)
+fn spot(f: Fit, p: Point2) -> Spot: Spot(x: f.x + (p.x.nm as f64) * f.scale, y: f.y - (p.y.nm as f64) * f.scale)
+
+fn put_line(c: Canvas, f: Fit, name: text, a: Point2, b: Point2, color: u32, thick: i64): c.path(name, [spot(f, a), spot(f, b)], color, thick)
 
 fn put_circle(c: Canvas, f: Fit, e: Edge, color: u32, thick: i64):
-    val x = f.x + (e.a.x.nm as f64) * f.scale
-    val y = f.y - (e.a.y.nm as f64) * f.scale
+    val m = spot(f, e.a)
     val r = (e.radius as f64) * f.scale
-    for i in 0..64:
+    var round: [Spot] = []
+    for i in 0..65:
         val a = (i as f64) * 0.09817477042468103
-        val b = a + 0.09817477042468103
-        c.line(x + r * cos_f64(a), y + r * sin_f64(a), x + r * cos_f64(b), y + r * sin_f64(b), color, thick)
+        round.push(Spot(x: m.x + r * cos_f64(a), y: m.y + r * sin_f64(a)))
+    c.path(e.name, round, color, thick)
 
 # Window points between a point and a curve.
 fn edge_distance(e: Edge, f: Fit, x: f64, y: f64) -> f64:
