@@ -50,6 +50,7 @@ fn reduced(num: i64, den: i64, length: i64, angle: i64, bare: bool) -> Quantity:
 
 # Digits with an optional fraction and exponent, as written.
 pub fn parse_number(source: text) -> Result<Quantity, text>:
+    if source.len() <= 18 and is_digits(source): return Ok(Quantity(num: source.to_i64(), den: 1, length: 0, angle: 0, bare: true))
     val pieces = source.replace("E", "e").split("e")
     val sides = pieces[0].split(".")
     if pieces.len() > 2 or sides.len() > 2: return Err("not a number: {source}")
@@ -116,6 +117,9 @@ pub fn negated(q: Quantity) -> Quantity:
     Quantity(num: 0 - q.num, den: q.den, length: q.length, angle: q.angle, bare: q.bare)
 
 pub fn sum(a: Quantity, b: Quantity, unit: LengthUnit) -> Result<Quantity, text>:
+    # Whole values of one kind, which most are, need no common divisor.
+    if a.den == 1 and b.den == 1 and a.length == b.length and a.angle == b.angle and magnitude(a.num) <= PRODUCT_LIMIT / 2 and magnitude(b.num) <= PRODUCT_LIMIT / 2:
+        return Ok(Quantity(num: a.num + b.num, den: 1, length: a.length, angle: a.angle, bare: a.bare and b.bare))
     val p = alike(a, b, unit)?
     val d = quantity_divisor(p.a.den, p.b.den)
     val left = times(p.a.num, p.b.den / d)?
@@ -131,6 +135,9 @@ pub fn product(a: Quantity, b: Quantity) -> Result<Quantity, text>:
 
 pub fn quotient(a: Quantity, b: Quantity) -> Result<Quantity, text>:
     if b.num == 0: return Err("division by zero")
+    if a.den == 1 and b.den == 1 and b.num > 0 and b.num <= PRODUCT_LIMIT and magnitude(a.num) <= PRODUCT_LIMIT:
+        val d = quantity_divisor(a.num, b.num)
+        return Ok(Quantity(num: a.num / d, den: b.num / d, length: a.length - b.length, angle: a.angle - b.angle, bare: a.bare and b.bare))
     product(a, reduced(b.den, b.num, 0 - b.length, 0 - b.angle, b.bare))
 
 # -1, 0 or 1.
