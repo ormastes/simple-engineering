@@ -16,6 +16,7 @@ New since 0.1.0-pre.2:
 
 - `fillet`, `bevel` and `import` steps, `check --geometry`, and drawings of whole assemblies work on Windows too, with the geometry program.
 - `check` takes about 16% less time.
+- `partdown view` and the window, which has to be built from source, draw through DrawIR, Engine2D and Engine3D of the Simple library.
 
 Known limits: the drawing window is not in these packages. `check` of 1,000 steps takes about 0.1 to 0.2 s, not the 0.05 s aimed for. Nothing has been checked on a real machine tool or printer: check a part in your CAD program before you make it.
 

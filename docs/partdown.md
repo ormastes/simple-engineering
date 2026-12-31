@@ -125,6 +125,8 @@ CI builds the program natively on Linux and on Windows Server 2025 and runs the 
 
 By hand on macOS arm64, 2026-12-29, not part of CI: Open CASCADE 8.0.1 read the STEP files of four fixtures (a plate at width 72, an inch block on XZ, a disc on YZ, a two-part assembly) as valid solids in millimetres. Volumes agreed with the closed form to a millionth of a mm³, and boxes and placements were as expected. trimesh 5.2.6 found the STL, 3MF and GLB meshes watertight with outward normals. ezdxf 1.4.5 found no errors in the three drawings.
 
+By hand on macOS arm64, 2026-12-31: Foxtrot (Formlabs, commit 69fb376), a STEP reader with its own geometry code and without Open CASCADE, read the plate at width 72, the plate with cut corners, the outline with arcs and the two-part assembly. All became closed meshes. Their volumes are at most 0.008 % above the closed forms, as its circles are polygons, and the lever stands where this program's own mesh has it.
+
 On macOS arm64, 2026-12-30, Open CASCADE 8.0.2 read a drawn L-shaped part with a hole and the plate with cut corners as valid solids, with the same volumes and boxes.
 
 The window opened on the plate on macOS arm64, 2026-12-30, and followed a change that another program saved. With the drawing by Engine2D and Engine3D it was opened again on 2026-12-31 and ran without an error, but the screen was off or locked, so only its pictures written to files have been looked at. Its clicks, drags and keys are tested without a window; nobody has used it by hand yet, and it was not opened on Linux.
