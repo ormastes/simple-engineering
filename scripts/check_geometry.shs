@@ -152,6 +152,32 @@ middle=$("$program" measure "$dir/upright.step" | awk -F'\t' '$1 == "box" { prin
 said "$(printf 'disc\t16.000000\t-7.000000\t3.000000')"
 [ "$(grep -c '^ring' "$dir/out")" = 1 ] || { cat "$dir/out" >&2; bad "the plate on XZ has not one outline"; }
 checked=$((checked + 1))
+# Exercise the workbench route too. In the XZ section the bore is a
+# circle at (16 - (-32), -7 - (-18)) from the lower left of the sheet.
+drawn upright section-y '<circle cx="48" cy="-11" r="3"/>' --at "$middle"
+drawn upright views 'data-feature="front"><circle cx="48" cy="-11" r="3"/>'
+# The inch block spans Y = -25.4 to -12.7 mm. Its sketch V spans -12.7
+# to +12.7 mm, so treating V as world Y would invert both decisions.
+cp "$here/test/fixtures/partdown/inch_block.partdown.sdn" "$dir/inch.partdown.sdn"
+drawn inch section-y '<circle cx="31.75" cy="-15.875" r="3.175"/>' --at -19
+# Read the DXF pairs independently. The same bore is measured in inches.
+"$bench" partdown preview "$dir/inch.partdown.sdn" --view section-y --at -19 --out "$dir/inch.dxf" > "$dir/out" || { cat "$dir/out" >&2; bad "no DXF for the inch block"; }
+awk '
+  { sub(/\r$/, "") }
+  NR % 2 { code = $1; next }
+  code == 9 { units = ($0 == "$INSUNITS") }
+  units && code == 70 { inch = ($1 == 1); units = 0 }
+  code == 0 { circle = ($0 == "CIRCLE"); x = y = 0 }
+  circle && code == 10 { x = $1 }
+  circle && code == 20 { y = $1 }
+  circle && code == 40 && x == 1.25 && y == 0.625 && $1 == 0.125 { bore = 1 }
+  END { exit !(inch && bore) }
+' "$dir/inch.dxf" || bad "the DXF bore and units disagree with the XZ section"
+checked=$((checked + 1))
+if "$bench" partdown preview "$dir/inch.partdown.sdn" --view section-y --at 0 --out "$dir/missed.svg" > "$dir/out"; then bad "a plane outside the XZ block cut it"; fi
+[ ! -e "$dir/missed.svg" ] || bad "an empty section left a drawing"
+said 'does not cut it'
+checked=$((checked + 1))
 for at in 99 32 -32; do if "$program" draw "$dir/rim.step" x "$at" > "$dir/out" 2>&1; then bad "a plane at x $at, beside the part or on its outer face, cuts it"; fi; done
 checked=$((checked + 5))
 drawn rim views '<circle cx="48" '

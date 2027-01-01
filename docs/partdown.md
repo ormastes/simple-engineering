@@ -50,6 +50,12 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 | `import: {file: "x.step"}` | one solid from a STEP file inside the folder of the design, at most 64 MiB, as the only body; its faces are `<step>.face1` and so on, in the order of the file. **Needs the geometry program** | own to the SDN form |
 | every other feature: arcs, slots, booleans, blind holes, patterns, mirrors, sliding joints, nested assemblies | refused by name and line | - |
 
+## Opening a source in Simple 3D
+
+Set `SIMPLE_PARTDOWN` to the absolute path of the trusted `simple-engineering` executable. With a Simple build that includes [model3d Partdown input](https://github.com/ormastes/simple/pull/22833), run `simple model3d inspect examples/gauge.part` or `simple model3d view examples/gauge.part`. The viewer asks the workbench for a scene. For output reaching the 16 MiB capture limit, use `partdown build` with a `.scene.sdn` output file and open that file instead.
+
+In the Engineering workbench, `partdown view examples/gauge.part --do "in pan-left pan-up" --out detail.ppm` produces a close-up without changing the source.
+
 ## Exactness
 
 - Values are exact fractions. A length that is no whole number of nanometres is an error; `--quantize nearest-nm` rounds it and says so.
@@ -61,7 +67,7 @@ The evidence column says where the meaning of the Partdown 2 spelling comes from
 
 ## The geometry program
 
-`fillet`, `bevel`, `import`, `check --geometry` and drawings of assemblies need `partdown-geometry`, a separate optional program built on Open CASCADE. Everything else works without it and never starts it. For Linux x86-64 it is a file of its own in the [pre-releases](https://github.com/ormastes/simple-engineering/releases) from 0.1.0-pre.2 on, and for Windows x86-64 from 0.1.0-pre.3 on, with a README that tells how to use it. Or build it once (git, cmake, clang and, on Linux, lld; on Windows in Git Bash with ninja and llvm-mingw; a few minutes and about 60 MB):
+`fillet`, `bevel`, `import`, `check --geometry` and body drawings of assemblies or XZ/YZ parts need `partdown-geometry`, a separate optional program built on Open CASCADE. Three views of outlines with hidden edges also use it. Local sketch previews work without it. For Linux x86-64 it is a file of its own in the [pre-releases](https://github.com/ormastes/simple-engineering/releases) from 0.1.0-pre.2 on, and for Windows x86-64 from 0.1.0-pre.3 on, with a README that tells how to use it. Or build it once (git, cmake, clang and, on Linux, lld; on Windows in Git Bash with ninja and llvm-mingw; a few minutes and about 60 MB):
 
 ```sh
 sh scripts/build_geometry.shs build/geometry-work ~/.local/partdown-geometry
@@ -103,6 +109,7 @@ The picture is a list of DrawIR commands that carry the names of the edges and v
 | E on a selected edge, a depth, Enter | makes it an arc that stands out by that much in its middle, or goes in with a minus; nothing typed or 0 makes it straight again |
 | M on a selected face, then click others | the distance or angle to each, or the diameter of a round face; M on the same face ends it |
 | Ctrl+Z, Ctrl+Y, Ctrl+S (or Cmd) | undo, redo, save |
+| Shift+arrow keys on the part | move the image by one tenth of the pane at the orbit center. Ordinary arrows turn the part. F recenters the part and resets zoom. Panning leaves dimensions and export coordinates unchanged |
 | drag, wheel, 1-7, F, X Y Z, [ ], C, H, I, A, W on the part | turn, zoom, standard views, fit, section, move it, no section, hide, isolate, show all, wider selection |
 
 Measurements come from the exact planes and axes, not from the triangles.
@@ -114,9 +121,9 @@ simple compile src/window/main.spl --format=native -o build/partdown-window
 SIMPLE_SPL_WINIT_PATH=<libspl_winit of the SDK> build/partdown-window part.partdown.sdn
 ```
 
-`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload`, `measure`, `draw:box`, `draw:circle`, `draw:corners`, `finish`, `horizontal`, `vertical`, `coincident`, `distance:<value>`, `bend:<depth>` and the words of `simple model3d view`.
+`partdown view <file> --do "click:1350,500 set:width=72 undo" --out view.ppm` does the same without a window, in a picture of `--size` 1440x860. Its steps are `click:x,y`, `drag:x,y,x,y`, `select:name`, `line:n`, `set:name=value`, `undo`, `redo`, `save`, `reload`, `measure`, `draw:box`, `draw:circle`, `draw:corners`, `finish`, `horizontal`, `vertical`, `coincident`, `distance:<value>`, `bend:<depth>`, `pan-left`, `pan-right`, `pan-up`, `pan-down` and the words of `simple model3d view`.
 
-`partdown new <file.partdown.sdn>` writes an empty part to draw in. Shapes are drawn only in the SDN form. The three-view drawing of an outline with hidden edges needs the geometry program; sketch and section drawings take every outline.
+`partdown new <file.partdown.sdn>` writes an empty part to draw in. Shapes are drawn only in the SDN form. Sketch drawings stay in the sketch plane. Body views and sections use world coordinates. For an XZ or YZ sketch, install the geometry program to produce these body drawings. A section at `--at -19` means −19 mm on the selected world axis, including for inch designs. XY outlines with hidden edges also need the geometry program for three views.
 
 Not there yet: constraints between arcs or on their radius, and chamfered corners of an outline with arcs.
 

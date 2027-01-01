@@ -11,7 +11,7 @@ use std.common.ui.draw_ir.{DrawIrCommand, DrawIrPoint, draw_ir_point, draw_ir_re
 use std.gpu.engine2d.backend_software.{SoftwareBackend}
 use std.gpu.engine3d.backend_software.{SoftwareBackend3D}
 use std.gpu.engine3d.types3d.{Vertex3D, vertex3d_pos_normal, material_unlit, mat4_identity, mat4_perspective, CULL_NONE}
-use std.gpu.scene_view.view3d.{Vec3, Part3, Camera3, Cut3, vec3, bounds_of, cut_corners, depth_range, shaded_color, part_matches}
+use std.gpu.scene_view.view3d.{Vec3, Part3, Camera3, Cut3, vec3, bounds_of, cut_corners, bounds_middle, bounds_radius, shaded_color, part_matches}
 
 struct Area:
     x: i64
@@ -140,15 +140,21 @@ fn corner(p: Vec3) -> Vertex3D: vertex3d_pos_normal(p.x as f32, p.y as f32, p.z 
 pub fn draw_body(c: Canvas, a: Area, parts: [Part3], cam: Camera3, paper: u32, selected: text, mark: u32):
     val whole = bounds_of(parts)
     if a.w <= 0 or a.h <= 0 or whole.is_none(): return
-    val depth = depth_range(cam, whole.unwrap())
     val ahead = unit3(less(cam.target, cam.eye))
+    # Panning changes eye-to-center distance but not depth along the
+    # viewing axis. Clip against the sphere projected onto that axis.
+    val center_z = dot3(less(bounds_middle(whole.unwrap()), cam.eye), ahead)
+    val radius = bounds_radius(whole.unwrap()) * 1.01
+    val far_z = center_z + radius
+    if far_z <= 0.0: return
+    val near_z = if center_z - radius > far_z / 10000.0: center_z - radius else: far_z / 10000.0
     val side = unit3(cross3(ahead, cam.up))
     val above = cross3(side, ahead)
-    val near = Cut3(axis: "z", at: 0.0 - depth[0], keep_high: false)
+    val near = Cut3(axis: "z", at: 0.0 - near_z, keep_high: false)
     if c.solid.w.to_i64() != a.w or c.solid.h.to_i64() != a.h: c.solid.init(a.w as i32, a.h as i32)
     val engine = c.solid
     engine.set_cull_mode(CULL_NONE)
-    engine.set_camera(mat4_identity(), mat4_perspective((cam.fov_deg * 0.017453292519943295) as f32, (a.w as f64 / a.h as f64) as f32, depth[0] as f32, depth[1] as f32))
+    engine.set_camera(mat4_identity(), mat4_perspective((cam.fov_deg * 0.017453292519943295) as f32, (a.w as f64 / a.h as f64) as f32, near_z as f32, far_z as f32))
     engine.clear(paper)
     engine.clear_depth()
     val still = mat4_identity()
