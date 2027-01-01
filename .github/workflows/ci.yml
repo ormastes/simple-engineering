@@ -77,11 +77,24 @@ jobs:
           "$simple_bin" --version
           echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          sh scripts/native_cache_key.shs "$cache_dir"/*.spk.sha256 >> "$GITHUB_OUTPUT"
+
+      - name: Restore native executables for identical build inputs
+        id: compiled
+        uses: actions/cache@v4
+        with:
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.inputs }}
+          path: |
+            build/workbench
+            build/partdown-window
+            build/specs
+            build/wrong_spec
 
       # Interpreted, half of the specs need more than the 16 GB of this machine,
       # and std.spec does not build natively. See scripts/native_specs.shs.
       - name: Build natively, replay the scripts and run every spec
         env:
+          CACHE_HIT: ${{ steps.compiled.outputs.cache-hit }}
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
         run: |
           set -eu
@@ -92,6 +105,7 @@ jobs:
           cp -RL "$PWD/_simple_stdlib/src/lib" src/lib
           mkdir -p build
           build() {
+            if [ "$CACHE_HIT" = true ] && [ -s "$2" ] && [ -x "$2" ]; then return 0; fi
             timeout 1200 "$SIMPLE_BIN" compile "$1" --format=native -o "$2" >"$2.log" 2>&1 || {
               echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; exit 1; }
           }
@@ -208,6 +222,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the compiler (SHA-256 verified) and llvm-mingw
+        id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -222,7 +237,21 @@ jobs:
           mkdir -p "$USERPROFILE/.simple/toolchains"
           /c/Windows/System32/tar.exe -xf llvm-mingw-20261215-ucrt-x86_64.zip -C "$USERPROFILE/.simple/toolchains"
 
+          cd "$GITHUB_WORKSPACE"
+          sh scripts/native_cache_key.shs "$RUNNER_TEMP"/*.spk.sha256 >> "$GITHUB_OUTPUT"
+
+      - name: Restore native executables for identical build inputs
+        id: compiled
+        uses: actions/cache@v4
+        with:
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.inputs }}
+          path: |
+            build/workbench.exe
+            build/specs.exe
+
       - name: Build natively and run every spec
+        env:
+          CACHE_HIT: ${{ steps.compiled.outputs.cache-hit }}
         run: |
           set -eu
           PATH="$(cygpath -u "$USERPROFILE")/.simple/toolchains/$(ls "$USERPROFILE/.simple/toolchains")/bin:$PATH"
@@ -239,6 +268,7 @@ jobs:
           cp -R _rc/tools/counterpart tools/
           cp -R _rc/examples/09_embedded examples/
           build() {
+            if [ "$CACHE_HIT" = true ] && [ -s "$2" ] && [ -x "$2" ]; then return 0; fi
             timeout 1800 "$SIMPLE_BINARY" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 || {
               echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; tail -n 5 "$2.log"; exit 1; }
           }

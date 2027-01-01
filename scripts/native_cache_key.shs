@@ -1,0 +1,12 @@
+#!/bin/sh
+# Only the root prose, doc/ and docs/ are independent of the native build.
+# Include the runner image and the verified compiler checksum in addition to
+# the repository inputs. The Windows toolchain checksum is in the workflow.
+set -eu
+product=$(git ls-tree HEAD | awk -F '\t' '$2 != "README.md" && $2 != "doc" && $2 != "docs"' | sha256sum)
+library=$(git -C _simple_stdlib rev-parse HEAD:src/lib)
+runtime=none
+if [ -d _rc ]; then runtime=$(git -C _rc rev-parse HEAD); fi
+compiler=$(cat "$1")
+key=$(printf '%s\n' "$ImageOS" "$ImageVersion" "$product" "$library" "$runtime" "$compiler" | sha256sum)
+printf 'inputs=%s\n' "${key%% *}"
