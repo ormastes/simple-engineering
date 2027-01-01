@@ -5,14 +5,14 @@ use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use engineering.partdown.assembly.{read_design}
 use engineering.partdown.model.{bind_part}
 
-# Same dependency tree as scripts/check_times.shs. The control alternates
-# equivalent operands to keep adjacent expressions distinct.
-fn warm_source(control: bool) -> text:
-    val label = if control: "너비 Δ" else: "Width"
+# Same dependency tree as scripts/check_times.shs. Vary label encoding
+# independently of operand order so each comparison changes one input.
+fn warm_source(mixed: bool, distinct: bool) -> text:
+    val label = if mixed: "너비 Δ" else: "Width"
     var lines = ["format: \"partdown\"", "version: 1", "units: \{length: \"mm\", angle: \"deg\"\}", "part:", "  name: \"Generated\"", "  material: \"PLA\"", "  steps:", "    - id: v0", "      param: \{type: \"length\", value: 64, in: [50, 80], label: \"{label}\"\}"]
     for i in 1..998:
         val parent = i / 2
-        val formula = if control and i % 2 == 0: "v0 / 4 + v{parent} / 2" else: "v{parent} / 2 + v0 / 4"
+        val formula = if distinct and i % 2 == 0: "v0 / 4 + v{parent} / 2" else: "v{parent} / 2 + v0 / 4"
         lines.push("    - id: v{i}")
         lines.push("      let: \"{formula}\"")
     lines.push("    - id: outline\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: boundary\n            rect: \{width: \"v0\", height: 36, center: [0, 0]\}")
@@ -23,22 +23,38 @@ fn warm_source(control: bool) -> text:
 # Shared CI hosts report the distribution without a machine-specific verdict.
 fn warm_samples(source: text, profile: text) -> i64:
     var samples: [i64] = []
+    var decode_times: [i64] = []
+    var bind_times: [i64] = []
     for i in 0..41:
         val start = time_now_unix_micros()
         val parsed = read_design(source)
         if parsed.is_err(): return -1
         val design = parsed.unwrap()
+        val decoded = time_now_unix_micros()
         val model = bind_part(design, [], false)
-        val elapsed = time_now_unix_micros() - start
+        val finished = time_now_unix_micros()
         if design.steps.len() != 1000 or model.diagnostics.len() != 0 or model.solids.len() != 1: return -2
-        if i > 0: samples.push(elapsed)
+        if decoded < start or finished < decoded: return -3
+        if i > 0:
+            samples.push(finished - start)
+            decode_times.push(decoded - start)
+            bind_times.push(finished - decoded)
+    # Nearest ranks 20 and 38 of 40. Total percentiles use paired samples,
+    # since the slowest decode and bind need not occur together.
     samples.sort()
-    print "WARM: {profile}, 1000 steps, 40 samples, p95 {samples[37]} us"
+    decode_times.sort()
+    bind_times.sort()
+    print "WARM: {profile}, 1000 steps, 40 samples, p95 {samples[37]} us, p50 {samples[19]} us"
+    print "WARM DECODE: {profile}, p50 {decode_times[19]} us, p95 {decode_times[37]} us"
+    print "WARM BIND: {profile}, p50 {bind_times[19]} us, p95 {bind_times[37]} us"
     samples.len()
 
 describe "warm native Partdown decode and binding":
     it "binds the generated dependency tree in one process":
-        expect(warm_samples(warm_source(false), "ASCII")).to_equal(40)
+        expect(warm_samples(warm_source(false, false), "ASCII")).to_equal(40)
+
+    it "binds distinct adjacent expressions with the same ASCII label":
+        expect(warm_samples(warm_source(false, true), "ASCII distinct")).to_equal(40)
 
     it "binds distinct adjacent expressions with a mixed UTF-8 label":
-        expect(warm_samples(warm_source(true), "mixed")).to_equal(40)
+        expect(warm_samples(warm_source(true, true), "mixed")).to_equal(40)
