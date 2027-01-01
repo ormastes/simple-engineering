@@ -54,6 +54,27 @@ describe "the picture":
         expect(c.path_at(14, 8)).to_equal("")
         expect(c.path_at(7, 10)).to_equal("")
 
+    it "acknowledges a drag at three pixels without committing the edit":
+        val v = LinkedView.open(PLATE, 1440, 860).unwrap()
+        val source = v.session.source
+        val frame = v.draw().pixels()
+        val start = (v.bar().y + 5 + v.row()) * 1440
+        val prior = frame.slice(start, start + 1440 * v.row())
+        expect(v.starts_drag(934, 350)).to_equal(false)
+        v.press(931, 350)
+        expect(v.starts_drag(933, 350)).to_equal(false)
+        expect(v.starts_drag(934, 350)).to_equal(true)
+        val notice = v.drag_pixels()
+        var changed = 0
+        for i in 0..prior.len():
+            if prior[i] != notice[start + i]: changed = changed + 1
+        expect(changed).to_be_greater_than(0)
+        expect(v.session.source).to_equal(source)
+        expect(v.trial.is_none()).to_equal(true)
+        v.move(945, 350)
+        expect(v.starts_drag(960, 350)).to_equal(false)
+        expect(v.session.source).to_equal(source)
+
     it "shows progress over the retained status line only":
         val v = LinkedView.open(PLATE, 1440, 860).unwrap()
         expect(v.working_pixels().len()).to_equal(0)

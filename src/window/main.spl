@@ -6,7 +6,7 @@
 # window library. All behaviour is in engineering.partdown.linked.
 
 use std.nogc_sync_mut.sffi.cli_args.{get_cli_args}
-use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms, time_now_nanos}
 use std.nogc_sync_mut.ui.gui_renderer.{GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_REDRAW_REQUESTED, GUI_EVT_RESIZED, GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL}
 use engineering.partdown.linked.{LinkedView}
 
@@ -50,8 +50,9 @@ fn still_wanted(gui: GuiRenderer, v: LinkedView, closing: Closing) -> bool:
 
 fn main() -> i64:
     val args = get_cli_args()
-    if args.len() != 1:
-        print "usage: partdown-window <file.partdown.sdn | file.part>"
+    val timing = args.len() == 2 and args[1] == "--timings"
+    if args.len() != 1 and not timing:
+        print "usage: partdown-window <file.partdown.sdn | file.part> [--timings]"
         return 2
     val got = LinkedView.open(args[0], WIDE, TALL)
     if got.is_err():
@@ -81,6 +82,7 @@ fn main() -> i64:
             val e = closing.next(gui)
             polled = polled + 1
             if e.kind == GUI_EVT_NONE: break
+            val started = if timing and e.kind == GUI_EVT_MOUSE_MOVED: time_now_nanos() else: 0
             idle = 0
             val at = gui.scale_pointer_to_surface(e.x, e.y, WIDE, TALL)
             var close = false
@@ -93,6 +95,14 @@ fn main() -> i64:
                 else: v.release(at[0], at[1])
                 dirty = true
             elif e.kind == GUI_EVT_MOUSE_MOVED:
+                # Submit once at the drag threshold, before the full redraw.
+                if v.starts_drag(at[0], at[1]):
+                    val notice = v.drag_pixels()
+                    val submitted = notice.len() > 0 and gui.present_argb_u32(WIDE, TALL, notice)
+                    dirty = true
+                    if timing:
+                        val elapsed = time_now_nanos() - started
+                        print "drag_ack: \{submitted: {submitted}, elapsed_ns: {elapsed}\}"
                 if v.move(at[0], at[1]):
                     dirty = true
             elif e.kind == GUI_EVT_MOUSE_WHEEL:

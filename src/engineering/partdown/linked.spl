@@ -343,11 +343,23 @@ class LinkedView:
     # Reuse the last picture. Change only the status line, leaving the
     # revision and any earlier-picture warning visible until the next draw.
     fn working_pixels() -> [u32]:
+        self.notice_pixels("Building geometry... Esc stops a long job")
+
+    # Acknowledge intent before binding parameters or rebuilding the body.
+    # Neither this nor the progress overlay changes the saved document.
+    fn starts_drag(x: i64, y: i64) -> bool:
+        if self.hand.area != "sketch" and self.hand.area != "corner": return false
+        self.hand.edge != "" and not self.hand.moved and self.past_threshold(x, y)
+
+    fn drag_pixels() -> [u32]:
+        self.notice_pixels("Dragging " + self.hand.edge + "...")
+
+    fn notice_pixels(message: text) -> [u32]:
         if val c = self.sheet:
             val y = self.bar().y + 5 + self.row()
             c.paint.clear_clip()
             c.paint.draw_rect_filled(0, y as i32, self.w as i32, self.row() as i32, PAPER)
-            c.paint.draw_text_spaced(6, y as i32, "Building geometry... Esc stops a long job", INK, (7 * self.dots()) as i32)
+            c.paint.draw_text_spaced(6, y as i32, message, INK, (7 * self.dots()) as i32)
             return c.paint.lend_framebuffer()
         []
 
@@ -815,6 +827,11 @@ class LinkedView:
             self.select(if e.is_some(): e.unwrap().name else: "")
             self.hand.edge = self.selected
 
+    fn past_threshold(x: i64, y: i64) -> bool:
+        val dx = x - self.hand.x
+        val dy = y - self.hand.y
+        dx * dx + dy * dy >= 9
+
     # True when the picture has to be drawn again.
     me move(x: i64, y: i64) -> bool:
         if self.tool != "" and inside(self.sketch(), x, y):
@@ -823,7 +840,7 @@ class LinkedView:
         if self.hand.area == "" or self.hand.area == "draw": return false
         val dx = x - self.hand.x
         val dy = y - self.hand.y
-        if not self.hand.moved and dx * dx + dy * dy < 9: return false
+        if not self.hand.moved and not self.past_threshold(x, y): return false
         if self.hand.area == "body":
             self.view = drag_view(self.view, dx as f64, dy as f64)
             self.hand.x = x
