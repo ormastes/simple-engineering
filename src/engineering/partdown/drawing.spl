@@ -94,12 +94,18 @@ pub fn pick_sketch(m: PartModel, id: text) -> Result<SketchModel, text>:
     val last: SketchModel = all[all.len() - 1]
     Ok(last)
 
+# A plate uses sketch U,V and thickness as world X,Y,Z. An XY offset
+# translates only Z, which is measured from the bottom on the sheet.
+# XZ and YZ rotate those axes, so their body views need the placed STEP.
+fn rotated_plate(m: PartModel) -> bool:
+    m.solids.len() > 0 and m.solids[0].basis.name != "xy"
+
 # Whether the drawing has to come from the geometry program: it draws every
 # body, this program only its own, and three views only without hidden edges.
 pub fn needs_projection(m: PartModel, view: View) -> bool:
     match view:
         case View.Sketch(_): false
-        case View.Section(_): m.finish.len() > 0 or (m.solids.len() > 0 and solid_plate(m.solids[0], m.material).is_err())
+        case View.Section(_): m.finish.len() > 0 or rotated_plate(m) or (m.solids.len() > 0 and solid_plate(m.solids[0], m.material).is_err())
         case View.ThreeViews: m.finish.len() > 0 or (m.solids.len() > 0 and view_entities(m, view, ExactLength(nm: 2500000)).is_err())
 
 fn curve_shape(c: Curve, dx: i64, dy: i64) -> Shape:
@@ -186,6 +192,7 @@ fn view_entities(m: PartModel, view: View, height: ExactLength) -> Result<[Entit
     val sketch = match view:
         case View.Sketch(_): true
         case _: false
+    if not sketch and rotated_plate(m): return Err("body views on XZ or YZ need the geometry program for world coordinates")
     if not sketch and m.finish.len() > 0: return Err("this drawing cannot show {m.finish[0].id}; build the part and look at its STEP file")
     match view:
         case View.Sketch(id): Ok(sketch_entities(pick_sketch(m, id)?, m.solids, height.nm * 3))

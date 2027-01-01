@@ -69,7 +69,7 @@ fn main() -> i64:
     print "drag an edge: change its value; click: select; Enter: type a value; Ctrl+Z, Ctrl+Y, Ctrl+S: undo, redo, save"
     print "draw: B rectangle, O circle or hole, P outline through corners; drag a corner to move it"
     print "constrain an edge or two corners: L level, U upright, N on the origin, D distance; again takes it away; E bends an edge"
-    print "part: drag, wheel, 1-7 views, F fit, X Y Z section, [ ] move it, C none, H hide, I isolate, A all, W wider; M measure; R read the file, Esc close, or stop the geometry program while it works"
+    print "part: drag to turn, Shift+arrows to pan, wheel to zoom, 1-7 views, F fit and center, X Y Z section, [ ] move it, C none, H hide, I isolate, A all, W wider; M measure; R read the file, Esc close, or stop the geometry program while it works"
     var dirty = true
     var open = true
     var leaving = false

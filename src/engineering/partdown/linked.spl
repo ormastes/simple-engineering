@@ -8,7 +8,7 @@
 #
 # Everything here works in window points and needs no window.
 
-use std.common.math.special.{sqrt_f64, sin_f64, cos_f64}
+use std.common.math.special.{sqrt_f64, sin_f64, cos_f64, tan_f64}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.sffi.file_hash.{file_hash_sha256}
 use std.gpu.scene_view.view3d.{Part3, ViewState, Camera3, vec3, bounds_of, named_orbit, orbit_camera, shown_parts, pick_part, part_matches, drag_view, zoom_view, apply_view_action, view_key_action}
@@ -296,6 +296,10 @@ class LinkedView:
     # During a drag: the picture of the value under the pointer.
     trial: Picture?
     view: ViewState
+    # Tenths of the body pane, positive right and up. Keep whole steps so a
+    # reverse key returns exactly to the starting projection.
+    pan_x: i64
+    pan_y: i64
     selected: text
     # The face that distances are measured from, or "".
     base: text
@@ -328,7 +332,7 @@ class LinkedView:
         val made = make_picture(path, session.source, session.revision(), [], None)
         if made.is_err(): return Err("{path}: {made.unwrap_err()}")
         val view = ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
-        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, selected: "", base: "", earlier: "", asking: "", problem: "", status: "click a face, an edge, a line or a value" + made.unwrap().note, typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h, sheet: None))
+        Ok(LinkedView(path: path, disk: session.source, session: session, picture: made.unwrap(), trial: None, view: view, pan_x: 0, pan_y: 0, selected: "", base: "", earlier: "", asking: "", problem: "", status: "click a face, an edge, a line or a value" + made.unwrap().note, typing: false, typed: "", hand: idle_hand(), tool: "", points: [], over: None, w: w, h: h, sheet: None))
 
     # `ask` is called while the geometry program works, see Picture.going.
     me watch_with(ask: fn() -> bool): self.picture.going = Some(ask)
@@ -749,7 +753,24 @@ class LinkedView:
         val box = bounds_of(shown_parts(uncut, self.seen().parts))
         if box.is_none(): return None
         val a = self.body()
-        Some(orbit_camera(box.unwrap(), self.view.orbit, VIEW_FOV, (a.w as f64) / (a.h as f64)))
+        val aspect = (a.w as f64) / (a.h as f64)
+        val cam = orbit_camera(box.unwrap(), self.view.orbit, VIEW_FOV, aspect)
+        if self.pan_x == 0 and self.pan_y == 0: return Some(cam)
+        # Move eye and target together, opposite the requested picture motion.
+        # up cross (eye - target) is screen right scaled by the orbit distance.
+        val back = vec3(cam.eye.x - cam.target.x, cam.eye.y - cam.target.y, cam.eye.z - cam.target.z)
+        val up = cam.up
+        val reach = sqrt_f64(square(back.x) + square(back.y) + square(back.z))
+        val half_fov = cam.fov_deg * 0.017453292519943295 / 2.0
+        val step_size = 0.2 * tan_f64(half_fov)
+        val sideways = (self.pan_x as f64) * step_size * aspect
+        val above = (self.pan_y as f64) * step_size * reach
+        val dx = (up.y * back.z - up.z * back.y) * sideways + up.x * above
+        val dy = (up.z * back.x - up.x * back.z) * sideways + up.y * above
+        val dz = (up.x * back.y - up.y * back.x) * sideways + up.z * above
+        val eye = vec3(cam.eye.x - dx, cam.eye.y - dy, cam.eye.z - dz)
+        val target = vec3(cam.target.x - dx, cam.target.y - dy, cam.target.z - dz)
+        Some(Camera3(eye: eye, target: target, up: up, fov_deg: cam.fov_deg))
 
     # ---- the pointer ----
 
@@ -1004,13 +1025,23 @@ class LinkedView:
         elif code == 66: self.told(self.draw_with("box"))
         elif code == 79: self.told(self.draw_with("circle"))
         elif code == 80: self.told(self.draw_with("corners"))
+        elif shift and code >= 37 and code <= 40: self.told(self.look("pan-" + view_key_action(code)))
         else: self.told(self.look(view_key_action(code)))
         true
 
     # One word of the 3D viewer. Its Y is up, which is Z of the part.
     me look(word: text) -> Result<text, text>:
         val box = bounds_of(self.picture.parts)
+        if word == "fit":
+            self.pan_x = 0
+            self.pan_y = 0
         if word == "" or box.is_none(): return Ok("")
+        if word == "pan-left" or word == "pan-right":
+            self.pan_x = if word == "pan-left": self.pan_x - 1 else: self.pan_x + 1
+            return Ok("")
+        if word == "pan-up" or word == "pan-down":
+            self.pan_y = if word == "pan-down": self.pan_y - 1 else: self.pan_y + 1
+            return Ok("")
         val own = match word:
             case "cut-y": "cut-z"
             case "cut-z": "cut-y"

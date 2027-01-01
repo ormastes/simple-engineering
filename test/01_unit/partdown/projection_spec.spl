@@ -1,0 +1,38 @@
+# Coverage has not been measured.
+# @cover src/engineering/partdown/drawing.spl 0%
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use engineering.core.units.{ExactLength}
+use engineering.mech.section.{SectionPlane}
+use engineering.partdown.assembly.{read_design}
+use engineering.partdown.model.{PartModel, bind_part, solid_box}
+use engineering.partdown.drawing.{View, make_drawing, needs_projection, drawing_svg}
+
+fn projection_part(source: text) -> PartModel:
+    bind_part(read_design(source).unwrap(), [], false)
+
+describe "Partdown body drawings in world coordinates":
+    it "keeps a sketch local but never cuts an upright plate in sketch axes":
+        val source = file_read_text("test/fixtures/partdown/inch_block.partdown.sdn")
+        val xz = projection_part(source)
+        val yz = projection_part(source.replace("xz(1/2)", "yz(1/2)"))
+        expect(solid_box(xz.solids[0]).high_y).to_equal(-12700000)
+        expect(solid_box(yz.solids[0]).low_x).to_equal(12700000)
+        for m in [xz, yz]:
+            expect(needs_projection(m, View.Sketch(""))).to_equal(false)
+            expect(make_drawing(m, View.Sketch("")).is_ok()).to_equal(true)
+            for view in [View.ThreeViews, View.Section(SectionPlane.AtX(ExactLength(nm: 0))), View.Section(SectionPlane.AtY(ExactLength(nm: 0)))]:
+                expect(needs_projection(m, view)).to_equal(true)
+                expect(make_drawing(m, view).unwrap_err()).to_contain("world coordinates")
+
+    it "keeps XY cuts local when the offset moves only Z and datum frames are present":
+        val source = file_read_text("test/fixtures/partdown/linkage/base.partdown.sdn")
+        val base = projection_part(source)
+        val raised = projection_part(source.replace("on: \"xy\"", "on: \"xy(12)\""))
+        expect(raised.frames.len()).to_equal(2)
+        expect(solid_box(raised.solids[0]).low_z).to_equal(12000000)
+        for view in [View.ThreeViews, View.Section(SectionPlane.AtY(ExactLength(nm: -7000000)))]:
+            expect(needs_projection(raised, view)).to_equal(false)
+            val here = drawing_svg(base, make_drawing(base, view).unwrap())
+            val above = drawing_svg(raised, make_drawing(raised, view).unwrap())
+            expect(above).to_equal(here)

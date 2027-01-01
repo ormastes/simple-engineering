@@ -1,0 +1,52 @@
+# Coverage has not been measured, so no threshold is claimed.
+# @cover src/engineering/partdown/linked.spl 0%
+use std.spec
+use engineering.partdown.linked.{LinkedView, linked_step}
+
+val PLATE = "test/fixtures/partdown/gauge.partdown.sdn"
+
+describe "part view pan":
+    it "moves the drawn plate and the pick ray together, then fits again":
+        val v = LinkedView.open(PLATE, 1440, 860).unwrap()
+        val revision = v.picture.revision
+        expect(linked_step(v, "top").is_ok()).to_equal(true)
+        val a = v.body()
+        val x = a.x + a.w / 2
+        val y = a.y + a.h / 2
+        val above = y - a.h / 5
+        val i = above * 1440 + x
+        val background = v.draw().pixels()[i]
+        expect(v.face_at(x, y)).to_equal("blank.top")
+        expect(v.face_at(x, above)).to_equal("")
+        expect(linked_step(v, "pan-up").is_ok()).to_equal(true)
+        v.key(38, false, true)
+        expect(v.face_at(x, above)).to_equal("blank.top")
+        expect(v.face_at(x, y)).to_equal("")
+        expect(v.draw().pixels()[i] == background).to_equal(false)
+        v.wheel(1.0)
+        v.key(70, false, false)
+        expect(v.view.orbit.zoom).to_equal(1.0)
+        expect(v.face_at(x, y)).to_equal("blank.top")
+        expect(v.draw().pixels()[i]).to_equal(background)
+        expect(v.picture.revision).to_equal(revision)
+        expect(v.unsaved()).to_equal(false)
+
+    it "reverses headless panning with shifted arrows without changing the orbit":
+        val v = LinkedView.open(PLATE, 800, 600).unwrap()
+        val start = v.camera().unwrap()
+        val yaw = v.view.orbit.yaw_deg
+        expect(linked_step(v, "pan-right").is_ok()).to_equal(true)
+        expect(v.camera().unwrap().target.x < start.target.x).to_equal(true)
+        v.key(37, false, true)
+        expect(v.camera().unwrap().target.x).to_equal(start.target.x)
+        expect(linked_step(v, "pan-left").is_ok()).to_equal(true)
+        v.key(39, false, true)
+        expect(linked_step(v, "pan-down").is_ok()).to_equal(true)
+        expect(v.camera().unwrap().target.y > start.target.y).to_equal(true)
+        v.key(38, false, true)
+        expect(linked_step(v, "pan-up").is_ok()).to_equal(true)
+        v.key(40, false, true)
+        expect(v.camera().unwrap().target.y).to_equal(start.target.y)
+        expect(v.view.orbit.yaw_deg).to_equal(yaw)
+        v.key(39, false, false)
+        expect(v.view.orbit.yaw_deg == yaw).to_equal(false)
