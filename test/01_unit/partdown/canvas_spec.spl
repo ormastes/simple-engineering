@@ -44,6 +44,16 @@ describe "the picture":
             if p == INK_HERE: inked = inked + 1
         expect(inked).to_equal(25)
 
+    it "picks the last painted stroke and respects clipping and stroke width":
+        val c = Canvas.blank(20, 20, PAPER_HERE)
+        c.clip_to(Area(x: 4, y: 4, w: 10, h: 10))
+        c.path("rail", [Spot(x: 1.0, y: 8.0), Spot(x: 18.0, y: 8.0)], INK_HERE, 2)
+        c.path("post", [Spot(x: 8.0, y: 1.0), Spot(x: 8.0, y: 18.0)], INK_HERE, 1)
+        expect(c.path_at(8, 8)).to_equal("post")
+        expect(c.path_at(4, 9)).to_equal("rail")
+        expect(c.path_at(14, 8)).to_equal("")
+        expect(c.path_at(7, 10)).to_equal("")
+
     it "starts again on clean paper":
         val c = Canvas.blank(20, 20, PAPER_HERE)
         c.fill("a", Area(x: 0, y: 0, w: 20, h: 20), INK_HERE)

@@ -63,6 +63,7 @@ val USAGE_LINES = [
     "  check <file> [--geometry]   read, bind and check the design; with --geometry also its body, in the geometry program",
     "  inspect <file>          list parameters, bodies, parts, joints and digests",
     "  preview <file> --out <file.svg|file.dxf> [--view sketch[:name]|views|section-x|section-y] [--at <mm>]",
+    "  scene <file>   write scene SDN to stdout",
     "  build <file> --out <file.step|file.stl|file.3mf|file.glb|file.scene.sdn> [--out ...] [--tolerance <mm>] [--explode <mm>]",
     "  convert <file> --out <file.partdown.sdn|file.part|file.asm> [--replace]",
     "  edit <file> set <name> <value> | edit <file> rename <old> <new>   [--expect <revision>]",
@@ -366,15 +367,21 @@ fn body_mesh(m: PartModel, made: Finished, tolerance: f64) -> Result<Mesh, text>
     if made.by == "": solid_mesh(finished_solid(m)?, tolerance) else: Ok(made.mesh.unwrap())
 
 fn build_command(l: Loaded, o: Options) -> Outcome:
-    if o.outs.len() == 0: return Outcome(code: 2, output: "build needs --out <file>\n{usage()}")
+    val stream = o.words[0] == "scene"
+    if stream and o.outs.len() != 0: return Outcome(code: 2, output: "scene writes to stdout; use build for --out")
+    if not stream and o.outs.len() == 0: return Outcome(code: 2, output: "build needs --out <file>\n{usage()}")
     val all = complete(l)
     var lines = all.map(\d: diagnostic_line(l.path, d))
     if has_errors(all): return Outcome(code: 1, output: (lines + ["refused: nothing was written"]).join("\n"))
     var made: [Artifact] = []
     var set: MeshSet? = None
-    val ran = run_bodies(l, if needs_mesh(o.outs): o.tolerance else: 0.0, false)
+    val ran = run_bodies(l, if stream or needs_mesh(o.outs): o.tolerance else: 0.0, false)
     if ran.is_err(): return Outcome(code: 1, output: (lines + [diagnostic_line(l.path, geometry_failure(l, ran.unwrap_err())), "refused: nothing was written"]).join("\n"))
     val finished = ran.unwrap()
+    if stream:
+        match mesh_set(l, o, finished):
+            case Err(why): return refuse_outcome(why)
+            case Ok(scene_set): return Outcome(code: 0, output: write_scene(scene_set))
     var by = ""
     for f in finished:
         if f.by != "":
@@ -646,7 +653,7 @@ pub fn run_partdown(args: [text]) -> Outcome:
     val command = o.words[0]
     if command == "edit": return edit_command(o)
     if command == "new" and o.words.len() == 2: return new_command(o.words[1])
-    if o.words.len() != 2 or not ["check", "inspect", "preview", "build", "convert", "view"].contains(command): return Outcome(code: 2, output: usage())
+    if o.words.len() != 2 or not ["check", "inspect", "preview", "build", "scene", "convert", "view"].contains(command): return Outcome(code: 2, output: usage())
     if command == "view": return view_command(o.words[1], o)
     if command == "convert": return convert_command(o.words[1], o)
     val got = load(o.words[1], o)

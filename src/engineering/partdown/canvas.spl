@@ -91,6 +91,24 @@ class Canvas:
                         if (rows[row] >> (4 - column)) % 2 == 1: self.fill(name, Area(x: left + column * size, y: y + row * size, w: size, h: size), color)
             left = left + 6 * size
 
+    # Replay strokes in paint order into one pixel under the pointer.
+    # Translating both endpoints preserves Engine2D's line rounding.
+    fn path_at(x: i64, y: i64) -> text:
+        val probe = SoftwareBackend.create()
+        probe.init(1, 1)
+        var hit = ""
+        for c in self.commands:
+            if c.kind != DRAW_IR_COMMAND_PATH: continue
+            val r = c.clip_rect
+            if x < r.x or y < r.y or x >= r.x + r.width or y >= r.y + r.height: continue
+            probe.clear(0xFF000000)
+            for i in 1..c.points.len():
+                val a = c.points[i - 1]
+                val b = c.points[i]
+                probe.draw_line(a.x - (x as i32), a.y - (y as i32), b.x - (x as i32), b.y - (y as i32), 0xFFFFFFFF, 1)
+            if probe.lend_framebuffer()[0] == 0xFFFFFFFF: hit = c.component_id
+        hit
+
     # Good until the next call.
     me pixels() -> [u32]:
         self.paint.clear_clip()
