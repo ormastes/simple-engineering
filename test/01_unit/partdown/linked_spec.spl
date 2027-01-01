@@ -33,6 +33,15 @@ fn told(v: LinkedView, word: text) -> text:
 
 fn listed(lines: [i64]) -> text: lines.map(\n: "{n}").join(",")
 
+class ProgressOrder:
+    events: text
+    me started() -> bool:
+        self.events = self.events + "start"
+        true
+    me stop() -> bool:
+        self.events = self.events + "stop"
+        false
+
 describe "a geometry program that takes long":
     it "is stopped on request, and the last picture and the text stay":
         dir_create_all(OUT)
@@ -45,9 +54,12 @@ describe "a geometry program that takes long":
         val v = LinkedView.open("{OUT}/slow.partdown.sdn", 1440, 860).unwrap()
         val source = v.session.source
         val digest = v.picture.digest
-        v.watch_with(\: false)
+        val progress = ProgressOrder(events: "")
+        v.announce_with(\: progress.started())
+        v.watch_with(\: progress.stop())
         env_set("PARTDOWN_GEOMETRY", slow)
         expect(told(v, "set:{v.value_ids()[0]}=60")).to_equal("refused: " + STOPPED)
+        expect(progress.events).to_equal("startstop")
         expect(v.session.source).to_equal(source)
         expect(v.picture.digest).to_equal(digest)
         # R tries again.

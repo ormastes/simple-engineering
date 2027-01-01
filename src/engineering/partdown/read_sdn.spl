@@ -229,6 +229,10 @@ pub fn read_sdn(source: text) -> Result<Design, Diagnostic>:
     val items = (body.get("steps") ?? SdnValue.Null).as_array()
     if items.is_none(): return Err(failure("PD-FIELD", "{kind}.steps needs a list", 1, 1, ""))
     if items.unwrap().len() > STEP_LIMIT: return Err(failure("PD-LIMIT", "more than {STEP_LIMIT} steps", 1, 1, ""))
+    # Only successful, position-free expression syntax is shared. Names
+    # are still bound at each step, in document order.
+    var last_formula = ""
+    var last_args: [Arg] = []
     for item in items.unwrap():
         val named_or = named_item(item)
         if named_or.is_err(): return Err(failure("PD-STEP", named_or.unwrap_err(), index.at + 1, 1, ""))
@@ -245,12 +249,19 @@ pub fn read_sdn(source: text) -> Result<Design, Diagnostic>:
             notes.push(failure("PD-UNSUPPORTED", "{op} is not supported in {kind}", line, 1, named.id))
             steps.push(opaque(named, op, line))
             continue
+        val formula = if op == "let": (content.as_str() ?? "") else: ""
+        if formula != "" and formula == last_formula:
+            steps.push(Step(id: named.id, op: op, args: last_args, shapes: [], line: line, source: ""))
+            continue
         val args = arguments(op, content, line)
         if args.is_err():
             val why = args.unwrap_err()
             notes.push(failure(if why.contains("does not support"): "PD-UNSUPPORTED" else: "PD-ARGUMENT", why, line, 1, named.id))
             steps.push(opaque(named, op, line))
             continue
+        if formula != "":
+            last_formula = formula
+            last_args = args.unwrap()
         var shapes: [ShapeStep] = []
         if op == "sketch":
             val found = read_shapes(content, index)

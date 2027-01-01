@@ -54,6 +54,22 @@ describe "the picture":
         expect(c.path_at(14, 8)).to_equal("")
         expect(c.path_at(7, 10)).to_equal("")
 
+    it "shows progress over the retained status line only":
+        val v = LinkedView.open(PLATE, 1440, 860).unwrap()
+        expect(v.working_pixels().len()).to_equal(0)
+        val frame = v.draw().pixels()
+        val start = (v.bar().y + 5 + v.row()) * 1440
+        val prior = frame.slice(start - 1440, start + 1440 * v.row())
+        val working = v.working_pixels()
+        var changed = 0
+        var outside = 0
+        for i in 0..prior.len():
+            if working[start - 1440 + i] != prior[i]:
+                if i < 1440: outside = outside + 1
+                else: changed = changed + 1
+        expect(outside).to_equal(0)
+        expect(changed).to_be_greater_than(0)
+
     it "starts again on clean paper":
         val c = Canvas.blank(20, 20, PAPER_HERE)
         c.fill("a", Area(x: 0, y: 0, w: 20, h: 20), INK_HERE)

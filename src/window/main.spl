@@ -16,6 +16,15 @@ val TALL = 860
 # The close that came while the geometry program worked, for the next round.
 class Closing:
     held: GuiWindowEvent?
+    busy: bool
+
+    # Show the notice once across all bodies built before the next draw.
+    me announce(gui: GuiRenderer, v: LinkedView) -> bool:
+        if self.busy: return true
+        val pixels = v.working_pixels()
+        if pixels.len() > 0:
+            self.busy = gui.present_argb_u32(WIDE, TALL, pixels)
+        self.busy
 
     me next(gui: GuiRenderer) -> GuiWindowEvent:
         if val e = self.held:
@@ -23,14 +32,13 @@ class Closing:
             return e
         gui.poll_event()
 
-# Asked while the geometry program works, after half a second: says so in the
-# window, and stops at Esc or when the window is closed. Other keys and clicks
+# After half a second, stop at Esc or when the window is closed. Other keys and clicks
 # made while it works are dropped: they were meant for the picture before it.
 fn still_wanted(gui: GuiRenderer, v: LinkedView, closing: Closing) -> bool:
-    val working = "the geometry program works; Esc stops it"
-    if v.status != working:
-        v.status = working
-        gui.present_argb_u32(WIDE, TALL, v.draw().pixels())
+    # A job can begin before the window has presented its first frame.
+    if not closing.busy:
+        if v.sheet.is_none(): v.draw().pixels()
+        closing.announce(gui, v)
     while true:
         val e = gui.poll_event()
         if e.kind == GUI_EVT_NONE: return true
@@ -55,7 +63,8 @@ fn main() -> i64:
         print "error: no window could be opened; partdown view <file> --out <file.ppm> draws into a file"
         return 1
     val gui = made.unwrap()
-    val closing = Closing(held: None)
+    val closing = Closing(held: None, busy: false)
+    v.announce_with(\: closing.announce(gui, v))
     v.watch_with(\: still_wanted(gui, v, closing))
     print "drag an edge: change its value; click: select; Enter: type a value; Ctrl+Z, Ctrl+Y, Ctrl+S: undo, redo, save"
     print "draw: B rectangle, O circle or hole, P outline through corners; drag a corner to move it"
@@ -105,11 +114,13 @@ fn main() -> i64:
                     open = false
             elif (e.kind == GUI_EVT_KEYBOARD or e.kind == GUI_EVT_MOUSE_BUTTON) and e.pressed:
                 leaving = false
-        if open and dirty:
+        # Even a refused or unchanged edit must clear the transient notice.
+        if open and (dirty or closing.busy):
             if not gui.present_argb_u32(WIDE, TALL, v.draw().pixels()):
                 print "error: the window took no picture"
                 code = 1
                 open = false
+            closing.busy = false
             dirty = false
         elif open:
             sleep_ms(16)
