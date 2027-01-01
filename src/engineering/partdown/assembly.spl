@@ -107,6 +107,8 @@ pub fn file_of(path: text) -> text:
 
 # Either format, told apart by content.
 pub fn read_design(source: text) -> Result<Design, Diagnostic>:
+    # Avoid allocating every line just to recognize a native document.
+    if source.starts_with("format:"): return read_sdn(source)
     for raw in source.split("\n"):
         val line = raw.trim()
         if line == "" or line.starts_with("//"): continue

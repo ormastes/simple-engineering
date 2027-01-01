@@ -69,7 +69,7 @@ export PARTDOWN_GEOMETRY=~/.local/partdown-geometry/bin/partdown-geometry   # or
 ```
 
 - Without it, `check` says that the body was not built, `build` is refused, and the linked view shows the body before these steps and says so. No output passes the unfinished body off as the part.
-- Each job is one process with a limit of two minutes. In the window, Esc stops a job that takes longer than half a second; the text and the last picture stay, and R tries again. A crash, a time-out or an unreadable answer is a refusal that writes nothing.
+- Each job is one process with a limit of two minutes. Once the window has a frame, it updates the status line before starting an uncached external build. It reuses the displayed pixels and keeps the revision visible. Esc stops a job that takes longer than half a second; the text and the last picture stay, and R tries again. A crash, a time-out or an unreadable answer is a refusal that writes nothing.
 - Every step must give one valid solid. An edge that runs into another feature is refused: Open CASCADE can return a solid there that is valid and still wrong. In one such case it was 0.9 mm³ too large.
 - `check --geometry` also measures bodies that need no such step and refuses if the two programs disagree by more than one part in 10⁹.
 - The STEP file is read back and compared before it is taken. The same part gives the same file.
@@ -146,6 +146,8 @@ A new process for each command, on an Apple M5 Max with macOS, 2026-12-30, from 
 | `build` of the plate with a new width, STEP and scene | 6 ms | 6 ms | 4 MiB | 40 |
 
 In the linked view, one step of a drag recomputes sketch and body in about 1 ms, and drawing 1440x860 points takes 51 ms for the plate and 98 ms for the plate with the lever (mean of ten, 2026-12-31, on the same machine). That is inside the 120 ms for an edit, but not within one frame of a 60 Hz screen. CI prints the times of `check` on its shared Linux x86-64 machine for comparison.
+
+The native suite also reports `WARM` times for strict decoding and binding of 1,000 steps in one process. Each profile discards one warm-up and reports the 38th of 40 sorted samples. The mixed UTF-8 control reverses the operands on alternating steps to avoid repeated adjacent formulas. These measurements exclude disk access, command reporting and rendering. The reader reuses the last successfully parsed let expression within a document, while binding each step separately.
 
 Labels and comments in other scripts take the same time. The table is older than the present word scanner. With it, `check` at 1,000 steps takes 80 ms instead of 94 ms (medians, both measured side by side on 2026-12-30 with other work running). The design asks for 50 ms at 1,000 steps, which is not met. It asks for 120 ms for an edit of the plate, and a full rebuild takes 6 ms, so there is no cache of partial results. The design's reference is an installed package on a named Linux x86-64 machine. Each build measures its package on a shared build machine with `scripts/measure_package.shs`. This is 2026-12-30, Intel Xeon Platinum 8370C, 4 processors, Linux 7.0, 40 runs each. "First" is one run after the file cache was dropped.
 

@@ -91,6 +91,8 @@ struct Picture:
     # Asked while the geometry program works: whether to go on. Every picture
     # hands it to the next one; None waits to the end.
     going: (fn() -> bool)?
+    # Optional presentation hook, separate from polling for cancellation.
+    starting: (fn() -> bool)?
 
 struct Row:
     line: i64
@@ -217,16 +219,18 @@ fn make_picture(path: text, source: text, revision: text, sets: [Override], befo
             note = "; {if s.id == "": "" else: "{s.id}/"}{s.model.finish[0].id} is not shown: the geometry program is not installed"
     var known: [Shaped] = []
     var going: (fn() -> bool)? = None
+    var starting: (fn() -> bool)? = None
     if val old = before:
         known = old.shaped
         going = old.going
+        starting = old.starting
     if parts.len() == 0:
-        val made = shaped_bodies(design, stands, shapes, known, able, going)?
+        val made = shaped_bodies(design, stands, shapes, known, able, before)?
         known = made
         for i in 0..stands.len():
             for k in made:
                 if k.key == shapes[i]: parts = parts + placed_mesh(k.mesh, stands[i].id, stands[i].pose, i)
-    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, shaped: known, note: note, going: going))
+    Ok(Picture(revision: revision, design: design, model: model, edges: sketch_edges(design, model), drawing: make_drawing(model, View.Sketch("")).ok(), digest: digest, stands: stands, joints: joints, parts: parts, shaped: known, note: note, going: going, starting: starting))
 
 fn shape_key(s: Solid) -> text:
     val holes = s.holes.map(\h: h.name).join(",")
@@ -245,7 +249,7 @@ fn body_key(s: Stand) -> text:
     "{body}|{s.folder}|{finish_text(s.model)}{taken}"
 
 # One mesh for each distinct shape. A shape that `known` has is not made again.
-fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped], able: bool, going: (fn() -> bool)?) -> Result<[Shaped], text>:
+fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped], able: bool, before: Picture?) -> Result<[Shaped], text>:
     var out: [Shaped] = []
     for i in 0..stands.len():
         var have = false
@@ -261,6 +265,10 @@ fn shaped_bodies(design: Design, stands: [Stand], shapes: [text], known: [Shaped
                 have = true
         if have: continue
         if finishes:
+            var going: (fn() -> bool)? = None
+            if val old = before:
+                going = old.going
+                if val announce = old.starting: announce()
             match run_watched(m, stands[i].folder, 0.05, going):
                 case Err(e):
                     if e.why == STOPPED: return Err(STOPPED)
@@ -324,6 +332,20 @@ class LinkedView:
 
     # `ask` is called while the geometry program works, see Picture.going.
     me watch_with(ask: fn() -> bool): self.picture.going = Some(ask)
+
+    # Post progress without polling for cancellation or changing the model.
+    me announce_with(show: fn() -> bool): self.picture.starting = Some(show)
+
+    # Reuse the last picture. Change only the status line, leaving the
+    # revision and any earlier-picture warning visible until the next draw.
+    fn working_pixels() -> [u32]:
+        if val c = self.sheet:
+            val y = self.bar().y + 5 + self.row()
+            c.paint.clear_clip()
+            c.paint.draw_rect_filled(0, y as i32, self.w as i32, self.row() as i32, PAPER)
+            c.paint.draw_text_spaced(6, y as i32, "Building geometry... Esc stops a long job", INK, (7 * self.dots()) as i32)
+            return c.paint.lend_framebuffer()
+        []
 
     fn unsaved() -> bool: self.session.source != self.disk
     fn seen() -> Picture: self.trial ?? self.picture
