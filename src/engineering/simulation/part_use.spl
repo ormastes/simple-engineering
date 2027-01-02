@@ -22,7 +22,7 @@ pub struct PartUse:
 # put right by the exact volume.
 val ARC_PIECES = 720
 
-# Integrals of 1, u^2 and v^2 over the profile, in mm.
+# Outlines run counterclockwise. Integrals of 1, u^2 and v^2 over the profile, in mm.
 fn profile_moments(s: Solid) -> [f64]:
     var area = 0.0
     var uu = 0.0
@@ -42,7 +42,7 @@ fn profile_moments(s: Solid) -> [f64]:
                 area = area + twice / 2.0
                 uu = uu + twice * (a[0] * a[0] + a[0] * b[0] + b[0] * b[0]) / 12.0
                 vv = vv + twice * (a[1] * a[1] + a[1] * b[1] + b[1] * b[1]) / 12.0
-    if area < 0.0: [0.0 - area, 0.0 - uu, 0.0 - vv] else: [area, uu, vv]
+    [area, uu, vv]
 
 fn with_disc(m: [f64], u: f64, v: f64, r: f64, sign: f64) -> [f64]:
     val area = sign * PI * r * r
@@ -67,6 +67,7 @@ pub fn solid_inertia(s: Solid, mass: f64) -> [f64]:
 # kg/m3, 0 for a body that needs no mass.
 pub fn use_part(folder: text, file: text, revision: text, density: f64) -> Result<PartUse, text>:
     val source = read_inside(folder, file)?
+    if source == "": return Err("{file} is not text")
     val now = source_revision(source)
     if revision != "" and revision != now: return Err("{file} changed: the scene expects revision {revision}, the file is {now}; check the scene, then write the new revision or leave it out")
     val read = read_design(source)
@@ -82,4 +83,5 @@ pub fn use_part(folder: text, file: text, revision: text, density: f64) -> Resul
     if made.is_err(): return Err("{file}: {made.unwrap_err()}")
     val s = made.unwrap()
     val mass = density * solid_volume(s) * 0.000000001
+    if mass - mass != 0.0: return Err("{file}: its mass at {density} kg/m3 is too large")
     Ok(PartUse(file: file, revision: now, geometry: geometry_digest(s), mass: mass, inertia: solid_inertia(s, mass)))

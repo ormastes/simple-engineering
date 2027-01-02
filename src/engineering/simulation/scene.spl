@@ -123,6 +123,7 @@ fn read_shape(v: SdnValue, what: text, folder: text, dynamic: bool) -> Result<Pa
         val p = field(v, "part")
         check_keys(p, "{what}.part", if dynamic: ["file", "density"] else: ["file"], ["density", "revision"])?
         if keys_of(p).contains("revision") and text_of(p, "revision") == "": return Err("{what}.part.revision must be text")
+        if text_of(p, "file") == "": return Err("{what}.part.file must be text")
         val density = if keys_of(p).contains("density"): positive(field(p, "density"), "{what}.part.density")? else: 0.0
         return Ok(Some(use_part(folder, text_of(p, "file"), text_of(p, "revision"), density)?))
     if keys == ["sphere"]:
@@ -222,6 +223,7 @@ fn read_torque(id: text, v: SdnValue, torsions: [Torsion], motions: [Motion], du
 fn read_motion(id: text, v: SdnValue, bodies: [Body], torsions: [Torsion], known: [Motion], duration: f64) -> Result<Motion, text>:
     val joint = find_torsion(torsions, text_of(v, "target"))
     val turns = joint.is_some()
+    if not turns and keys_of(v).contains("angles"): return Err("{id}.target must be a torsion joint to follow angles")
     val list = if turns: "angles" else: "offsets"
     check_keys(v, id, ["target", "frame", "interpolation", list], [])?
     choice(v, "frame", ["world"], id)?

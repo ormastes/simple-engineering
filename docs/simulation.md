@@ -53,7 +53,8 @@ torsion joint on it from its shape. Change the part file and the next run uses t
 shape; a `mass` or `inertia` beside it is refused. `pose.position` places the origin of the
 part, and the axis of the joint goes through that origin.
 
-- The file stands in the folder of the scene or below it. Its default parameters are used.
+- The file stands in the folder of the scene or below it, not behind a link, and is at most
+  1 MiB. Its default parameters are used.
 - `revision: "..."` holds the scene to one version of the file, the revision that
   `partdown check` prints. Any change of the file, also of a comment, is then refused.
 - The result lists under `parts` the file, revision, shape, mass and inertia it used.
@@ -64,8 +65,12 @@ part, and the axis of the joint goes through that origin.
 
 - At most 200 scene steps, 2000 time steps before the cuts and 12000 samples
   in one result, all measurements together.
-- A moved joint gives its angle. The torque it takes to move it is not computed.
-- No body touches or moves another. The shapes are checked and not used.
+- A moved joint gives its angle, as physics of the family `motion`. Its `stiffness` is not
+  used, and the torque it takes to move it is not computed.
+- No body touches or moves another. Boxes and spheres are checked and not used; of a part
+  only the mass and inertia count.
+- Forces and gravity act on the position of a body and never turn it. If the centre of mass
+  of a part lies beside the axis of its joint, its weight still gives no torque on the joint.
 - A profile that turns on physics this build does not have is refused
   (`SIM-CAPABILITY`), also when nothing would be measured with it. A measurement
   of a family that is off is in the result as `disabled`.

@@ -35,8 +35,12 @@ fn near(a: f64, b: f64) -> bool: math_abs(a - b) <= math_abs(b) * 0.000000001
 
 fn solid_of(source: text) -> Solid: finished_solid(bind_part(read_design(source).unwrap(), [], false)).unwrap()
 
+# A sketch with this outline, 4 mm high
+fn solid_with(plane: text, shapes: text) -> Solid:
+    solid_of("format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Block\"\n  material: \"PLA\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"{plane}\"\n        shapes:\n{shapes}    - id: blank\n      extrude: \{profile: \"outline\", height: 4\}\n")
+
 fn block(plane: text) -> Solid:
-    solid_of("format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Block\"\n  material: \"PLA\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"{plane}\"\n        shapes:\n          - id: edge\n            rect: \{width: 20, height: 10, center: [5, 0]\}\n    - id: blank\n      extrude: \{profile: \"outline\", height: 4\}\n")
+    solid_with(plane, "          - id: edge\n            rect: \{width: 20, height: 10, center: [5, 0]\}\n")
 
 describe "a part in a scene":
     it "gives the body its mass and its turning inertia":
@@ -96,6 +100,29 @@ describe "a part in a scene":
         val yz = solid_inertia(block("yz"), 1.0)
         assert_true(near(yz[1], across + thick) and near(yz[2], long + thick) and near(yz[0], long + across))
 
+    it "counts the offset of the sketch":
+        val m = solid_inertia(block("xy\"\n        offset: \"7"), 1.0)
+        # 4 mm from 7 mm up: (11^3 - 7^3) / 12
+        assert_true(near(m[0], (100.0 / 12.0 + 988.0 / 12.0) * 0.000001))
+
+    it "knows round outlines, also those made of arcs":
+        # Radius 10 mm about (3, 2), 1 kg
+        val disc = solid_inertia(solid_with("xy", "          - id: edge\n            circle: \{r: 10, center: [3, 2]\}\n"), 1.0)
+        val thick = 16.0 / 3.0
+        assert_true(near(disc[0], (4.0 + 25.0 + thick) * 0.000001) and near(disc[1], (9.0 + 25.0 + thick) * 0.000001) and near(disc[2], 63.0 * 0.000001))
+        var ring = ""
+        for p in ["at: [13, 2], through: [11, 8]", "at: [3, 12], through: [-3, 10]", "at: [-7, 2], through: [-5, -4]", "at: [3, -8], through: [9, -6]"]:
+            ring = ring + "          - id: p{ring.len()}\n            corner: \{{p}\}\n"
+        val arcs = solid_inertia(solid_with("xy", ring), 1.0)
+        for k in 0..3: assert_true(math_abs(arcs[k] - disc[k]) < disc[k] * 0.00001)
+
+    it "turns the joint about its own axis":
+        val all = use_part(PARTS, "gauge.partdown.sdn", "", 1240.0).unwrap().inertia
+        for axis in ["x", "y", "z"]:
+            val s: Scene = read_scene(swing_scene().replace("axis: \"z\"", "axis: \"{axis}\"").replace("stiffness: 0.0002", "stiffness: 0.00002"), "reference", PARTS).unwrap()
+            val k = if axis == "x": 0 elif axis == "y": 1 else: 2
+            expect(s.torsions[0].inertia).to_equal(all[k])
+
 describe "a joint that follows angles":
     it "takes them, and refuses a torque beside them":
         val torque = "    torque: \{target: \"pivot\", frame: \"world\", value: 0.0001, time: [0.0, 1.0]\}\n"
@@ -104,6 +131,11 @@ describe "a joint that follows angles":
         val r: SimRun = run_scene(read_scene(driven, "reference", PARTS).unwrap()).unwrap()
         assert_true(math_abs(r.traces[1].values[250][0] - 0.5) < 0.000000001)
         expect(r.traces[1].values[1000][0]).to_equal(1.0)
+        # A stiff spring limits the step only while the spring drives the joint
+        val stiff = driven.replace("stiffness: 0.0002", "stiffness: 2000.0")
+        expect(why(stiff, PARTS)).to_equal("accepted")
+        expect(why(stiff.replace(turn, torque), PARTS)).to_contain("is too long for pivot")
+        expect(why(driven.replace("target: \"pivot\"\n      frame", "target: \"pivto\"\n      frame"), PARTS)).to_contain("must be a torsion joint to follow angles")
         expect(why(driven + "  - id: also\n{torque}", PARTS)).to_contain("also puts a torque on pivot, whose angle is prescribed by a move")
         expect(why(driven.replace("time: 0.5, angle", "time: 1.5, angle"), PARTS)).to_contain("leave the run")
         expect(why(driven.replace("angle: 1.0", "translation: [0, 0, 0]"), PARTS)).to_contain("angle is missing")

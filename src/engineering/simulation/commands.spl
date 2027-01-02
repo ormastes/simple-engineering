@@ -42,7 +42,10 @@ fn row_json(row: [f64]) -> text:
 fn parts_json(s: Scene) -> text:
     var out: [text] = []
     for b in s.bodies:
-        if val Some(p) = b.part: out.push("{js(b.id)}:\{\"file\":{js(p.file)},\"revision\":{js(p.revision)},\"geometry\":{js(p.geometry)},\"mass_kg\":{p.mass},\"inertia_kg_m2\":{row_json(p.inertia)}\}")
+        if val Some(p) = b.part:
+            # A body without density has no mass to tell
+            val weight = if p.mass > 0.0: ",\"mass_kg\":{p.mass},\"inertia_kg_m2\":{row_json(p.inertia)}" else: ""
+            out.push("{js(b.id)}:\{\"file\":{js(p.file)},\"revision\":{js(p.revision)},\"geometry\":{js(p.geometry)}{weight}\}")
     out.join(",")
 
 pub fn result_json(source: text, s: Scene, r: SimRun) -> text:
