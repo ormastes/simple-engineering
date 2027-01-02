@@ -112,6 +112,15 @@ The picture is a list of DrawIR commands that carry the names of the edges and v
 | Shift+arrow keys on the part | move the image by one tenth of the pane at the orbit center. Ordinary arrows turn the part. F recenters the part and resets zoom. Panning leaves dimensions and export coordinates unchanged |
 | drag, wheel, 1-7, F, X Y Z, [ ], C, H, I, A, W on the part | turn, zoom, standard views, fit, section, move it, no section, hide, isolate, show all, wider selection |
 
+On a graphical Ubuntu 24.04 x86-64 host, download and unzip the `partdown-window-linux` artifact from a trusted Engineering CI run. It includes the window, the SDK display provider and a sample part. The command-line release archives remain separate.
+
+```sh
+sha256sum -c partdown-window-linux.tar.gz.sha256
+tar -xzf partdown-window-linux.tar.gz
+cd partdown-window-linux
+SIMPLE_SPL_WINIT_PATH="$PWD/libspl_winit.so" ./partdown-window examples/gauge.partdown.sdn --timings
+```
+
 To measure drag feedback, run `partdown-window examples/gauge.partdown.sdn --timings`. After the first frame, drag a sketch edge or corner three pixels. The window submits a status line over the retained frame before computing the new geometry. One `drag_ack` record per gesture reports whether submission succeeded and the elapsed nanoseconds from handling the threshold event through the presentation call. Compare successful submissions with 16,666,667 ns. A failed submission is a missed acknowledgment. This excludes time in the event queue and display scanout.
 
 Measurements come from the exact planes and axes, not from the triangles.
