@@ -22,11 +22,12 @@ jobs:
   build-and-test:
     name: Manifest, Build & Specs (simple-engineering)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 95
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       # `use std.X` resolves only under a src/lib directory next to or above
@@ -151,9 +152,32 @@ jobs:
           grep -E '^NATIVE SPECS: .* failed=1$' build/wrong.out
 
           specs=$(find test -name '*_spec.spl' | sort)
+          # Compare the merge commit and its base with one compiler and
+          # fixture. Measure peak RSS in separate processes on the same host.
+          suite=build/specs
+          warm=test/01_unit/partdown/warm_check_spec.spl
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- src/engineering/partdown/tokens.spl; then
+            for revision in HEAD^1 HEAD; do
+              tree=$(mktemp -d "$RUNNER_TEMP/warm.XXXXXXXX")
+              git archive "$revision" src | tar -x -C "$tree"
+              mkdir -p "$tree/$(dirname "$warm")"
+              cp "$warm" "$tree/$warm"
+              cp -RL "$SIMPLE_LIB/lib" "$tree/src/lib"
+              (
+                cd "$tree"
+                sh "$GITHUB_WORKSPACE/scripts/native_specs.shs" warm_specs "$warm"
+                build src/warm_specs/main.spl warm_runner
+                git -C "$GITHUB_WORKSPACE" rev-parse "$revision"
+                sha256sum warm_runner
+                /usr/bin/time -f 'Peak RSS (KiB) %M' ./warm_runner
+              )
+            done
+            specs=$(printf '%s\n' "$specs" | grep -Fxv "$warm")
+            suite=build/other_specs
+          fi
           sh scripts/native_specs.shs native_specs $specs
-          build src/native_specs/main.spl build/specs
-          ./build/specs
+          build src/native_specs/main.spl "$suite"
+          "./$suite"
 
       # The program that passed the specs, tried where nothing else is installed.
       - name: Pack the workbench and try it in a clean container

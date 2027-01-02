@@ -42,6 +42,18 @@ describe "partdown words":
         val long = short + " ".repeat(300)
         expect(words_of(short)).to_start_with("1:1 w2|1:4 =|1:6 1.5e+3|1:13 /|1:15 4|1:16 .|1:17 x|1:19qa\"b|1:26 2|1:27 ..|1:29 3|")
         expect(words_of(long).replace("1:337 ", "")).to_equal(words_of(short).replace("1:37 ", ""))
+    it "keeps the final token and end column across the short text boundary":
+        expect(words_of(" ".repeat(250) + "1.5e-3")).to_equal("1:251 1.5e-3|1:257 ")
+        expect(words_of(" ".repeat(251) + "1.5e-3")).to_equal("1:252 1.5e-3|1:258 ")
+        expect(words_of("")).to_equal("1:1 ")
+        expect(words_of("7/")).to_equal("1:1 7|1:2 /|1:3 ")
+        expect(words_of("7.")).to_equal("1:1 7|1:2 .|1:3 ")
+    it "tracks characters when a multibyte label straddles the byte limit":
+        val label = "\"너\""
+        expect(words_of(" ".repeat(249) + label + " x")).to_equal("1:250q너|1:254 x|1:255 ")
+        val bad = tokenize(" ".repeat(250) + label + " é", 12).unwrap_err()
+        expect(bad.line).to_equal(12)
+        expect(bad.column).to_equal(255)
     it "that are wrong name their place":
         expect(words_of("a \"b")).to_equal("1:3 text is not closed")
         expect(words_of("a \"b\nc\"")).to_equal("1:3 text is not closed on its line")
