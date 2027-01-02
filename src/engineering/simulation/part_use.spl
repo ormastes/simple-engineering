@@ -1,0 +1,92 @@
+# Takes the mass and the turning inertia of a body from a Partdown part, so that a
+# changed part changes the simulation. Parts are in mm, scenes in SI units; only this
+# file converts.
+
+use engineering.core.units.{length_mm}
+use engineering.drafting.hatch.{HatchLoop}
+use engineering.mech.part.{PI}
+use engineering.partdown.arc.{arc_at, arc_points}
+use engineering.partdown.assembly.{read_design, read_inside}
+use engineering.partdown.graph.{is_error, source_revision}
+use engineering.partdown.model.{Solid, bind_part, finished_solid, geometry_digest, solid_volume, world_mm}
+
+pub struct PartUse:
+    file: text
+    revision: text
+    geometry: text
+    mass: f64
+    # kg m2 about the x, y and z axis through the origin of the part
+    inertia: [f64]
+
+# Straight pieces that stand for one arc of an outline. The area they miss is
+# put right by the exact volume.
+val ARC_PIECES = 720
+
+# Outlines run counterclockwise. Integrals of 1, u^2 and v^2 over the profile, in mm.
+fn profile_moments(s: Solid) -> [f64]:
+    var area = 0.0
+    var uu = 0.0
+    var vv = 0.0
+    match s.outline.edge:
+        case HatchLoop.Disc(c, r): return with_disc([0.0, 0.0, 0.0], length_mm(c.x), length_mm(c.y), length_mm(r), 1.0)
+        case HatchLoop.Ring(points):
+            var ring: [[f64]] = []
+            for k in 0..points.len():
+                ring.push([length_mm(points[k].x), length_mm(points[k].y)])
+                if val a = arc_at(s.outline, points, k):
+                    for p in arc_points(a, ARC_PIECES): ring.push(p)
+            for i in 0..ring.len():
+                val a = ring[i]
+                val b = ring[(i + 1) % ring.len()]
+                val twice = a[0] * b[1] - b[0] * a[1]
+                area = area + twice / 2.0
+                uu = uu + twice * (a[0] * a[0] + a[0] * b[0] + b[0] * b[0]) / 12.0
+                vv = vv + twice * (a[1] * a[1] + a[1] * b[1] + b[1] * b[1]) / 12.0
+    [area, uu, vv]
+
+fn with_disc(m: [f64], u: f64, v: f64, r: f64, sign: f64) -> [f64]:
+    val area = sign * PI * r * r
+    [m[0] + area, m[1] + area * (u * u + r * r / 4.0), m[2] + area * (v * v + r * r / 4.0)]
+
+# Inertia in kg m2 about the axes through the origin of the part, for `mass` in kg.
+pub fn solid_inertia(s: Solid, mass: f64) -> [f64]:
+    var m = profile_moments(s)
+    for h in s.holes: m = with_disc(m, length_mm(h.center.x), length_mm(h.center.y), length_mm(h.diameter) / 2.0, -1.0)
+    # Mean square distances from the origin along the sketch axes and the normal
+    val uu = m[1] / m[0]
+    val vv = m[2] / m[0]
+    val low = world_mm(s.basis, 0.0, 0.0, 0.0)
+    val high = world_mm(s.basis, 0.0, 0.0, length_mm(s.height))
+    val n = if s.basis.name == "xz": 1 elif s.basis.name == "yz": 0 else: 2
+    val ww = (low[n] * low[n] + low[n] * high[n] + high[n] * high[n]) / 3.0
+    val square = if n == 0: [ww, uu, vv] elif n == 1: [uu, ww, vv] else: [uu, vv, ww]
+    val k = mass * 0.000001
+    [k * (square[1] + square[2]), k * (square[0] + square[2]), k * (square[0] + square[1])]
+
+# `revision` is the one the scene was written for, or "" for any. `density` is in
+# kg/m3, 0 for a body that needs no mass.
+pub fn use_part(folder: text, file: text, revision: text, density: f64) -> Result<PartUse, text>:
+    val source = read_inside(folder, file)?
+    if source == "": return Err("{file} is not text")
+    val now = source_revision(source)
+    if revision != "" and revision != now: return Err("{file} changed: the scene expects revision {revision}, the file is {now}; check the scene, then write the new revision or leave it out")
+    val read = read_design(source)
+    if read.is_err():
+        val why = read.unwrap_err()
+        return Err("{file}:{why.line}: {why.message}")
+    val design = read.unwrap()
+    if design.kind != "part": return Err("{file} is not a part")
+    val model = bind_part(design, [], false)
+    for d in model.diagnostics:
+        if is_error(d): return Err("{file}:{d.line}: {d.message}")
+    val made = finished_solid(model)
+    if made.is_err(): return Err("{file}: {made.unwrap_err()}")
+    val s = made.unwrap()
+    val mass = density * (solid_volume(s) * 0.000000001)
+    if mass - mass != 0.0: return Err("{file}: its mass at {density} kg/m3 is too large")
+    if density > 0.0 and mass <= 0.0: return Err("{file}: its mass at {density} kg/m3 is too small")
+    val inertia = solid_inertia(s, mass)
+    if density > 0.0:
+        for n in inertia:
+            if n <= 0.0 or n - n != 0.0: return Err("{file}: its inertia at {density} kg/m3 is out of range")
+    Ok(PartUse(file: file, revision: now, geometry: geometry_digest(s), mass: mass, inertia: inertia))

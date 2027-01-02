@@ -1,0 +1,164 @@
+# A part in a scene: its mass and turning inertia follow the part file, and a joint
+# follows either prescribed angles or torques. Expected values are worked out by hand.
+#
+#   gauge plate  width x 36 x 5 mm with a 6 mm bore at (width / 4, -7), 1240 kg/m3
+use std.spec
+use std.common.math.{math_abs}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_delete}
+use engineering.partdown.assembly.{read_design}
+use engineering.partdown.model.{Solid, bind_part, finished_solid}
+use engineering.simulation.commands.{run_sim}
+use engineering.simulation.part_use.{solid_inertia, use_part}
+use engineering.simulation.scene.{Scene, read_scene}
+use engineering.simulation.solve.{SimRun, run_scene}
+
+val PARTS = "test/fixtures/partdown"
+val PI = 3.14159265358979323846
+
+fn swing_scene() -> text: file_read_text("test/fixtures/simulation/gauge_swing.sim.sdn")
+
+fn why(source: text, folder: text) -> text:
+    match read_scene(source, "reference", folder):
+        case Ok(_): "accepted"
+        case Err(d): "{d.id} {d.line} {d.message}"
+
+fn gauge_mass(width: f64) -> f64: 1240.0 * (width * 36.0 - PI * 9.0) * 5.0 * 0.000000001
+
+# About the z axis through the middle of the plate, in kg m2
+fn gauge_inertia(width: f64) -> f64:
+    val bore = PI * 9.0
+    val at = width / 4.0
+    1240.0 * 5.0 * (width * 36.0 * (width * width + 36.0 * 36.0) / 12.0 - bore * (at * at + 49.0 + 4.5)) * 0.000000000000001
+
+fn near(a: f64, b: f64) -> bool: math_abs(a - b) <= math_abs(b) * 0.000000001
+
+fn solid_of(source: text) -> Solid: finished_solid(bind_part(read_design(source).unwrap(), [], false)).unwrap()
+
+# A sketch with this outline, 4 mm high
+fn solid_with(plane: text, shapes: text) -> Solid:
+    solid_of("format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Block\"\n  material: \"PLA\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"{plane}\"\n        shapes:\n{shapes}    - id: blank\n      extrude: \{profile: \"outline\", height: 4\}\n")
+
+fn block(plane: text) -> Solid:
+    solid_with(plane, "          - id: edge\n            rect: \{width: 20, height: 10, center: [5, 0]\}\n")
+
+describe "a part in a scene":
+    it "gives the body its mass and its turning inertia":
+        val s: Scene = read_scene(swing_scene(), "reference", PARTS).unwrap()
+        assert_true(near(s.bodies[0].mass, gauge_mass(64.0)))
+        assert_true(near(s.torsions[0].inertia, gauge_inertia(64.0)))
+
+    it "moves and swings as that mass and inertia say":
+        val s: Scene = read_scene(swing_scene(), "reference", PARTS).unwrap()
+        val r: SimRun = run_scene(s).unwrap()
+        val last = r.times.len() - 1
+        # 0.01 N for 1 s; a spring of 0.0002 N m/rad turned by 0.0001 N m
+        assert_true(near(r.traces[0].values[last][0], 0.005 / gauge_mass(64.0)))
+        val rate: f64 = 0.0002 / s.torsions[0].inertia
+        # The spring obeys a'' = rate (0.5 - a)
+        val h = r.times[501] - r.times[500]
+        val bend = (r.traces[1].values[501][0] - 2.0 * r.traces[1].values[500][0] + r.traces[1].values[499][0]) / (h * h)
+        assert_true(math_abs(bend - rate * (0.5 - r.traces[1].values[500][0])) < rate * 0.00001)
+
+    it "follows a change of the part file":
+        val folder = "build/part_scene_spec"
+        assert_true(dir_create_all(folder))
+        val plate = file_read_text("{PARTS}/gauge.partdown.sdn")
+        assert_true(file_write("{folder}/gauge.partdown.sdn", plate.replace("value: 64", "value: 80")))
+        val wide: Scene = read_scene(swing_scene(), "reference", folder).unwrap()
+        assert_true(near(wide.bodies[0].mass, gauge_mass(80.0)))
+        assert_true(near(wide.torsions[0].inertia, gauge_inertia(80.0)))
+        file_delete("{folder}/gauge.partdown.sdn")
+
+    it "refuses a part that is not the one the scene was written for":
+        val now = use_part(PARTS, "gauge.partdown.sdn", "", 1240.0).unwrap().revision
+        val held = swing_scene().replace("density: 1240.0", "density: 1240.0, revision: \"{now}\"")
+        expect(why(held, PARTS)).to_equal("accepted")
+        val old = swing_scene().replace("density: 1240.0", "density: 1240.0, revision: \"0123456789abcdef\"")
+        expect(why(old, PARTS)).to_contain("SIM-ARGUMENT 14 gauge.partdown.sdn changed: the scene expects revision 0123456789abcdef, the file is {now}")
+
+    it "refuses a second source for the mass or the inertia":
+        expect(why(swing_scene().replace("axis: \"x\"", "axis: \"x\"\n      mass: 2.0"), PARTS)).to_contain("plate.mass comes from gauge.partdown.sdn")
+        expect(why(swing_scene().replace("stiffness:", "inertia: 0.5, stiffness:"), PARTS)).to_contain("pivot.inertia comes from gauge.partdown.sdn")
+        expect(why(swing_scene().replace(", density: 1240.0", ""), PARTS)).to_contain("density is missing")
+
+    it "names what is wrong with the part file":
+        expect(why(swing_scene().replace("gauge.partdown", "none.partdown"), PARTS)).to_contain("none.partdown.sdn")
+        expect(why(swing_scene().replace("gauge.partdown", "../partdown/gauge.partdown"), PARTS)).to_contain("leaves the folder")
+        expect(why(swing_scene().replace("gauge.partdown", "plate_and_lever.partdown"), PARTS)).to_contain("is not a part")
+        expect(why(swing_scene().replace("gauge.partdown", "rounded.partdown"), PARTS)).to_contain("needs the geometry program")
+
+    it "refuses a mass or inertia that overflows or underflows":
+        val folder = "build/part_scene_spec"
+        assert_true(dir_create_all(folder))
+        val big = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Big\"\n  material: \"PLA\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: edge\n            rect: \{width: 10000, height: 10000, center: [0, 0]\}\n    - id: blank\n      extrude: \{profile: \"outline\", height: 10000\}\n"
+        assert_true(file_write("{folder}/big.partdown.sdn", big))
+        expect(use_part(folder, "big.partdown.sdn", "", 1.0e305).unwrap_err()).to_contain("its inertia")
+        expect(use_part(PARTS, "gauge.partdown.sdn", "", 1.0e-320).unwrap_err()).to_contain("too small")
+        expect(use_part(PARTS, "gauge.partdown.sdn", "", 1.0e-317).unwrap_err()).to_contain("its inertia")
+        file_delete("{folder}/big.partdown.sdn")
+
+    it "knows the axes of each sketch plane":
+        # 20 x 10 x 4 mm, 1 kg, 5 mm off the axis along its length
+        val long = (400.0 / 12.0 + 25.0) * 0.000001
+        val across = 100.0 / 12.0 * 0.000001
+        val thick = 16.0 / 3.0 * 0.000001
+        val xy = solid_inertia(block("xy"), 1.0)
+        assert_true(near(xy[0], across + thick) and near(xy[1], long + thick) and near(xy[2], long + across))
+        val xz = solid_inertia(block("xz"), 1.0)
+        assert_true(near(xz[0], across + thick) and near(xz[2], long + thick) and near(xz[1], long + across))
+        val yz = solid_inertia(block("yz"), 1.0)
+        assert_true(near(yz[1], across + thick) and near(yz[2], long + thick) and near(yz[0], long + across))
+
+    it "counts the offset of the sketch":
+        val m = solid_inertia(block("xy\"\n        offset: \"7"), 1.0)
+        # 4 mm from 7 mm up: (11^3 - 7^3) / 12
+        assert_true(near(m[0], (100.0 / 12.0 + 988.0 / 12.0) * 0.000001))
+
+    it "knows round outlines, also those made of arcs":
+        # Radius 10 mm about (3, 2), 1 kg
+        val disc = solid_inertia(solid_with("xy", "          - id: edge\n            circle: \{r: 10, center: [3, 2]\}\n"), 1.0)
+        val thick = 16.0 / 3.0
+        assert_true(near(disc[0], (4.0 + 25.0 + thick) * 0.000001) and near(disc[1], (9.0 + 25.0 + thick) * 0.000001) and near(disc[2], 63.0 * 0.000001))
+        var ring = ""
+        for p in ["at: [13, 2], through: [11, 8]", "at: [3, 12], through: [-3, 10]", "at: [-7, 2], through: [-5, -4]", "at: [3, -8], through: [9, -6]"]:
+            ring = ring + "          - id: p{ring.len()}\n            corner: \{{p}\}\n"
+        val arcs = solid_inertia(solid_with("xy", ring), 1.0)
+        for k in 0..3: assert_true(math_abs(arcs[k] - disc[k]) < disc[k] * 0.00001)
+
+    it "turns the joint about its own axis":
+        val all = use_part(PARTS, "gauge.partdown.sdn", "", 1240.0).unwrap().inertia
+        for axis in ["x", "y", "z"]:
+            val s: Scene = read_scene(swing_scene().replace("axis: \"z\"", "axis: \"{axis}\"").replace("stiffness: 0.0002", "stiffness: 0.00002"), "reference", PARTS).unwrap()
+            val k = if axis == "x": 0 elif axis == "y": 1 else: 2
+            expect(s.torsions[0].inertia).to_equal(all[k])
+
+describe "a joint that follows angles":
+    it "takes them, and refuses a torque beside them":
+        val torque = "    torque: \{target: \"pivot\", frame: \"world\", value: 0.0001, time: [0.0, 1.0]\}\n"
+        val turn = "    move:\n      target: \"pivot\"\n      frame: \"world\"\n      interpolation: \"linear\"\n      angles:\n        - \{time: 0.0, angle: 0.0\}\n        - \{time: 0.5, angle: 1.0\}\n"
+        val driven = swing_scene().replace(torque, turn)
+        val r: SimRun = run_scene(read_scene(driven, "reference", PARTS).unwrap()).unwrap()
+        assert_true(math_abs(r.traces[1].values[250][0] - 0.5) < 0.000000001)
+        expect(r.traces[1].values[1000][0]).to_equal(1.0)
+        # A stiff spring limits the step only while the spring drives the joint
+        val stiff = driven.replace("stiffness: 0.0002", "stiffness: 2000.0")
+        expect(why(stiff, PARTS)).to_equal("accepted")
+        expect(why(stiff.replace(turn, torque), PARTS)).to_contain("is too long for pivot")
+        expect(why(driven.replace("target: \"pivot\"\n      frame", "target: \"pivto\"\n      frame"), PARTS)).to_contain("must be a torsion joint to follow angles")
+        expect(why(driven + "  - id: also\n{torque}", PARTS)).to_contain("also puts a torque on pivot, whose angle is prescribed by a move")
+        expect(why(driven.replace("time: 0.5, angle", "time: 1.5, angle"), PARTS)).to_contain("leave the run")
+        expect(why(driven.replace("angle: 1.0", "translation: [0, 0, 0]"), PARTS)).to_contain("angle is missing")
+
+describe "the sim command with a part":
+    it "looks for the part beside the scene and writes what it used":
+        val folder = "build/part_scene_spec"
+        assert_true(dir_create_all(folder))
+        assert_true(file_write("{folder}/gauge.partdown.sdn", file_read_text("{PARTS}/gauge.partdown.sdn")))
+        assert_true(file_write("{folder}/swing.sim.sdn", swing_scene()))
+        val done = run_sim(["run", "{folder}/swing.sim.sdn"])
+        expect(done.code).to_equal(0)
+        expect(done.output).to_contain("\"parts\":\{\"plate\":\{\"file\":\"gauge.partdown.sdn\",\"revision\":\"")
+        expect(done.output).to_contain("\"mass_kg\":0.014")
+        file_delete("{folder}/gauge.partdown.sdn")
+        file_delete("{folder}/swing.sim.sdn")
