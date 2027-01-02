@@ -1,0 +1,30 @@
+format: "simple-sim"
+version: 1
+name: "Gauge plate on a torsion spring"
+units: "SI"
+up_axis: "z"
+gravity: [0, 0, 0]
+run: {duration: 1.0}
+profiles:
+  reference:
+    dt: 0.001
+    integrator: "velocity_verlet"
+    physics: {rigid: true, torsion: true, motion: true}
+steps:
+  - id: plate
+    body:
+      mode: "dynamic"
+      shape: {part: {file: "gauge.partdown.sdn", density: 1240.0}}
+      pose: {position: [0.0, 0.0, 0.0]}
+      axis: "x"
+  - id: pivot
+    joint:
+      torsion: {parent: "world", child: "plate", axis: "z", stiffness: 0.0002}
+  - id: push
+    force: {target: "plate", frame: "world", vector: [0.01, 0.0, 0.0], time: [0.0, 1.0]}
+  - id: twist
+    torque: {target: "pivot", frame: "world", value: 0.0001, time: [0.0, 1.0]}
+  - id: slide
+    measure: {target: "plate", quantity: "position", frame: "world"}
+  - id: swing
+    measure: {target: "pivot", quantity: "angle", frame: "world"}

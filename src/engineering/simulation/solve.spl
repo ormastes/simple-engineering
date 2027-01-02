@@ -97,11 +97,15 @@ fn offset_at(m: Motion, t: f64) -> [f64]:
     while m.times[i + 1] <= t: i = i + 1
     val part = (t - m.times[i]) / (m.times[i + 1] - m.times[i])
     var out: [f64] = []
-    for k in 0..3: out.push(m.offsets[i][k] + part * (m.offsets[i + 1][k] - m.offsets[i][k]))
+    for k in 0..m.offsets[i].len(): out.push(m.offsets[i][k] + part * (m.offsets[i + 1][k] - m.offsets[i][k]))
     out
 
 fn trace_values(s: Scene, m: Measure, times: [f64]) -> Result<[[f64]], text>:
     var out: [[f64]] = []
+    if m.quantity == "angle" and m.family == "motion":
+        val path = find_motion(s.motions, m.target).unwrap()
+        for t in times: out.push(offset_at(path, t))
+        return Ok(out)
     if m.family == "torsion":
         val t = find_torsion(s.torsions, m.target).unwrap()
         for q in channel(s, times, t.id, t.inertia, t.stiffness, t.angle, t.rate, 0.0)?: out.push([q])

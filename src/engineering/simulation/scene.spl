@@ -1,9 +1,9 @@
 # Reads a simulation scene (`.sim.sdn`, format simple-sim version 1) and binds one
 # of its profiles.
 #
-# This build knows bodies that move along one axis, torsion springs to the world,
-# prescribed motion, timed forces and torques, and measurements of position and
-# angle. Everything else is refused by name; nothing is ignored.
+# This build knows bodies that move along one axis, shapes taken from Partdown parts,
+# torsion springs to the world, prescribed motion of bodies and joints, timed forces
+# and torques, and measurements of position and angle. Everything else is refused by name; nothing is ignored.
 
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
@@ -11,6 +11,7 @@ use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
 use std.common.math.{math_sqrt}
 use engineering.partdown.graph.{Diagnostic, failure}
 use engineering.partdown.read_sdn.{LineIndex, keys_of, text_of}
+use engineering.simulation.part_use.{PartUse, use_part}
 
 pub val SUPPORTED = ["rigid", "torsion", "motion"]
 pub val FAMILIES = ["aero", "crash", "electric", "gel", "heat", "hydro", "light", "liquid", "motion", "rigid", "sound", "structures", "torsion"]
@@ -27,6 +28,7 @@ pub struct Body:
     # Index of the axis a dynamic body moves along
     axis: i64
     speed: f64
+    part: PartUse?
 
 # I * a + k * angle = torque, about one axis fixed to the world
 pub struct Torsion:
@@ -44,6 +46,7 @@ pub struct Load:
     finish: f64
     value: f64
 
+# Offsets in metres of a body, or one angle in radians of a torsion joint
 pub struct Motion:
     target: text
     times: [f64]
@@ -113,18 +116,25 @@ fn choice(v: SdnValue, key: text, allowed: [text], what: text) -> Result<text, t
     val list = allowed.join(", ")
     Err("{what}.{key} must be one of: {list}")
 
-fn read_shape(v: SdnValue, what: text) -> Result<bool, text>:
+# The part the shape is taken from, None for a box or a sphere.
+fn read_shape(v: SdnValue, what: text, folder: text, dynamic: bool) -> Result<PartUse?, text>:
     val keys = keys_of(v)
+    if keys == ["part"]:
+        val p = field(v, "part")
+        check_keys(p, "{what}.part", if dynamic: ["file", "density"] else: ["file"], ["density", "revision"])?
+        if keys_of(p).contains("revision") and text_of(p, "revision") == "": return Err("{what}.part.revision must be text")
+        val density = if keys_of(p).contains("density"): positive(field(p, "density"), "{what}.part.density")? else: 0.0
+        return Ok(Some(use_part(folder, text_of(p, "file"), text_of(p, "revision"), density)?))
     if keys == ["sphere"]:
         check_keys(field(v, "sphere"), "{what}.sphere", ["radius"], [])?
         positive(field(field(v, "sphere"), "radius"), "{what}.sphere.radius")?
-        return Ok(true)
+        return Ok(None)
     if keys == ["box"]:
         check_keys(field(v, "box"), "{what}.box", ["size"], [])?
         for n in numbers(field(field(v, "box"), "size"), 3, "{what}.box.size")?:
             if n <= 0.0: return Err("{what}.box.size must be greater than zero")
-        return Ok(true)
-    Err("{what} must be one box or one sphere")
+        return Ok(None)
+    Err("{what} must be one box, one sphere or one part")
 
 pub fn find_body(bodies: [Body], id: text) -> Body?:
     for b in bodies:
@@ -146,31 +156,43 @@ fn known_body(bodies: [Body], v: SdnValue, key: text, id: text) -> Result<Body, 
     if val Some(b) = find_body(bodies, wanted): return Ok(b)
     Err("{id}.{key}: no body named \"{wanted}\"")
 
-fn read_body(id: text, v: SdnValue) -> Result<Body, text>:
+fn read_body(id: text, v: SdnValue, folder: text) -> Result<Body, text>:
     check_keys(v, id, ["mode", "shape", "pose"], ["mass", "axis", "initial_velocity"])?
     val mode = choice(v, "mode", ["static", "kinematic", "dynamic"], id)?
-    read_shape(field(v, "shape"), "{id}.shape")?
+    val made = read_shape(field(v, "shape"), "{id}.shape", folder, mode == "dynamic")?
     check_keys(field(v, "pose"), "{id}.pose", ["position"], [])?
     val at = numbers(field(field(v, "pose"), "position"), 3, "{id}.pose.position")?
     if mode == "dynamic":
-        val mass = positive(field(v, "mass"), "{id}.mass")?
+        var mass = 0.0
+        if val Some(p) = made:
+            if keys_of(v).contains("mass"): return Err("{id}.mass comes from {p.file} and its density; leave it out")
+            mass = p.mass
+        else:
+            mass = positive(field(v, "mass"), "{id}.mass")?
         val axis = AXES.index_of(choice(v, "axis", AXES, id)?) ?? 0
-        return Ok(Body(id: id, mode: mode, at: at, mass: mass, axis: axis, speed: number_or(v, "initial_velocity", id, 0.0)?))
+        return Ok(Body(id: id, mode: mode, at: at, mass: mass, axis: axis, speed: number_or(v, "initial_velocity", id, 0.0)?, part: made))
     for key in ["mass", "axis", "initial_velocity"]:
         if keys_of(v).contains(key): return Err("{id}.{key} is only for a dynamic body")
-    Ok(Body(id: id, mode: mode, at: at, mass: 0.0, axis: 0, speed: 0.0))
+    Ok(Body(id: id, mode: mode, at: at, mass: 0.0, axis: 0, speed: 0.0, part: made))
 
 fn read_torsion(id: text, v: SdnValue, bodies: [Body], known: [Torsion]) -> Result<Torsion, text>:
     check_keys(v, id, ["torsion"], [])?
     val t = field(v, "torsion")
-    check_keys(t, "{id}.torsion", ["parent", "child", "axis", "inertia", "stiffness"], ["initial_angle", "initial_rate"])?
+    check_keys(t, "{id}.torsion", ["parent", "child", "axis", "stiffness"], ["inertia", "initial_angle", "initial_rate"])?
     choice(t, "parent", ["world"], id)?
-    choice(t, "axis", AXES, id)?
+    val axis = AXES.index_of(choice(t, "axis", AXES, id)?) ?? 0
     val child = known_body(bodies, t, "child", id)?
     if child.mode != "dynamic": return Err("{id}.child must be a dynamic body")
     for other in known:
         if other.child == child.id: return Err("{child.id} already has the torsion axis {other.id}")
-    Ok(Torsion(id: id, child: child.id, inertia: positive(field(t, "inertia"), "{id}.inertia")?, stiffness: positive(field(t, "stiffness"), "{id}.stiffness")?, angle: number_or(t, "initial_angle", id, 0.0)?, rate: number_or(t, "initial_rate", id, 0.0)?))
+    var inertia = 0.0
+    if val Some(p) = child.part:
+        if keys_of(t).contains("inertia"): return Err("{id}.inertia comes from {p.file} and its density; leave it out")
+        inertia = p.inertia[axis]
+    else:
+        if not keys_of(t).contains("inertia"): return Err("{id}.torsion.inertia is missing")
+        inertia = positive(field(t, "inertia"), "{id}.inertia")?
+    Ok(Torsion(id: id, child: child.id, inertia: inertia, stiffness: positive(field(t, "stiffness"), "{id}.stiffness")?, angle: number_or(t, "initial_angle", id, 0.0)?, rate: number_or(t, "initial_rate", id, 0.0)?))
 
 fn read_window(id: text, v: SdnValue, duration: f64) -> Result<[f64], text>:
     choice(v, "frame", ["world"], id)?
@@ -188,32 +210,44 @@ fn read_force(id: text, v: SdnValue, bodies: [Body], duration: f64) -> Result<Lo
         if i != body.axis and along[i] != 0.0: return Err("{id}.vector leaves the axis {AXES[body.axis]} of {body.id}")
     Ok(Load(target: body.id, start: ends[0], finish: ends[1], value: along[body.axis]))
 
-fn read_torque(id: text, v: SdnValue, torsions: [Torsion], duration: f64) -> Result<Load, text>:
+fn read_torque(id: text, v: SdnValue, torsions: [Torsion], motions: [Motion], duration: f64) -> Result<Load, text>:
     check_keys(v, id, ["target", "frame", "value", "time"], [])?
     val ends = read_window(id, v, duration)?
     val target = text_of(v, "target")
     if find_torsion(torsions, target).is_none(): return Err("{id}.target: no torsion joint named \"{target}\"")
+    # The joint can follow its angles or answer a torque, not both.
+    if find_motion(motions, target).is_some(): return Err("{id} puts a torque on {target}, whose angle is prescribed by a move; take one of them out")
     Ok(Load(target: target, start: ends[0], finish: ends[1], value: number(field(v, "value"), "{id}.value")?))
 
-fn read_motion(id: text, v: SdnValue, bodies: [Body], known: [Motion], duration: f64) -> Result<Motion, text>:
-    check_keys(v, id, ["target", "frame", "interpolation", "offsets"], [])?
+fn read_motion(id: text, v: SdnValue, bodies: [Body], torsions: [Torsion], known: [Motion], duration: f64) -> Result<Motion, text>:
+    val joint = find_torsion(torsions, text_of(v, "target"))
+    val turns = joint.is_some()
+    val list = if turns: "angles" else: "offsets"
+    check_keys(v, id, ["target", "frame", "interpolation", list], [])?
     choice(v, "frame", ["world"], id)?
     choice(v, "interpolation", ["linear"], id)?
-    val body = known_body(bodies, v, "target", id)?
-    if body.mode != "kinematic": return Err("{id}.target must be a kinematic body")
-    if find_motion(known, body.id).is_some(): return Err("{body.id} already has a prescribed motion")
+    var target = ""
+    if val Some(t) = joint:
+        if t.angle != 0.0 or t.rate != 0.0: return Err("{id} prescribes the angle of {t.id}; leave out its initial_angle and initial_rate")
+        target = t.id
+    else:
+        val body = known_body(bodies, v, "target", id)?
+        if body.mode != "kinematic": return Err("{id}.target must be a kinematic body or a torsion joint")
+        target = body.id
+    if find_motion(known, target).is_some(): return Err("{target} already has a prescribed motion")
     var times: [f64] = []
     var offsets: [[f64]] = []
-    for item in field(v, "offsets").as_array() ?? []:
-        check_keys(item, "{id}.offsets", ["time", "translation"], [])?
-        val t = number(field(item, "time"), "{id}.offsets.time")?
-        if times.len() == 0 and t != 0.0: return Err("{id}.offsets must start at time 0")
-        if times.len() > 0 and t <= times[times.len() - 1]: return Err("{id}.offsets times must increase")
-        if t > duration: return Err("{id}.offsets leave the run")
+    val value = if turns: "angle" else: "translation"
+    for item in field(v, list).as_array() ?? []:
+        check_keys(item, "{id}.{list}", ["time", value], [])?
+        val t = number(field(item, "time"), "{id}.{list}.time")?
+        if times.len() == 0 and t != 0.0: return Err("{id}.{list} must start at time 0")
+        if times.len() > 0 and t <= times[times.len() - 1]: return Err("{id}.{list} times must increase")
+        if t > duration: return Err("{id}.{list} leave the run")
         times.push(t)
-        offsets.push(numbers(field(item, "translation"), 3, "{id}.offsets.translation")?)
-    if times.len() < 2: return Err("{id}.offsets needs two or more entries")
-    Ok(Motion(target: body.id, times: times, offsets: offsets))
+        offsets.push(if turns: [number(field(item, value), "{id}.{list}.angle")?] else: numbers(field(item, value), 3, "{id}.{list}.translation")?)
+    if times.len() < 2: return Err("{id}.{list} needs two or more entries")
+    Ok(Motion(target: target, times: times, offsets: offsets))
 
 fn read_measure(id: text, v: SdnValue, bodies: [Body], torsions: [Torsion], motions: [Motion]) -> Result<Measure, text>:
     check_keys(v, id, ["target", "quantity", "frame"], [])?
@@ -222,14 +256,14 @@ fn read_measure(id: text, v: SdnValue, bodies: [Body], torsions: [Torsion], moti
     val target = text_of(v, "target")
     if quantity == "angle":
         if find_torsion(torsions, target).is_none(): return Err("{id}.target: no torsion joint named \"{target}\"")
-        return Ok(Measure(id: id, target: target, quantity: quantity, family: "torsion"))
+        return Ok(Measure(id: id, target: target, quantity: quantity, family: if find_motion(motions, target).is_some(): "motion" else: "torsion"))
     val body = known_body(bodies, v, "target", id)?
     if body.mode == "static": return Err("{id}.target is a static body")
     if body.mode == "dynamic": return Ok(Measure(id: id, target: target, quantity: quantity, family: "rigid"))
     if find_motion(motions, target).is_none(): return Err("{id}.target has no prescribed motion")
     Ok(Measure(id: id, target: target, quantity: quantity, family: "motion"))
 
-struct Named:
+struct SceneStep:
     id: text
     op: text
     body: SdnValue
@@ -262,7 +296,8 @@ fn enabled_families(name: text, v: SdnValue, chosen: bool) -> Result<[text], Dia
         return Err(refuse("SIM-CAPABILITY", "profile {name} enables physics this build cannot compute: {list}"))
     Ok(on)
 
-pub fn read_scene(source: text, profile: text) -> Result<Scene, Diagnostic>:
+# Parts are read from `folder`, where the scene stands, and below.
+pub fn read_scene(source: text, profile: text, folder: text) -> Result<Scene, Diagnostic>:
     val parsed = sdn_parse_strict_v1(source, sdn_strict_limits_v1())
     if parsed.is_err():
         val e = parsed.unwrap_err()
@@ -300,7 +335,7 @@ pub fn read_scene(source: text, profile: text) -> Result<Scene, Diagnostic>:
             if s.op != op: continue
             var why = ""
             if op == "body":
-                match read_body(s.id, s.body):
+                match read_body(s.id, s.body, folder):
                     case Ok(made): bodies.push(made)
                     case Err(e):
                         why = e
@@ -310,7 +345,7 @@ pub fn read_scene(source: text, profile: text) -> Result<Scene, Diagnostic>:
                     case Err(e):
                         why = e
             elif op == "move":
-                match read_motion(s.id, s.body, bodies, motions, duration):
+                match read_motion(s.id, s.body, bodies, torsions, motions, duration):
                     case Ok(made): motions.push(made)
                     case Err(e):
                         why = e
@@ -320,7 +355,7 @@ pub fn read_scene(source: text, profile: text) -> Result<Scene, Diagnostic>:
                     case Err(e):
                         why = e
             else:
-                val load = if op == "force": read_force(s.id, s.body, bodies, duration) else: read_torque(s.id, s.body, torsions, duration)
+                val load = if op == "force": read_force(s.id, s.body, bodies, duration) else: read_torque(s.id, s.body, torsions, motions, duration)
                 match load:
                     case Ok(made): loads.push(made)
                     case Err(e):
@@ -329,6 +364,7 @@ pub fn read_scene(source: text, profile: text) -> Result<Scene, Diagnostic>:
     if measures.len() == 0: return Err(refuse("SIM-MEASURE", "the scene measures nothing"))
     if on.contains("torsion"):
         for t in torsions:
+            if find_motion(motions, t.id).is_some(): continue
             val omega: f64 = math_sqrt(t.stiffness / t.inertia)
             # Equal steps are stable up to 2. Cuts make them unequal, which the
             # solver watches; see `channel`.
@@ -353,11 +389,11 @@ fn read_profile(name: text, v: SdnValue, duration: f64) -> Result<f64, text>:
     if duration / dt > (SAMPLE_LIMIT as f64): return Err("{name}.dt makes more than {SAMPLE_LIMIT} steps")
     Ok(dt)
 
-fn read_steps(source: text, root: SdnValue) -> Result<[Named], Diagnostic>:
+fn read_steps(source: text, root: SdnValue) -> Result<[SceneStep], Diagnostic>:
     val items = field(root, "steps").as_array() ?? []
     if items.len() == 0 or items.len() > SCENE_STEP_LIMIT: return Err(refuse("SIM-STEPS", "steps needs 1 to {SCENE_STEP_LIMIT} entries"))
     val index = LineIndex(lines: source.replace("\r", "").split("\n"), at: 0)
-    var out: [Named] = []
+    var out: [SceneStep] = []
     var seen: [text] = []
     for item in items:
         val id = text_of(item, "id")
@@ -370,5 +406,5 @@ fn read_steps(source: text, root: SdnValue) -> Result<[Named], Diagnostic>:
             if key != "id": ops.push(key)
         if ops.len() != 1: return Err(failure("SIM-STEPS", "a step needs exactly one operation", line, 1, id))
         if not OPERATIONS.contains(ops[0]): return Err(failure("SIM-CAPABILITY", "{ops[0]} is not supported by this build", line, 1, id))
-        out.push(Named(id: id, op: ops[0], body: field(item, ops[0]), line: line))
+        out.push(SceneStep(id: id, op: ops[0], body: field(item, ops[0]), line: line))
     Ok(out)

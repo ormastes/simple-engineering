@@ -16,13 +16,13 @@ val RIG = "test/fixtures/simulation/fixture_rig.sim.sdn"
 
 fn rig() -> text: file_read_text(RIG)
 
-fn scene(source: text, profile: text) -> Scene: read_scene(source, profile).unwrap()
+fn scene(source: text, profile: text) -> Scene: read_scene(source, profile, ".").unwrap()
 
 fn solved(profile: text) -> SimRun: run_scene(scene(rig(), profile)).unwrap()
 
 # The diagnostic of a scene that must be refused.
 fn why(source: text, profile: text) -> text:
-    match read_scene(source, profile):
+    match read_scene(source, profile, "."):
         case Ok(_): "accepted"
         case Err(d): "{d.id} {d.line} {d.message}"
 
@@ -112,7 +112,7 @@ describe "scenes that are refused":
     it "refuses a spring step that would grow without bound":
         # The spring has omega = 4 rad/s, so the limit is dt = 0.25.
         expect(why(rig().replace("dt: 0.01", "dt: 0.26"), "reference")).to_contain("SIM-STEP")
-        assert_true(read_scene(rig().replace("dt: 0.01", "dt: 0.25"), "reference").is_ok())
+        assert_true(read_scene(rig().replace("dt: 0.01", "dt: 0.25"), "reference", ".").is_ok())
 
     it "refuses a spring that uneven steps drive up":
         # No torque and 0.01 rad to start with. A motion key halfway through every
