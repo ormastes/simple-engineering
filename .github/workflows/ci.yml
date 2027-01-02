@@ -10,6 +10,13 @@ on:
   schedule:
     - cron: '40 3 * * 1'
   workflow_dispatch:
+    inputs:
+      sdk_base:
+        description: Optional Simple base SHA for a benchmark-only run
+        type: string
+      sdk_candidate:
+        description: Simple candidate SHA to compare with sdk_base
+        type: string
 
 permissions:
   contents: read
@@ -20,6 +27,7 @@ concurrency:
 
 jobs:
   build-and-test:
+    if: github.event_name != 'workflow_dispatch' || (inputs.sdk_base == '' && inputs.sdk_candidate == '')
     name: Manifest, Build & Specs (simple-engineering)
     runs-on: ubuntu-24.04
     timeout-minutes: 95
@@ -54,7 +62,8 @@ jobs:
             [ ! -e "src/$dir" ] || { echo "ERROR: src/$dir is the SDK's and must not be committed" >&2; exit 1; }
           done
 
-      - name: Download and SHA-256 verify the linux-x86_64 RC compiler
+      - &linux-compiler
+        name: Download and SHA-256 verify the linux-x86_64 RC compiler
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
@@ -235,10 +244,68 @@ jobs:
             build/partdown-window-linux.tar.gz.sha256
           if-no-files-found: error
 
+  compare-sdk:
+    name: Compare PartDown warm checks across Simple revisions
+    if: github.event_name == 'workflow_dispatch' && (inputs.sdk_base != '' || inputs.sdk_candidate != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Require two pinned Simple commits
+        env:
+          BASE: ${{ inputs.sdk_base }}
+          CANDIDATE: ${{ inputs.sdk_candidate }}
+        run: |
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$BASE" != "$CANDIDATE" ]]
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: ${{ inputs.sdk_base }}
+          path: _simple_stdlib
+          sparse-checkout: src/lib
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: ${{ inputs.sdk_candidate }}
+          path: _candidate
+          sparse-checkout: src/lib
+          persist-credentials: false
+      - *linux-compiler
+      - name: Measure the same native fixture with both libraries
+        env:
+          SIMPLE_BINARY: ${{ steps.sdk.outputs.bin }}
+        run: |
+          set -euo pipefail
+          warm=test/01_unit/partdown/warm_check_spec.spl
+          for sdk in _simple_stdlib _candidate; do
+            export SIMPLE_HOME="$PWD/$sdk" SIMPLE_LIB="$PWD/$sdk/src"
+            tree=$(mktemp -d "$RUNNER_TEMP/warm.XXXXXXXX")
+            git archive HEAD src "$warm" | tar -x -C "$tree"
+            cp -RL "$SIMPLE_LIB/lib" "$tree/src/lib"
+            (
+              cd "$tree"
+              echo "Simple $(git -C "$SIMPLE_HOME" rev-parse HEAD)"
+              sh "$GITHUB_WORKSPACE/scripts/native_specs.shs" warm_specs "$warm"
+              git init -q .
+              git add src
+              git -c user.name=ci -c user.email=ci@localhost commit -q -m warm
+              timeout 1200 "$SIMPLE_BINARY" compile src/warm_specs/main.spl --format=native -o warm_runner >build.log 2>&1 || {
+                tail -40 build.log
+                exit 1
+              }
+              sha256sum warm_runner
+              /usr/bin/time -f 'Peak RSS (KiB) %M' ./warm_runner
+            )
+          done
+
   # Built with the last Windows compiler that takes the whole workbench: rc.90's
   # stops with "array index out of bounds". The SDK has no runtime sources for
   # the link, so they come from the commit of that release.
   windows:
+    if: github.event_name != 'workflow_dispatch' || (inputs.sdk_base == '' && inputs.sdk_candidate == '')
     name: Windows build, specs & package
     runs-on: windows-2025
     timeout-minutes: 90
