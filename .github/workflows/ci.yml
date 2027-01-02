@@ -210,6 +210,31 @@ jobs:
             build/package/*.sha256
           if-no-files-found: error
 
+      # Developer artifact only. Release collection matches *-package.
+      - name: Bundle the Linux window with the pinned SDK display provider
+        run: |
+          set -eu
+          sdk="$RUNNER_TEMP/simple-sdk/src/runtime/spl_winit"
+          cargo build --locked --release --manifest-path "$sdk/Cargo.toml" --target-dir "$RUNNER_TEMP/window-provider"
+          bundle=build/partdown-window-linux
+          mkdir -p "$bundle/examples"
+          install -m 755 build/partdown-window "$bundle/"
+          install -m 755 "$RUNNER_TEMP/window-provider/release/libspl_winit.so" "$bundle/"
+          cp test/fixtures/partdown/gauge.partdown.sdn "$bundle/examples/"
+          cp LICENSE docs/partdown.md "$bundle/"
+          cd build
+          tar -czf partdown-window-linux.tar.gz partdown-window-linux
+          sha256sum partdown-window-linux.tar.gz > partdown-window-linux.tar.gz.sha256
+
+      - name: Keep the Linux window for interactive measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: partdown-window-linux
+          path: |
+            build/partdown-window-linux.tar.gz
+            build/partdown-window-linux.tar.gz.sha256
+          if-no-files-found: error
+
   # Built with the last Windows compiler that takes the whole workbench: rc.90's
   # stops with "array index out of bounds". The SDK has no runtime sources for
   # the link, so they come from the commit of that release.
