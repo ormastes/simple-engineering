@@ -108,7 +108,7 @@ jobs:
           build() {
             if [ "$CACHE_HIT" = true ] && [ -s "$2" ] && [ -x "$2" ]; then return 0; fi
             timeout 1200 "$SIMPLE_BIN" compile "$1" --format=native -o "$2" >"$2.log" 2>&1 || {
-              echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; exit 1; }
+              echo "::error::$1 does not build"; grep -E 'rror|^[A-Z]+-E-' "$2.log" | tail -n 40; exit 1; }
           }
 
           build src/main.spl build/workbench
@@ -166,6 +166,8 @@ jobs:
               (
                 cd "$tree"
                 sh "$GITHUB_WORKSPACE/scripts/native_specs.shs" warm_specs "$warm"
+                # The compiler builds only inside a git repository.
+                git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -q -m warm
                 build src/warm_specs/main.spl warm_runner
                 git -C "$GITHUB_WORKSPACE" rev-parse "$revision"
                 sha256sum warm_runner
@@ -294,7 +296,7 @@ jobs:
           build() {
             if [ "$CACHE_HIT" = true ] && [ -s "$2" ] && [ -x "$2" ]; then return 0; fi
             timeout 1800 "$SIMPLE_BINARY" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 || {
-              echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; tail -n 5 "$2.log"; exit 1; }
+              echo "::error::$1 does not build"; grep -E 'rror|^[A-Z]+-E-' "$2.log" | tail -n 40; tail -n 5 "$2.log"; exit 1; }
           }
           build src/main.spl build/workbench.exe
           sh scripts/native_specs.shs native_specs $(find test -name '*_spec.spl' | sort)
