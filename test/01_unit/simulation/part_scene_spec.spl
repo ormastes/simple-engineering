@@ -88,6 +88,16 @@ describe "a part in a scene":
         expect(why(swing_scene().replace("gauge.partdown", "plate_and_lever.partdown"), PARTS)).to_contain("is not a part")
         expect(why(swing_scene().replace("gauge.partdown", "rounded.partdown"), PARTS)).to_contain("needs the geometry program")
 
+    it "refuses a mass or inertia that overflows or underflows":
+        val folder = "build/part_scene_spec"
+        assert_true(dir_create_all(folder))
+        val big = "format: \"partdown\"\nversion: 1\nunits: \{length: \"mm\", angle: \"deg\"\}\npart:\n  name: \"Big\"\n  material: \"PLA\"\n  steps:\n    - id: outline\n      sketch:\n        on: \"xy\"\n        shapes:\n          - id: edge\n            rect: \{width: 10000, height: 10000, center: [0, 0]\}\n    - id: blank\n      extrude: \{profile: \"outline\", height: 10000\}\n"
+        assert_true(file_write("{folder}/big.partdown.sdn", big))
+        expect(use_part(folder, "big.partdown.sdn", "", 1.0e305).unwrap_err()).to_contain("its inertia")
+        expect(use_part(PARTS, "gauge.partdown.sdn", "", 1.0e-320).unwrap_err()).to_contain("too small")
+        expect(use_part(PARTS, "gauge.partdown.sdn", "", 1.0e-317).unwrap_err()).to_contain("its inertia")
+        file_delete("{folder}/big.partdown.sdn")
+
     it "knows the axes of each sketch plane":
         # 20 x 10 x 4 mm, 1 kg, 5 mm off the axis along its length
         val long = (400.0 / 12.0 + 25.0) * 0.000001

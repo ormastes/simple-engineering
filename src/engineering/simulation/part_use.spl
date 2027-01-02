@@ -82,6 +82,11 @@ pub fn use_part(folder: text, file: text, revision: text, density: f64) -> Resul
     val made = finished_solid(model)
     if made.is_err(): return Err("{file}: {made.unwrap_err()}")
     val s = made.unwrap()
-    val mass = density * solid_volume(s) * 0.000000001
+    val mass = density * (solid_volume(s) * 0.000000001)
     if mass - mass != 0.0: return Err("{file}: its mass at {density} kg/m3 is too large")
-    Ok(PartUse(file: file, revision: now, geometry: geometry_digest(s), mass: mass, inertia: solid_inertia(s, mass)))
+    if density > 0.0 and mass <= 0.0: return Err("{file}: its mass at {density} kg/m3 is too small")
+    val inertia = solid_inertia(s, mass)
+    if density > 0.0:
+        for n in inertia:
+            if n <= 0.0 or n - n != 0.0: return Err("{file}: its inertia at {density} kg/m3 is out of range")
+    Ok(PartUse(file: file, revision: now, geometry: geometry_digest(s), mass: mass, inertia: inertia))
