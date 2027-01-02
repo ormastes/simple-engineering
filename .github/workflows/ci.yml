@@ -22,11 +22,12 @@ jobs:
   build-and-test:
     name: Manifest, Build & Specs (simple-engineering)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 95
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       # `use std.X` resolves only under a src/lib directory next to or above
@@ -107,7 +108,7 @@ jobs:
           build() {
             if [ "$CACHE_HIT" = true ] && [ -s "$2" ] && [ -x "$2" ]; then return 0; fi
             timeout 1200 "$SIMPLE_BIN" compile "$1" --format=native -o "$2" >"$2.log" 2>&1 || {
-              echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; exit 1; }
+              echo "::error::$1 does not build"; grep -E 'rror|^[A-Z]+-E-' "$2.log" | tail -n 40; exit 1; }
           }
 
           build src/main.spl build/workbench
@@ -151,9 +152,34 @@ jobs:
           grep -E '^NATIVE SPECS: .* failed=1$' build/wrong.out
 
           specs=$(find test -name '*_spec.spl' | sort)
+          # Compare the merge commit and its base with one compiler and
+          # fixture. Measure peak RSS in separate processes on the same host.
+          suite=build/specs
+          warm=test/01_unit/partdown/warm_check_spec.spl
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- src/engineering/partdown/tokens.spl; then
+            for revision in HEAD^1 HEAD; do
+              tree=$(mktemp -d "$RUNNER_TEMP/warm.XXXXXXXX")
+              git archive "$revision" src | tar -x -C "$tree"
+              mkdir -p "$tree/$(dirname "$warm")"
+              cp "$warm" "$tree/$warm"
+              cp -RL "$SIMPLE_LIB/lib" "$tree/src/lib"
+              (
+                cd "$tree"
+                sh "$GITHUB_WORKSPACE/scripts/native_specs.shs" warm_specs "$warm"
+                # The compiler builds only inside a git repository.
+                git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -q -m warm
+                build src/warm_specs/main.spl warm_runner
+                git -C "$GITHUB_WORKSPACE" rev-parse "$revision"
+                sha256sum warm_runner
+                /usr/bin/time -f 'Peak RSS (KiB) %M' ./warm_runner
+              )
+            done
+            specs=$(printf '%s\n' "$specs" | grep -Fxv "$warm")
+            suite=build/other_specs
+          fi
           sh scripts/native_specs.shs native_specs $specs
-          build src/native_specs/main.spl build/specs
-          ./build/specs
+          build src/native_specs/main.spl "$suite"
+          "./$suite"
 
       # The program that passed the specs, tried where nothing else is installed.
       - name: Pack the workbench and try it in a clean container
@@ -270,7 +296,7 @@ jobs:
           build() {
             if [ "$CACHE_HIT" = true ] && [ -s "$2" ] && [ -x "$2" ]; then return 0; fi
             timeout 1800 "$SIMPLE_BINARY" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 || {
-              echo "::error::$1 does not build"; grep -E 'rror' "$2.log" | tail -n 40; tail -n 5 "$2.log"; exit 1; }
+              echo "::error::$1 does not build"; grep -E 'rror|^[A-Z]+-E-' "$2.log" | tail -n 40; tail -n 5 "$2.log"; exit 1; }
           }
           build src/main.spl build/workbench.exe
           sh scripts/native_specs.shs native_specs $(find test -name '*_spec.spl' | sort)
